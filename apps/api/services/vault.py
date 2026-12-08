@@ -1,0 +1,321 @@
+"""Encrypted local credential vault using Windows DPAPI + Fernet (ADR-07).
+
+Security invariants:
+- The Fernet symmetric key is protected with Windows DPAPI (``CryptProtectData`` /
+  ``CryptUnprotectData`` via ``ctypes`` with ``CRYPTPROTECT_UI_FORBIDDEN``), bound
+  strictly to the current Windows user account.
+- Credential payloads are encrypted with Fernet and persisted atomically to ``vault.enc``.
+- ``get_masked_status()`` NEVER exposes raw secrets; only ``configured: bool`` and a
+  masked suffix are returned to API/UI callers.
+- Modal live test uses ``modal.Client.from_credentials()`` and always closes the client.
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import ctypes.wintypes as wintypes
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from cryptography.fernet import Fernet
+from pydantic import BaseModel
+
+from core.vsr_cloud.kill_switch import redact_secrets
+from core.vsr_cloud.modal_app import atomic_write_bytes
+
+SUPPORTED_CREDENTIAL_KEYS: tuple[str, ...] = (
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "HF_TOKEN",
+    "RUNPOD_API_KEY",
+)
+
+CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def dpapi_protect(plaintext: bytes, entropy: bytes = b"ConcertRemasterStudioV2") -> bytes:
+    """Encrypt bytes using Windows DPAPI ``CryptProtectData``."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows DPAPI is only available on win32.")
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    in_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
+    in_blob = _DATA_BLOB(len(plaintext), in_buf)
+
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+    ent_blob = _DATA_BLOB(len(entropy), ent_buf)
+    out_blob = _DATA_BLOB()
+
+    ok = crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        "ConcertRemasterStudioVault",
+        ctypes.byref(ent_blob),
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def dpapi_unprotect(ciphertext: bytes, entropy: bytes = b"ConcertRemasterStudioV2") -> bytes:
+    """Decrypt bytes using Windows DPAPI ``CryptUnprotectData``."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows DPAPI is only available on win32.")
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+    in_blob = _DATA_BLOB(len(ciphertext), in_buf)
+
+    ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+    ent_blob = _DATA_BLOB(len(entropy), ent_buf)
+    out_blob = _DATA_BLOB()
+
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        ctypes.byref(ent_blob),
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def mask_secret_suffix(secret: str | None) -> str:
+    """Return a non-reversible masked suffix showing at most the last 4 characters."""
+    if not secret:
+        return ""
+    clean = secret.strip()
+    if len(clean) <= 4:
+        return "****"
+    return f"****{clean[-4:]}"
+
+
+class MaskedCredentialItem(BaseModel):
+    """Safe API representation of one credential slot (never includes plaintext)."""
+
+    key: str
+    configured: bool
+    masked_suffix: str
+
+
+class VaultStatusResponse(BaseModel):
+    """Masked credential summary returned by ``GET /api/vault/credentials``."""
+
+    vault_exists: bool
+    encryption_mode: str = "DPAPI+Fernet"
+    credentials: dict[str, MaskedCredentialItem]
+    modal_fallback_toml: bool = False
+
+
+class ModalCredentialTestResult(BaseModel):
+    """Result of testing Modal credentials via ``modal.Client.from_credentials()``."""
+
+    ok: bool
+    source: str
+    detail: str
+
+
+class CredentialVault:
+    """Windows DPAPI + Fernet encrypted credential store (``vault.enc``)."""
+
+    def __init__(self, vault_path: Path) -> None:
+        self.vault_path = Path(vault_path)
+
+    def _load_envelope(self) -> dict[str, Any] | None:
+        if not self.vault_path.is_file():
+            return None
+        raw = self.vault_path.read_text(encoding="utf-8")
+        return json.loads(raw)
+
+    def load_credentials(self) -> dict[str, str]:
+        """Decrypt and return all stored credentials from ``vault.enc``."""
+        envelope = self._load_envelope()
+        if not envelope:
+            return {}
+
+        protected_key = base64.b64decode(envelope["dpapi_fernet_key_b64"])
+        fernet_key = dpapi_unprotect(protected_key)
+        ciphertext = base64.b64decode(envelope["ciphertext_b64"])
+        plaintext = Fernet(fernet_key).decrypt(ciphertext)
+        data = json.loads(plaintext.decode("utf-8"))
+        return {str(k): str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
+
+    def save_credentials(self, updates: dict[str, str | None]) -> VaultStatusResponse:
+        """Merge ``updates`` into ``vault.enc`` encrypted with DPAPI + Fernet atomically."""
+        current = self.load_credentials() if self.vault_path.is_file() else {}
+        for key, value in updates.items():
+            if key not in SUPPORTED_CREDENTIAL_KEYS:
+                continue
+            if value is None:
+                continue
+            cleaned = value.strip()
+            if cleaned == "":
+                current.pop(key, None)
+            else:
+                current[key] = cleaned
+
+        fernet_key = Fernet.generate_key()
+        protected_key = dpapi_protect(fernet_key)
+        ciphertext = Fernet(fernet_key).encrypt(json.dumps(current).encode("utf-8"))
+
+        envelope = {
+            "version": 1,
+            "scheme": "win32-dpapi-fernet",
+            "dpapi_fernet_key_b64": base64.b64encode(protected_key).decode("ascii"),
+            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+        }
+        atomic_write_bytes(
+            self.vault_path,
+            json.dumps(envelope, indent=2).encode("utf-8"),
+        )
+        return self.get_masked_status()
+
+    def get_masked_status(self) -> VaultStatusResponse:
+        """Return safe ``configured: bool`` + masked suffix status (zero plaintext)."""
+        creds = self.load_credentials() if self.vault_path.is_file() else {}
+        items = {
+            key: MaskedCredentialItem(
+                key=key,
+                configured=bool(creds.get(key)),
+                masked_suffix=mask_secret_suffix(creds.get(key)),
+            )
+            for key in SUPPORTED_CREDENTIAL_KEYS
+        }
+        modal_toml = Path.home() / ".modal.toml"
+        return VaultStatusResponse(
+            vault_exists=self.vault_path.is_file(),
+            credentials=items,
+            modal_fallback_toml=modal_toml.is_file(),
+        )
+
+    def get_modal_credentials(self) -> tuple[str | None, str | None, str]:
+        """Resolve Modal ``(token_id, token_secret, source)`` from Vault, env, or ``~/.modal.toml``."""
+        creds = self.load_credentials() if self.vault_path.is_file() else {}
+        tid = creds.get("MODAL_TOKEN_ID")
+        tsec = creds.get("MODAL_TOKEN_SECRET")
+        if tid and tsec:
+            return tid, tsec, "vault_dpapi"
+
+        env_tid = os.environ.get("MODAL_TOKEN_ID")
+        env_tsec = os.environ.get("MODAL_TOKEN_SECRET")
+        if env_tid and env_tsec:
+            return env_tid, env_tsec, "env"
+
+        if (Path.home() / ".modal.toml").is_file():
+            return None, None, "modal_toml"
+
+        return None, None, "unconfigured"
+
+    def get_modal_subprocess_env(self) -> dict[str, str]:
+        """Return env dict for Modal CLI subprocess injection (never logged)."""
+        tid, tsec, source = self.get_modal_credentials()
+        if source == "vault_dpapi" and tid and tsec:
+            return {"MODAL_TOKEN_ID": tid, "MODAL_TOKEN_SECRET": tsec}
+        return {}
+
+
+async def test_modal_credentials_live(
+    vault: CredentialVault,
+    *,
+    override_token_id: str | None = None,
+    override_token_secret: str | None = None,
+) -> ModalCredentialTestResult:
+    """Validate Modal credentials using ``modal.Client.from_credentials()`` and always close it."""
+    import modal
+
+    if override_token_id and override_token_secret:
+        token_id, token_secret, source = (
+            override_token_id.strip(),
+            override_token_secret.strip(),
+            "inline_test",
+        )
+    else:
+        token_id, token_secret, source = vault.get_modal_credentials()
+
+    if source == "unconfigured":
+        return ModalCredentialTestResult(
+            ok=False,
+            source="unconfigured",
+            detail="Credenciales Modal no configuradas en boveda ni en ~/.modal.toml.",
+        )
+
+    client: Any = None
+    try:
+        if token_id and token_secret:
+            client = await modal.Client.from_credentials.aio(token_id, token_secret)
+        else:
+            client = await modal.Client.from_env.aio()
+        # Lightweight ping via client health/hello if available, otherwise successful auth suffices
+        return ModalCredentialTestResult(
+            ok=True,
+            source=source,
+            detail=f"Autenticacion Modal verificada correctamente (origen: {source}).",
+        )
+    except Exception as exc:
+        return ModalCredentialTestResult(
+            ok=False,
+            source=source,
+            detail=redact_secrets(f"Fallo de autenticacion Modal ({source}): {exc}"),
+        )
+    finally:
+        if client is not None:
+            close_aio = getattr(getattr(client, "close", None), "aio", None)
+            try:
+                if callable(close_aio):
+                    await close_aio()
+                elif hasattr(client, "close"):
+                    client.close()
+            except Exception:
+                pass

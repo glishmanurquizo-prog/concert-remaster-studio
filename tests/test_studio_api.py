@@ -1,0 +1,426 @@
+"""End-to-end tests for Milestone 1.2 Local Studio App (ADR-07)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import logging
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from apps.api.config import StudioSettings
+from apps.api.db.connection import StudioDatabase
+from apps.api.logging_utils import SecretRedactingFilter
+from apps.api.main import create_app
+from apps.api.services.recovery import reconcile_batch_state
+from apps.api.services.vault import CredentialVault
+
+
+def _make_test_client(
+    tmp_path: Path,
+    *,
+    session_token: str = "test-ephemeral-session-token-xyz",
+    orchestrator_kwargs: dict | None = None,
+) -> tuple[TestClient, StudioSettings, dict[str, str]]:
+    settings = StudioSettings(
+        session_token=session_token,
+        app_data_dir=tmp_path / "app_data",
+    )
+    app = create_app(settings, orchestrator_kwargs=orchestrator_kwargs)
+    client = TestClient(app)
+    headers = {"X-Studio-Session": session_token}
+    return client, settings, headers
+
+
+def test_sqlite_wal_concurrent_writes_and_reads(tmp_path: Path) -> None:
+    """SQLite WAL under BEGIN IMMEDIATE handles parallel writers and readers without locks."""
+    db = StudioDatabase(tmp_path / "concurrent_studio.db")
+    assert db.get_journal_mode() == "wal"
+
+    def writer(worker_id: int) -> int:
+        for i in range(15):
+            db.append_event(
+                "log.line",
+                {"tag": "GPU", "level": "INFO", "message": f"w{worker_id}-item{i}"},
+                tag="GPU",
+            )
+        return 15
+
+    def reader() -> int:
+        total = 0
+        for _ in range(20):
+            events = db.fetch_events_since(0, limit=500)
+            total += len(events)
+        return total
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        write_futs = [pool.submit(writer, wid) for wid in range(4)]
+        read_futs = [pool.submit(reader) for _ in range(2)]
+        assert sum(f.result() for f in write_futs) == 60
+        for rf in read_futs:
+            assert rf.result() >= 0
+
+    all_events = db.fetch_events_since(0, limit=200)
+    assert len(all_events) == 60
+    assert [e["seq"] for e in all_events] == list(range(1, 61))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI test requires win32")
+def test_dpapi_fernet_vault_real_encryption_and_masked_api(tmp_path: Path) -> None:
+    """Real Windows DPAPI+Fernet encrypts vault.enc, decrypts cleanly, and API masks secrets."""
+    client, settings, headers = _make_test_client(tmp_path)
+
+    secret_id = "ak-TestModalTokenId987654"
+    secret_key = "as-TestModalSecretValue4321"
+    hf_secret = "hf_TestHuggingFaceTokenABCD"
+
+    put_resp = client.put(
+        "/api/vault/credentials",
+        headers=headers,
+        json={
+            "MODAL_TOKEN_ID": secret_id,
+            "MODAL_TOKEN_SECRET": secret_key,
+            "HF_TOKEN": hf_secret,
+        },
+    )
+    assert put_resp.status_code == 200
+    body = put_resp.json()
+    assert body["vault_exists"] is True
+    assert body["encryption_mode"] == "DPAPI+Fernet"
+    assert body["credentials"]["MODAL_TOKEN_ID"]["configured"] is True
+    assert body["credentials"]["MODAL_TOKEN_ID"]["masked_suffix"] == "****7654"
+    assert body["credentials"]["MODAL_TOKEN_SECRET"]["masked_suffix"] == "****4321"
+    assert body["credentials"]["HF_TOKEN"]["masked_suffix"] == "****ABCD"
+
+    # GET endpoint must NEVER leak plaintext
+    get_resp = client.get("/api/vault/credentials", headers=headers)
+    assert get_resp.status_code == 200
+    raw_json = get_resp.text
+    assert secret_id not in raw_json
+    assert secret_key not in raw_json
+    assert hf_secret not in raw_json
+
+    # On-disk vault.enc must NEVER contain plaintext secrets
+    vault_disk_text = settings.resolved_vault_path.read_text(encoding="utf-8")
+    assert secret_id not in vault_disk_text
+    assert secret_key not in vault_disk_text
+    assert hf_secret not in vault_disk_text
+
+    # Real DPAPI + Fernet decryption recovers exact values
+    vault = CredentialVault(settings.resolved_vault_path)
+    decrypted = vault.load_credentials()
+    assert decrypted["MODAL_TOKEN_ID"] == secret_id
+    assert decrypted["MODAL_TOKEN_SECRET"] == secret_key
+    assert decrypted["HF_TOKEN"] == hf_secret
+
+
+def test_secret_redacting_log_filter() -> None:
+    """Logger filter redacts ak-, as-, hf_, rpa_, and ya29. tokens."""
+    flt = SecretRedactingFilter()
+    rec = logging.LogRecord(
+        name="studio",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Secrets ak-11112222 as-33334444 hf_55556666 rpa_77778888 ya29.9999aaaa",
+        args=(),
+        exc_info=None,
+    )
+    assert flt.filter(rec) is True
+    for prefix in ("ak-", "as-", "hf_", "rpa_", "ya29."):
+        assert prefix not in str(rec.msg)
+
+
+def test_csrf_session_header_enforced_on_rest_and_websocket(tmp_path: Path) -> None:
+    """All /api/* routes reject missing/invalid X-Studio-Session with 403; WS rejects invalid token."""
+    client, _, headers = _make_test_client(tmp_path)
+
+    for path in ("/api/health", "/api/presets", "/api/vault/credentials", "/api/cloud/status"):
+        assert client.get(path).status_code == 403
+        assert client.get(path, headers={"X-Studio-Session": "wrong-token"}).status_code == 403
+        assert client.get(path, headers=headers).status_code == 200
+
+    # Built-in presets seeded cleanly
+    presets = client.get("/api/presets", headers=headers).json()
+    preset_names = {p["name"] for p in presets}
+    assert "Archival 45M + Oklab 10-bit" in preset_names
+    assert "Canario 129f" in preset_names
+
+    # WebSocket rejects bad token with 4403
+    with pytest.raises(WebSocketDisconnect) as ws_exc:
+        with client.websocket_connect("/ws/studio?last_seq=0&token=invalid"):
+            pass
+    assert ws_exc.value.code == 4403
+
+
+def test_budget_guard_409_conflict_and_override_ack(tmp_path: Path) -> None:
+    """POST /api/batches returns 409 when est_usd * 1.15 > max_usd_cap unless override ack is True."""
+    client, _, headers = _make_test_client(tmp_path)
+    db: StudioDatabase = client.app.state.db
+
+    # Seed one 5-minute concert asset directly into media_assets
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES (
+                'ast_song01', 'C:\\videos\\song01.vob', 'song01.vob', 300.0, 720, 480,
+                30000, 1001, '8:9', '4:3', 'yuv420p', 'mpeg2video',
+                'ac3', 2, 8991, 15, 'AMARILLO', 'AC-3', '{}', '2026-12-08T00:00:00+00:00'
+            )
+            """
+        )
+
+    est = client.post(
+        "/api/batches/estimate",
+        headers=headers,
+        json={
+            "asset_ids": ["ast_song01"],
+            "preset_id": "archival-45m-oklab-10bit",
+            "max_usd_cap": 0.10,
+        },
+    )
+    assert est.status_code == 200
+    est_data = est.json()
+    assert est_data["allowed"] is False
+    assert est_data["http_status"] == 409
+
+    # Creating batch without budget_override_ack -> 409 Conflict
+    blocked = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Lote Bloqueado",
+            "asset_ids": ["ast_song01"],
+            "preset_id": "archival-45m-oklab-10bit",
+            "max_usd_cap": 0.10,
+            "budget_override_ack": False,
+        },
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "BUDGET_EXCEEDED"
+    assert blocked.json()["requires_override_ack"] is True
+
+    # Creating batch WITH budget_override_ack -> 201 Created with 15 segments persisted
+    allowed = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Lote Aprobado",
+            "asset_ids": ["ast_song01"],
+            "preset_id": "archival-45m-oklab-10bit",
+            "max_usd_cap": 0.10,
+            "budget_override_ack": True,
+        },
+    )
+    assert allowed.status_code == 201
+    batch = allowed.json()
+    assert batch["budget_override_ack"] == 1
+    assert len(batch["songs"]) == 1
+    assert len(batch["songs"][0]["segments"]) == 15
+
+
+def test_websocket_last_seq_replay_and_live_push(tmp_path: Path) -> None:
+    """Connecting to /ws/studio?last_seq=2 replays seq>2 and receives subsequent live events."""
+    client, settings, headers = _make_test_client(tmp_path)
+    db: StudioDatabase = client.app.state.db
+
+    for idx in range(1, 5):
+        db.append_event(
+            "log.line",
+            {"tag": "STAGE-1", "level": "INFO", "message": f"evento-{idx}"},
+            tag="STAGE-1",
+        )
+
+    ws_url = f"/ws/studio?last_seq=2&token={settings.session_token}"
+    with client.websocket_connect(ws_url) as ws:
+        ev3 = ws.receive_json()
+        ev4 = ws.receive_json()
+        assert ev3["seq"] == 3
+        assert ev3["payload"]["message"] == "evento-3"
+        assert ev4["seq"] == 4
+        assert ev4["payload"]["message"] == "evento-4"
+
+        # Trigger live event via vault update
+        resp = client.put(
+            "/api/vault/credentials",
+            headers=headers,
+            json={"HF_TOKEN": "hf_LiveEventCheck1234"},
+        )
+        assert resp.status_code == 200
+        ev5 = ws.receive_json()
+        assert ev5["seq"] == 5
+        assert ev5["type"] == "log.line"
+
+
+def test_kill_switch_endpoint_and_batch_recovery(tmp_path: Path) -> None:
+    """Kill-Switch freezes SQLite queue, cancels calls, verifies live_containers==0, and blocks new batches."""
+    cancelled_calls: list[str] = []
+    poll_state = {"calls": 0}
+
+    def fake_runner(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+        if cmd[:3] == ["modal", "container", "list"]:
+            poll_state["calls"] += 1
+            if poll_state["calls"] == 1:
+                return (
+                    0,
+                    json.dumps(
+                        [{"Container ID": "ta-LIVE01", "App Name": "concert-remaster-studio-v2"}]
+                    ),
+                    "",
+                )
+            return 0, "[]", ""
+        return 0, "ok", ""
+
+    spawned_counter = {"n": 0}
+
+    def fake_spawn_canary() -> str:
+        spawned_counter["n"] += 1
+        return f"fc-canary-{spawned_counter['n']}"
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "cmd_runner": fake_runner,
+            "cancel_call_cb": lambda cid: cancelled_calls.append(cid),
+            "spawn_canary_cb": fake_spawn_canary,
+        },
+    )
+
+    # Spawn a durable Canary 129f batch
+    created = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Canario Live",
+            "asset_ids": [],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "dispatch_cloud": True,
+        },
+    )
+    assert created.status_code == 201
+    batch = created.json()
+    assert batch["songs"][0]["segments"][0]["modal_call_id"] == "fc-canary-1"
+
+    # Trigger 4-stage Kill-Switch
+    ks = client.post("/api/cloud/kill-switch", headers=headers)
+    assert ks.status_code == 200
+    report = ks.json()
+    assert report["verified_zero"] is True
+    assert report["live_containers"] == 0
+    assert report["cancelled_call_ids"] == ["fc-canary-1"]
+    assert report["stopped_container_ids"] == ["ta-LIVE01"]
+    assert cancelled_calls == ["fc-canary-1"]
+
+    # Frozen queue rejects new batches with 409
+    blocked = client.post(
+        "/api/batches",
+        headers=headers,
+        json={"name": "Blocked", "asset_ids": [], "preset_id": "canary-129f", "max_usd_cap": 0.40},
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "KILL_SWITCH_FROZEN"
+
+    # Unfreeze queue and reconcile persisted batch via recovery.py
+    reset = client.post("/api/cloud/kill-switch/reset", headers=headers)
+    assert reset.status_code == 200
+    assert reset.json()["kill_switch_frozen"] is False
+
+    rec = reconcile_batch_state(
+        client.app.state.db,
+        client.app.state.vault,
+        batch["id"],
+        call_poller=lambda _cid: "done",
+        volume_lister=lambda _bid: {"seg_0000.done.json"},
+    )
+    assert rec.reconciled_done == 1
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed",
+)
+def test_library_scan_real_local_video_with_ffprobe(tmp_path: Path) -> None:
+    """POST /api/library/scan probes real local media with ffprobe and persists metadata."""
+    clip = tmp_path / "concert_sample.mkv"
+    enc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:r=30000/1001:d=0.5",
+            "-c:v",
+            "ffv1",
+            str(clip),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert enc.returncode == 0
+
+    client, _, headers = _make_test_client(tmp_path)
+    resp = client.post("/api/library/scan", headers=headers, json={"paths": [str(clip)]})
+    assert resp.status_code == 200
+    assets = resp.json()
+    assert len(assets) == 1
+    assert assets[0]["filename"] == "concert_sample.mkv"
+    assert assets[0]["width"] == 320
+    assert assets[0]["height"] == 240
+    assert assets[0]["fps_display"] == "30000/1001"
+    assert assets[0]["segment_count_600f"] == 1
+    assert assets[0]["ai_traffic_light"] == "VERDE"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object requires win32")
+def test_windows_job_object_kills_descendant_without_zombies() -> None:
+    """WindowsJobGuard KILL_ON_JOB_CLOSE terminates child processes cleanly on parent exit."""
+    script = (
+        "import subprocess, sys, time; "
+        "from apps.api.services.windows_job import WindowsJobGuard; "
+        "g = WindowsJobGuard(); "
+        "ok = g.attach_current_process(); "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        "print(f'{ok}:{child.pid}', flush=True); "
+        "g.close()"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    line = proc.stdout.strip().splitlines()[0]
+    attached_str, child_pid_str = line.split(":", 1)
+    assert attached_str == "True"
+    child_pid = int(child_pid_str)
+
+    # Verify the sleeping grandchild process was terminated by Windows Job Object (0 zombies)
+    check = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"if (Get-Process -Id {child_pid} -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}",
+        ],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert check.returncode == 0, f"Grandchild PID {child_pid} survived Job Object close!"

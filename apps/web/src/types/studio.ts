@@ -1,0 +1,185 @@
+export type TrafficLight = "VERDE" | "AMARILLO" | "ROJO";
+
+export type TemporalPolicy = "29.97p" | "23.976p" | "59.94p_hero_2x";
+
+export type LogTag = "TODOS" | "STAGE-1" | "GPU" | "STAGE-3" | "QA" | "KILLSWITCH" | "SYSTEM";
+
+export interface HealthStatus {
+  status: string;
+  service: string;
+  version: string;
+  db_mode: string;
+  db_path: string;
+  kill_switch_frozen: boolean;
+  uptime_s: number;
+}
+
+export interface MediaAsset {
+  id: string;
+  file_path: string;
+  filename: string;
+  duration_s: number;
+  width: number;
+  height: number;
+  fps_num: number;
+  fps_den: number;
+  fps_display: string;
+  sar: string;
+  dar: string;
+  pix_fmt: string;
+  codec_name: string;
+  audio_codec: string;
+  audio_channels: number;
+  total_frames: number;
+  segment_count_600f: number;
+  ai_traffic_light: TrafficLight;
+  ai_notes: string;
+  scanned_at: string;
+}
+
+export interface PresetRecord {
+  id: string;
+  name: string;
+  description: string;
+  is_builtin: boolean;
+  config: Record<string, unknown>;
+}
+
+export interface CostEstimate {
+  song_count: number;
+  total_video_minutes: number;
+  stage1_usd: number;
+  stage2_gpu_usd: number;
+  stage2_cpu_ram_usd: number;
+  vfi_usd: number;
+  seal_usd: number;
+  estimated_usd: number;
+  buffered_usd: number;
+  safety_margin: number;
+  projected_volume_gib: number;
+  rate_card_source: string;
+}
+
+export interface BatchEstimateResponse {
+  allowed: boolean;
+  http_status: number;
+  reasons: string[];
+  estimate: CostEstimate;
+  spent_today_usd: number;
+  max_usd_cap: number;
+  max_daily_usd: number;
+  eta_seconds: number;
+  preset_mode: string;
+}
+
+export interface SegmentRecord {
+  id: string;
+  song_id: string;
+  batch_id: string;
+  segment_index: number;
+  status: string;
+  slot_index: number | null;
+  modal_call_id: string | null;
+  worker_gpu: string | null;
+  useful_frames: number;
+}
+
+export interface SongRecord {
+  id: string;
+  batch_id: string;
+  asset_id: string;
+  filename: string | null;
+  status: string;
+  temporal_policy: string;
+  enable_rife_vfi: number;
+  total_segments: number;
+  completed_segments: number;
+  estimated_usd: number;
+  actual_usd: number;
+  segments: SegmentRecord[];
+}
+
+export interface BatchDetail {
+  id: string;
+  name: string;
+  preset_id: string | null;
+  status: string;
+  max_usd_cap: number;
+  estimated_usd: number;
+  buffered_usd: number;
+  actual_usd: number;
+  budget_override_ack: number;
+  kill_switch_frozen: number;
+  created_at: string;
+  songs: SongRecord[];
+}
+
+export interface GpuSlotSnapshot {
+  slot_index: number;
+  role: string;
+  gpu: string;
+  status: string;
+  batch_id: string | null;
+  song_id: string | null;
+  segment_index: number | null;
+  modal_call_id: string | null;
+}
+
+export interface CloudStatusSnapshot {
+  app_name: string;
+  live_containers: number;
+  max_containers: number;
+  kill_switch_frozen: boolean;
+  spent_today_usd: number;
+  max_daily_usd: number;
+  rate_card_source: string;
+  modal_auth_source: string;
+  slots: GpuSlotSnapshot[];
+}
+
+export interface KillSwitchStage {
+  stage: number;
+  name: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+}
+
+export interface KillSwitchReport {
+  verified_zero: boolean;
+  live_containers: number;
+  remaining_container_ids: string[];
+  cancelled_call_ids: string[];
+  stopped_container_ids: string[];
+  stages: KillSwitchStage[];
+  elapsed_s: number;
+  telemetry_message: string;
+}
+
+export interface MaskedCredentialItem {
+  key: string;
+  configured: boolean;
+  masked_suffix: string;
+}
+
+export interface VaultStatusResponse {
+  vault_exists: boolean;
+  encryption_mode: string;
+  credentials: Record<string, MaskedCredentialItem>;
+  modal_fallback_toml: boolean;
+}
+
+export interface StudioEvent {
+  seq: number;
+  type: string;
+  tag: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface LogEntry {
+  seq: number;
+  tag: string;
+  level: string;
+  message: string;
+  created_at: string;
+}

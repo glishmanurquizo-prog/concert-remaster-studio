@@ -1,0 +1,66 @@
+const SESSION_STORAGE_KEY = "crs_studio_session_token";
+
+let cachedToken = "";
+
+export function initSessionToken(): string {
+  if (cachedToken) return cachedToken;
+
+  const params = new URLSearchParams(window.location.search);
+  const fromUrl = params.get("token");
+  if (fromUrl) {
+    cachedToken = fromUrl;
+    sessionStorage.setItem(SESSION_STORAGE_KEY, fromUrl);
+    params.delete("token");
+    const nextSearch = params.toString();
+    const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", cleanUrl);
+    return cachedToken;
+  }
+
+  const stored = sessionStorage.getItem(SESSION_STORAGE_KEY);
+  if (stored) {
+    cachedToken = stored;
+    return cachedToken;
+  }
+  return "";
+}
+
+export class ApiError extends Error {
+  status: number;
+  body: Record<string, unknown>;
+
+  constructor(status: number, body: Record<string, unknown>) {
+    super(String(body.detail ?? `Error HTTP ${status}`));
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const token = initSessionToken();
+  const headers = new Headers(options.headers);
+  headers.set("X-Studio-Session", token);
+  if (options.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const response = await fetch(path, {
+    ...options,
+    headers,
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new ApiError(response.status, data);
+  }
+  return data as T;
+}
+
+export function buildWebSocketUrl(lastSeq: number): string {
+  const token = initSessionToken();
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/ws/studio?last_seq=${lastSeq}&token=${encodeURIComponent(token)}`;
+}

@@ -227,7 +227,7 @@ class KillSwitchExecutor:
                 self.stop_app_cb(self.app_name)
             else:
                 rc, _, stderr = self.cmd_runner(
-                    [self.modal_cli, "app", "stop", self.app_name],
+                    [self.modal_cli, "app", "stop", self.app_name, "-y"],
                     self.cmd_timeout_s,
                 )
                 if rc != 0 and "not found" not in stderr.lower():

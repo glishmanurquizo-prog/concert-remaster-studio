@@ -174,6 +174,7 @@ def test_kill_switch_4_stages_force_stops_until_live_containers_zero() -> None:
     assert "freeze_queue" in events
     assert "cancel:fc-001" in events
     assert "stop:runpod" in events
+    assert "modal app stop concert-remaster-studio-v2 -y" in events
     assert "modal container stop ta-01AAA -y" in events
     assert "modal container stop ta-99OTHER -y" not in events
 

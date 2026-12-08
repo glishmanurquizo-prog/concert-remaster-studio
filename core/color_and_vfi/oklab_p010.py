@@ -21,6 +21,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+# Bound pixel-sized FP32 scratch tensors independently of segment length.
+_COLOR_BATCH_FRAMES = 8
+
 # BT.709 (Rec. 709) luma coefficients (ITU-R BT.709-6)
 _KR_709: float = 0.2126
 _KG_709: float = 0.7152
@@ -94,6 +97,9 @@ class BilateralFirConfig:
             raise ValueError("Bilateral FIR sigmas must be strictly positive.")
         if self.cut_threshold <= 0.0:
             raise ValueError("cut_threshold must be strictly positive.")
+        fp32 = torch.finfo(torch.float32)
+        if not fp32.tiny <= self.std_eps <= fp32.max:
+            raise ValueError("std_eps must be a positive normal FP32 value.")
         if not (0.0 < self.min_gain <= 1.0 <= self.max_gain):
             raise ValueError("Gain bounds must satisfy 0 < min_gain <= 1.0 <= max_gain.")
 
@@ -112,8 +118,8 @@ class P010FrameBatch:
         return np.asarray(arr, dtype="<u2").tobytes()
 
 
-def _validate_rgb_tensor(tensor: torch.Tensor, name: str) -> torch.Tensor:
-    """Enforce ADR-02 dtype (FP16/FP32 only, never BF16) and THWC shape, returning FP32."""
+def _validate_rgb_tensor(tensor: torch.Tensor, name: str) -> None:
+    """Enforce ADR-02 dtype (FP16/FP32 only, never BF16) and THWC shape."""
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}.")
     if tensor.dtype == torch.bfloat16:
@@ -125,7 +131,6 @@ def _validate_rgb_tensor(tensor: torch.Tensor, name: str) -> torch.Tensor:
         raise TypeError(f"{name} must be float16 or float32, got {tensor.dtype}.")
     if tensor.ndim != 4 or tensor.shape[-1] != 3:
         raise ValueError(f"{name} must have shape (T, H, W, 3), got {tuple(tensor.shape)}.")
-    return tensor.to(dtype=torch.float32)
 
 
 def _signed_cbrt(x: torch.Tensor) -> torch.Tensor:
@@ -229,6 +234,19 @@ def _compute_roi_oklab_stats(
     std_L = torch.sqrt(var_L.clamp_min(0.0))
     std_C = torch.sqrt(var_C.clamp_min(0.0))
     return mu, std_L, std_C
+
+
+def _sequence_oklab_stats(
+    rgb: torch.Tensor, roi: RoiCrop | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    stats = rgb.new_empty((rgb.shape[0], 5), dtype=torch.float32)
+    for start in range(0, rgb.shape[0], _COLOR_BATCH_FRAMES):
+        batch = slice(start, start + _COLOR_BATCH_FRAMES)
+        mu, std_L, std_C = _compute_roi_oklab_stats(rgb_to_oklab(rgb[batch]), roi)
+        stats[batch, :3] = mu
+        stats[batch, 3] = std_L
+        stats[batch, 4] = std_C
+    return stats[:, :3], stats[:, 3], stats[:, 4]
 
 
 @torch.no_grad()
@@ -361,23 +379,36 @@ def match_oklab_temporal_fir(
     Returns:
         Color-matched RGB tensor ``(T, H_s, W_s, 3)`` in ``FP32`` clamped to ``[0.0, 1.0]``.
     """
-    src_f32 = _validate_rgb_tensor(src_rgb, "src_rgb")
-    ref_f32 = _validate_rgb_tensor(ref_rgb, "ref_rgb")
-    if src_f32.shape[0] != ref_f32.shape[0]:
+    src_mu, params = _match_parameters(src_rgb, ref_rgb, roi, config, src_roi, ref_roi)
+    matched = torch.empty_like(src_rgb, dtype=torch.float32, memory_format=torch.contiguous_format)
+    for start in range(0, src_rgb.shape[0], _COLOR_BATCH_FRAMES):
+        batch = slice(start, start + _COLOR_BATCH_FRAMES)
+        matched[batch] = _apply_color_match(src_rgb[batch], src_mu[batch], params[batch])
+    return matched
+
+
+def _match_parameters(
+    src_rgb: torch.Tensor,
+    ref_rgb: torch.Tensor,
+    roi: RoiCrop | None,
+    config: BilateralFirConfig | None,
+    src_roi: RoiCrop | None = None,
+    ref_roi: RoiCrop | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _validate_rgb_tensor(src_rgb, "src_rgb")
+    _validate_rgb_tensor(ref_rgb, "ref_rgb")
+    if src_rgb.shape[0] != ref_rgb.shape[0]:
         raise ValueError(
-            f"Temporal length mismatch: src_rgb has {src_f32.shape[0]} frames, "
-            f"ref_rgb has {ref_f32.shape[0]} frames."
+            f"Temporal length mismatch: src_rgb has {src_rgb.shape[0]} frames, "
+            f"ref_rgb has {ref_rgb.shape[0]} frames."
         )
 
     cfg = config or BilateralFirConfig()
     effective_src_roi = src_roi if src_roi is not None else roi
     effective_ref_roi = ref_roi if ref_roi is not None else roi
 
-    src_lab = rgb_to_oklab(src_f32)
-    ref_lab = rgb_to_oklab(ref_f32)
-
-    src_mu, src_std_L, src_std_C = _compute_roi_oklab_stats(src_lab, effective_src_roi)
-    ref_mu, ref_std_L, ref_std_C = _compute_roi_oklab_stats(ref_lab, effective_ref_roi)
+    src_mu, src_std_L, src_std_C = _sequence_oklab_stats(src_rgb, effective_src_roi)
+    ref_mu, ref_std_L, ref_std_C = _sequence_oklab_stats(ref_rgb, effective_ref_roi)
 
     # Raw affine transfer parameters per frame:
     # delta_mu = mu_ref - mu_src (3 channels), log_gain_L, log_gain_C (2 channels)
@@ -389,36 +420,44 @@ def match_oklab_temporal_fir(
         torch.ones_like(src_std_L),
     ).clamp(cfg.min_gain, cfg.max_gain)
 
-    safe_gain_C = torch.where(
-        (src_std_C > cfg.std_eps) & (ref_std_C > cfg.std_eps),
-        ref_std_C / src_std_C.clamp_min(cfg.std_eps),
-        torch.ones_like(src_std_C),
-    ).clamp(cfg.min_gain, cfg.max_gain)
+    safe_gain_C = (ref_std_C / src_std_C.clamp_min(cfg.std_eps)).clamp(
+        cfg.min_gain, cfg.max_gain
+    )
+    # Fade the radial adjustment to unity around the noise floor before filtering.
+    chroma_weight = (torch.minimum(src_std_C, ref_std_C) / cfg.std_eps - 1.0).clamp(0.0, 1.0)
 
     raw_params = torch.cat(
-        (delta_mu, torch.log(safe_gain_L).unsqueeze(-1), torch.log(safe_gain_C).unsqueeze(-1)),
+        (delta_mu, safe_gain_L.log().unsqueeze(-1), (chroma_weight * safe_gain_C.log()).unsqueeze(-1)),
         dim=-1,
     )  # (T, 5)
 
     cuts = detect_reference_cuts(ref_mu, ref_std_L, cfg.cut_threshold)
     smooth_params = _bilateral_temporal_fir(raw_params, ref_mu, cuts, cfg)
+    return src_mu, torch.cat(
+        (smooth_params[:, :3], smooth_params[:, 3:].exp().clamp(cfg.min_gain, cfg.max_gain)),
+        dim=1,
+    )
 
-    smooth_delta_mu = smooth_params[:, :3]
-    gain_L = torch.exp(smooth_params[:, 3]).clamp(cfg.min_gain, cfg.max_gain)
-    gain_C = torch.exp(smooth_params[:, 4]).clamp(cfg.min_gain, cfg.max_gain)
+
+def _apply_color_match(
+    src_rgb: torch.Tensor, src_mu: torch.Tensor, params: torch.Tensor
+) -> torch.Tensor:
+    src_lab = rgb_to_oklab(src_rgb)
+    gain_L = params[:, 3, None, None]
+    gain_C = params[:, 4, None, None]
 
     # Apply per-frame affine transfer in Oklab FP32:
     # L_out = (L - mu_L_src) * gain_L + (mu_L_src + smooth_delta_L)
     # a_out = (a - mu_a_src) * gain_C + (mu_a_src + smooth_delta_a)
     # b_out = (b - mu_b_src) * gain_C + (mu_b_src + smooth_delta_b)
-    target_mu = src_mu + smooth_delta_mu
-    L_out = (src_lab[..., 0] - src_mu[:, 0:1, None]) * gain_L[:, None, None] + target_mu[
+    target_mu = src_mu + params[:, :3]
+    L_out = (src_lab[..., 0] - src_mu[:, 0:1, None]) * gain_L + target_mu[
         :, 0:1, None
     ]
-    a_out = (src_lab[..., 1] - src_mu[:, 1:2, None]) * gain_C[:, None, None] + target_mu[
+    a_out = (src_lab[..., 1] - src_mu[:, 1:2, None]) * gain_C + target_mu[
         :, 1:2, None
     ]
-    b_out = (src_lab[..., 2] - src_mu[:, 2:3, None]) * gain_C[:, None, None] + target_mu[
+    b_out = (src_lab[..., 2] - src_mu[:, 2:3, None]) * gain_C + target_mu[
         :, 2:3, None
     ]
 
@@ -454,12 +493,30 @@ def rgb_fp32_to_p010le(
     - Applies zero-mean Bayer 8x8 ordered dithering (+-0.5 LSB) when ``apply_dither=True``.
     - Packs 10-bit codewords into the 10 MSBs of ``uint16`` (6 LSBs strictly zero).
     """
-    rgb_f32 = _validate_rgb_tensor(rgb, "rgb").clamp(0.0, 1.0)
-    num_frames, height, width, _ = rgb_f32.shape
+    _validate_rgb_tensor(rgb, "rgb")
+    packed = _allocate_p010(rgb, rgb.shape[0])
+    for start in range(0, rgb.shape[0], _COLOR_BATCH_FRAMES):
+        batch = slice(start, start + _COLOR_BATCH_FRAMES)
+        packed[batch] = _pack_p010_batch(rgb[batch], apply_dither=apply_dither)
+    return _p010_planes(packed, rgb.shape[1])
+
+
+def _allocate_p010(rgb: torch.Tensor, num_frames: int) -> torch.Tensor:
+    _, height, width, _ = rgb.shape
     if height % 2 != 0 or width % 2 != 0:
         raise ValueError(
             f"P010LE 4:2:0 requires even dimensions, got height={height}, width={width}."
         )
+    return rgb.new_empty((num_frames, height + height // 2, width), dtype=torch.uint16)
+
+
+def _p010_planes(packed: torch.Tensor, height: int) -> P010FrameBatch:
+    return P010FrameBatch(y_plane=packed[:, :height], uv_plane=packed[:, height:], packed=packed)
+
+
+def _pack_p010_batch(rgb: torch.Tensor, *, apply_dither: bool) -> torch.Tensor:
+    rgb_f32 = rgb.to(dtype=torch.float32).clamp(0.0, 1.0)
+    num_frames, height, width, _ = rgb_f32.shape
 
     r = rgb_f32[..., 0]
     g = rgb_f32[..., 1]
@@ -494,8 +551,7 @@ def rgb_fp32_to_p010le(
     cr_p010 = (cr_10 << 6).to(torch.uint16)
 
     uv_p010 = torch.stack((cb_p010, cr_p010), dim=-1).reshape(num_frames, height // 2, width)
-    packed = torch.cat((y_p010, uv_p010), dim=1).contiguous()
-    return P010FrameBatch(y_plane=y_p010, uv_plane=uv_p010, packed=packed)
+    return torch.cat((y_p010, uv_p010), dim=1)
 
 
 @torch.no_grad()
@@ -515,12 +571,19 @@ def oklab_color_match_to_p010le(
     overlap frames), trims ``[trim_left : T - trim_right]`` to retain only useful frames,
     and packs directly into MSB-aligned ``P010LE``.
     """
-    matched = match_oklab_temporal_fir(src_rgb, ref_rgb, roi=roi, config=config)
-    total_frames = matched.shape[0]
+    src_mu, params = _match_parameters(src_rgb, ref_rgb, roi, config)
+    total_frames = src_rgb.shape[0]
     end_idx = total_frames - trim_right if trim_right > 0 else total_frames
     if trim_left < 0 or trim_right < 0 or trim_left >= end_idx:
         raise ValueError(
             f"Invalid overlap trim [{trim_left}:{end_idx}] for total_frames={total_frames}."
         )
-    useful = matched[trim_left:end_idx]
-    return rgb_fp32_to_p010le(useful, apply_dither=apply_dither)
+    packed = _allocate_p010(src_rgb, end_idx - trim_left)
+    for start in range(trim_left, end_idx, _COLOR_BATCH_FRAMES):
+        end = min(start + _COLOR_BATCH_FRAMES, end_idx)
+        batch = slice(start, end)
+        matched = _apply_color_match(src_rgb[batch], src_mu[batch], params[batch])
+        packed[start - trim_left : end - trim_left] = _pack_p010_batch(
+            matched, apply_dither=apply_dither
+        )
+    return _p010_planes(packed, src_rgb.shape[1])

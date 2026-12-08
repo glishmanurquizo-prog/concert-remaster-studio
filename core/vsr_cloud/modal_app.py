@@ -23,6 +23,7 @@ import ast
 import contextlib
 import json
 import os
+import shlex
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
@@ -768,18 +769,17 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
     """Build Modal container image pinned to exact ComfyUI SHA + PyTorch cu130 + AST check."""
     sha = lock.comfyui.commit_sha
     vae_rel = lock.comfyui.vae_module_relpath
-    symbols_json = json.dumps(lock.comfyui.required_vae_ast_symbols)
-    ast_check_cmd = (
-        f"python3 -c 'import ast, json, pathlib; "
+    ast_check_script = (
+        f"import ast, pathlib; "
         f"p = pathlib.Path(\"{COMFYUI_DIR}/{vae_rel}\"); "
         f"tree = ast.parse(p.read_text(encoding=\"utf-8\")); "
         f"syms = set(); "
         f"[syms.add(getattr(n, a)) for n in ast.walk(tree) "
         f"for a in (\"name\", \"id\", \"attr\") if hasattr(n, a)]; "
-        f"req = json.loads({symbols_json!r}); "
+        f"req = {lock.comfyui.required_vae_ast_symbols!r}; "
         f"missing = [s for s in req if s not in syms]; "
         f"assert not missing, f\"Missing VAE AST symbols: {{missing}}\"; "
-        f"print(\"AST_SMOKE_OK\", req)'"
+        f"print(\"AST_SMOKE_OK\", req)"
     )
 
     return (
@@ -799,12 +799,14 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             "huggingface_hub>=0.29.0",
         )
         .run_commands(
-            f"git clone --filter=blob:none {lock.comfyui.repo} {COMFYUI_DIR}",
-            f"cd {COMFYUI_DIR} && git checkout {sha}",
+            f"git init {COMFYUI_DIR}",
+            f"cd {COMFYUI_DIR} && git remote add origin {shlex.quote(lock.comfyui.repo)}",
+            f"cd {COMFYUI_DIR} && git fetch --depth 1 origin {shlex.quote(sha)} && git checkout FETCH_HEAD",
             f"cd {COMFYUI_DIR} && test \"$(git rev-parse HEAD)\" = \"{sha}\"",
-            ast_check_cmd,
+            f"python3 -c {shlex.quote(ast_check_script)}",
         )
         .add_local_python_source("core")
+        .add_local_file(VERSIONS_LOCK_PATH, "/root/core/vsr_cloud/versions.lock.json")
     )
 
 

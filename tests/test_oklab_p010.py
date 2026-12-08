@@ -227,6 +227,34 @@ def test_end_to_end_oklab_color_match_to_p010le_with_overlap_trim() -> None:
     )
     assert batch.packed.shape == (12, 24, 16)
     assert int((batch.packed.to(torch.int32) & 0x3F).max().item()) == 0
+    matched = match_oklab_temporal_fir(src, ref)
+    expected = rgb_fp32_to_p010le(matched[4:-8], apply_dither=True)
+    assert torch.equal(batch.packed, expected.packed)
+
+
+def test_neutral_chroma_has_no_gain_jump_at_noise_floor() -> None:
+    eps = 1e-5
+    # Each frame is centered at neutral with radial spread just below or above eps.
+    spreads = torch.tensor([0.0, 0.99 * eps, 1.01 * eps, 2.0 * eps])
+    lab = torch.zeros((4, 2, 2, 3))
+    lab[..., 0] = 0.5
+    lab[:, 0, :, 1] = -spreads[:, None]
+    lab[:, 1, :, 1] = spreads[:, None]
+    src = oklab_to_rgb(lab)
+    lab[:, 0, :, 1] = -1e-3
+    lab[:, 1, :, 1] = 1e-3
+    ref = oklab_to_rgb(lab)
+
+    matched = match_oklab_temporal_fir(src, ref, config=BilateralFirConfig(radius=0, std_eps=eps))
+    a = rgb_to_oklab(matched)[..., 1]
+    matched_spreads = (a[:, 1, 0] - a[:, 0, 0]) / 2
+    assert torch.isfinite(matched).all()
+    assert matched_spreads[0] == 0.0
+    assert (matched_spreads[2] - matched_spreads[1]).abs() < 5e-7
+    assert matched_spreads[3] > 3.9 * eps
+
+    with pytest.raises(ValueError, match="std_eps"):
+        BilateralFirConfig(std_eps=-1.0)
 
 
 def test_oklab_roundtrip_accuracy() -> None:

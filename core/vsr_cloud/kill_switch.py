@@ -1,0 +1,349 @@
+"""Global 4-Stage Emergency Kill-Switch for Modal Serverless (ADR-07).
+
+Executes four deterministic containment stages:
+1. Freeze local orchestration queue (injectable SQLite ``BEGIN IMMEDIATE`` hook).
+2. Cancel every tracked Modal ``FunctionCall`` with ``terminate_containers=True``.
+3. Stop the deployed Modal ``App`` and invoke optional secondary provider stops.
+4. Poll ``modal container list --json`` and force ``modal container stop <id> -y``
+   until ``live_containers == 0`` is confirmed.
+
+All telemetry output is in technical Spanish without emojis and strictly redacted for
+credential prefixes (``ak-``, ``as-``, ``hf_``, ``rpa_``, ``ya29.``).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Sequence
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+_SECRET_PATTERN = re.compile(
+    r"(?:ak-|as-|hf_|rpa_|ya29\.)[A-Za-z0-9._\-]{4,}"
+    r"|(?i:token|secret|password|api_key)\s*[=:]\s*[^\s,;\"']+"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact Modal, HuggingFace, RunPod, and Google OAuth tokens from logs/telemetry."""
+    if not text:
+        return text
+    return _SECRET_PATTERN.sub("[REDACTED]", text)
+
+
+class StageResult(BaseModel):
+    """Execution record for a single Kill-Switch containment stage."""
+
+    stage: int
+    name: str
+    status: Literal["ok", "warn", "error"]
+    detail: str
+
+
+class KillSwitchReport(BaseModel):
+    """Structured final verdict returned after executing the 4-stage Kill-Switch."""
+
+    verified_zero: bool
+    live_containers: int
+    remaining_container_ids: list[str] = Field(default_factory=list)
+    cancelled_call_ids: list[str] = Field(default_factory=list)
+    stopped_container_ids: list[str] = Field(default_factory=list)
+    stages: list[StageResult] = Field(default_factory=list)
+    elapsed_s: float
+    telemetry_message: str
+
+
+CmdRunner = Callable[[list[str], float], tuple[int, str, str]]
+
+
+def _default_cmd_runner(
+    cmd: list[str],
+    timeout_s: float,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    """Run a CLI command safely without shell=True and with optional secret env injection."""
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    completed = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+        env=env,
+    )
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def _parse_modal_containers(stdout: str, app_name: str | None = None) -> list[str]:
+    """Extract live container IDs from ``modal container list --json`` output."""
+    raw = stdout.strip()
+    if not raw:
+        return []
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        items = data.get("containers", [])
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+
+    container_ids: list[str] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        cid = (
+            entry.get("Container ID")
+            or entry.get("container_id")
+            or entry.get("id")
+            or entry.get("task_id")
+        )
+        if not cid:
+            continue
+
+        entry_app = (
+            entry.get("App Name")
+            or entry.get("app_name")
+            or entry.get("App")
+            or entry.get("app")
+        )
+        if app_name and entry_app and str(entry_app) != app_name:
+            continue
+
+        container_ids.append(str(cid))
+    return container_ids
+
+
+def _default_cancel_modal_call(call_id: str) -> None:
+    """Cancel an active Modal FunctionCall and immediately terminate its container."""
+    import modal  # type: ignore[import-untyped]
+
+    fc = modal.FunctionCall.from_id(call_id)
+    fc.cancel(terminate_containers=True)
+
+
+class KillSwitchExecutor:
+    """Orchestrates the 4-stage emergency shutdown guaranteeing ``live_containers == 0``."""
+
+    def __init__(
+        self,
+        *,
+        app_name: str = "concert-remaster-studio-v2",
+        modal_cli: str = "modal",
+        modal_env: dict[str, str] | None = None,
+        freeze_queue_cb: Callable[[], None] | None = None,
+        cancel_call_cb: Callable[[str], None] | None = None,
+        stop_app_cb: Callable[[str], None] | None = None,
+        secondary_stop_cbs: Sequence[tuple[str, Callable[[], None]]] = (),
+        cmd_runner: CmdRunner | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        max_poll_attempts: int = 6,
+        poll_interval_s: float = 2.0,
+        cmd_timeout_s: float = 20.0,
+    ) -> None:
+        self.app_name = app_name
+        self.modal_cli = modal_cli
+        self.modal_env = modal_env
+        self.freeze_queue_cb = freeze_queue_cb
+        self.cancel_call_cb = cancel_call_cb or _default_cancel_modal_call
+        self.stop_app_cb = stop_app_cb
+        self.secondary_stop_cbs = list(secondary_stop_cbs)
+        self.cmd_runner = cmd_runner or (
+            lambda cmd, timeout: _default_cmd_runner(cmd, timeout, self.modal_env)
+        )
+        self.sleep_fn = sleep_fn
+        self.max_poll_attempts = max(1, max_poll_attempts)
+        self.poll_interval_s = max(0.0, poll_interval_s)
+        self.cmd_timeout_s = cmd_timeout_s
+
+    def execute(self, active_call_ids: Sequence[str] = ()) -> KillSwitchReport:
+        """Run all 4 Kill-Switch stages and verify ``live_containers == 0``."""
+        t0 = time.monotonic()
+        stages: list[StageResult] = []
+        cancelled_call_ids: list[str] = []
+        stopped_container_ids: list[str] = []
+
+        # Stage 1: Freeze local queue
+        try:
+            if self.freeze_queue_cb is not None:
+                self.freeze_queue_cb()
+                detail = "Cola local congelada correctamente."
+            else:
+                detail = "Sin cola local adjunta; estado de paro registrado."
+            stages.append(
+                StageResult(stage=1, name="freeze_local_queue", status="ok", detail=detail)
+            )
+        except Exception as exc:
+            stages.append(
+                StageResult(
+                    stage=1,
+                    name="freeze_local_queue",
+                    status="error",
+                    detail=redact_secrets(f"Fallo al congelar cola local: {exc}"),
+                )
+            )
+
+        # Stage 2: Cancel active FunctionCalls (terminate_containers=True)
+        cancel_errors: list[str] = []
+        for call_id in active_call_ids:
+            try:
+                self.cancel_call_cb(call_id)
+                cancelled_call_ids.append(call_id)
+            except Exception as exc:
+                cancel_errors.append(redact_secrets(f"{call_id}: {exc}"))
+
+        if cancel_errors:
+            stages.append(
+                StageResult(
+                    stage=2,
+                    name="cancel_function_calls",
+                    status="warn",
+                    detail=(
+                        f"Cancelados {len(cancelled_call_ids)}/{len(active_call_ids)} calls; "
+                        f"incidencias: {'; '.join(cancel_errors)}"
+                    ),
+                )
+            )
+        else:
+            stages.append(
+                StageResult(
+                    stage=2,
+                    name="cancel_function_calls",
+                    status="ok",
+                    detail=f"Cancelados {len(cancelled_call_ids)} FunctionCalls activos.",
+                )
+            )
+
+        # Stage 3: Stop Modal App + optional secondary providers (RunPod/Colab)
+        stop_errors: list[str] = []
+        try:
+            if self.stop_app_cb is not None:
+                self.stop_app_cb(self.app_name)
+            else:
+                rc, _, stderr = self.cmd_runner(
+                    [self.modal_cli, "app", "stop", self.app_name],
+                    self.cmd_timeout_s,
+                )
+                if rc != 0 and "not found" not in stderr.lower():
+                    stop_errors.append(
+                        redact_secrets(f"modal app stop rc={rc}: {stderr.strip()}")
+                    )
+        except Exception as exc:
+            stop_errors.append(redact_secrets(f"app.stop error: {exc}"))
+
+        for provider_name, stop_cb in self.secondary_stop_cbs:
+            try:
+                stop_cb()
+            except Exception as exc:
+                stop_errors.append(redact_secrets(f"{provider_name}: {exc}"))
+
+        stages.append(
+            StageResult(
+                stage=3,
+                name="stop_app_and_providers",
+                status="warn" if stop_errors else "ok",
+                detail=(
+                    redact_secrets(f"Detencion con alertas: {'; '.join(stop_errors)}")
+                    if stop_errors
+                    else f"App '{self.app_name}' y proveedores secundarios detenidos."
+                ),
+            )
+        )
+
+        # Stage 4: Poll `modal container list --json` and force stop until live_containers == 0
+        remaining: list[str] = []
+        stage4_errors: list[str] = []
+        verified_zero = False
+
+        for attempt in range(1, self.max_poll_attempts + 1):
+            try:
+                rc, stdout, stderr = self.cmd_runner(
+                    [self.modal_cli, "container", "list", "--json"],
+                    self.cmd_timeout_s,
+                )
+                if rc != 0:
+                    stage4_errors.append(
+                        redact_secrets(f"poll #{attempt} rc={rc}: {stderr.strip()}")
+                    )
+                    if attempt < self.max_poll_attempts:
+                        self.sleep_fn(self.poll_interval_s)
+                    continue
+
+                remaining = _parse_modal_containers(stdout, app_name=self.app_name)
+            except Exception as exc:
+                stage4_errors.append(redact_secrets(f"poll #{attempt} parse/exec error: {exc}"))
+                if attempt < self.max_poll_attempts:
+                    self.sleep_fn(self.poll_interval_s)
+                continue
+
+            if len(remaining) == 0:
+                verified_zero = True
+                break
+
+            # Force-stop every live container
+            for cid in remaining:
+                try:
+                    stop_rc, _, stop_err = self.cmd_runner(
+                        [self.modal_cli, "container", "stop", cid, "-y"],
+                        self.cmd_timeout_s,
+                    )
+                    if stop_rc == 0:
+                        if cid not in stopped_container_ids:
+                            stopped_container_ids.append(cid)
+                    else:
+                        stage4_errors.append(
+                            redact_secrets(f"stop {cid} rc={stop_rc}: {stop_err.strip()}")
+                        )
+                except Exception as exc:
+                    stage4_errors.append(redact_secrets(f"stop {cid} error: {exc}"))
+
+            if attempt < self.max_poll_attempts:
+                self.sleep_fn(self.poll_interval_s)
+
+        live_count = 0 if verified_zero else (len(remaining) if remaining else -1)
+        if verified_zero:
+            s4_status: Literal["ok", "warn", "error"] = "ok"
+            s4_detail = (
+                f"Verificado live_containers == 0 "
+                f"(contenedores forzados: {len(stopped_container_ids)})."
+            )
+        else:
+            s4_status = "error"
+            s4_detail = redact_secrets(
+                f"NO se pudo confirmar live_containers == 0 "
+                f"(restantes={live_count}, errores={'; '.join(stage4_errors)})."
+            )
+
+        stages.append(
+            StageResult(
+                stage=4,
+                name="verify_zero_live_containers",
+                status=s4_status,
+                detail=s4_detail,
+            )
+        )
+
+        elapsed_s = round(time.monotonic() - t0, 3)
+        telemetry = (
+            f"Kill-Switch completado en {elapsed_s:.2f}s: live_containers=0 confirmado."
+            if verified_zero
+            else f"ALERTA Kill-Switch ({elapsed_s:.2f}s): live_containers={live_count}; "
+            f"revisar consola Modal inmediatamente."
+        )
+
+        return KillSwitchReport(
+            verified_zero=verified_zero,
+            live_containers=live_count,
+            remaining_container_ids=[] if verified_zero else remaining,
+            cancelled_call_ids=cancelled_call_ids,
+            stopped_container_ids=stopped_container_ids,
+            stages=stages,
+            elapsed_s=elapsed_s,
+            telemetry_message=redact_secrets(telemetry),
+        )

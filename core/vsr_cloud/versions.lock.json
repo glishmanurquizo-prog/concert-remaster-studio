@@ -1,0 +1,60 @@
+{
+  "schema_version": "2.0.0",
+  "verified_at": "2026-12-08",
+  "verified_hardware": "NVIDIA RTX PRO 6000 Blackwell (sm_120) on Modal SDK 1.7.0 Starter",
+  "comfyui": {
+    "repo": "https://github.com/comfyanonymous/ComfyUI.git",
+    "commit_sha": "4c2b826d74a1827f5cc4a706608fc4653ed12972",
+    "vae_module_relpath": "comfy/ldm/seedvr/vae.py",
+    "required_vae_ast_symbols": [
+      "_fp16_accumulate_wanted",
+      "_offload_caches_for",
+      "InflatedCausalConv3d",
+      "CausalMemoryCache"
+    ]
+  },
+  "runtime": {
+    "python_version": "3.12",
+    "cuda_version": "13.0",
+    "pytorch_index_url": "https://download.pytorch.org/whl/cu130",
+    "comfy_kitchen_spec": "comfy-kitchen[cublas]>=0.2.42",
+    "modal_sdk_min_version": "1.7.0",
+    "nvidia_driver_capabilities": "compute,video,utility"
+  },
+  "models": {
+    "dit": {
+      "filename": "seedvr2_3b_mxfp8.safetensors",
+      "expected_size_gb": 3.56,
+      "precision": "mxfp8"
+    },
+    "vae": {
+      "filename": "seedvr2_ema_vae_fp16.safetensors",
+      "expected_size_gb": 0.478,
+      "precision": "fp16"
+    }
+  },
+  "silicon_profiles": {
+    "sm_120": {
+      "gpu_name": "RTX-PRO-6000",
+      "vae_encode_fp16_conv3d": true,
+      "vae_decode_fp16_conv3d": true,
+      "max_slice_latents": 8,
+      "tile_grid": [2, 2],
+      "tile_size_hw": [640, 960],
+      "tile_overlap_hw": [80, 112],
+      "reference_canvas_hw": [1200, 1808],
+      "empirical_notes": "VAEEncode fp16_conv3d verified -11.7% latency at PSNR 55.05 dB with 2x2 static 640x960 ov=(80,112) over 1200x1808"
+    },
+    "sm_100": {
+      "gpu_name": "B200",
+      "vae_encode_fp16_conv3d": false,
+      "vae_decode_fp16_conv3d": true,
+      "max_slice_latents": 12,
+      "tile_grid": [2, 2],
+      "tile_size_hw": [640, 960],
+      "tile_overlap_hw": [80, 112],
+      "reference_canvas_hw": [1200, 1808],
+      "empirical_notes": "VAEEncode fp16_conv3d disabled on sm_100/B200 (+23% regression per ADR-01)"
+    }
+  }
+}

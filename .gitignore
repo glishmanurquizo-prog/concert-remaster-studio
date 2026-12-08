@@ -1,0 +1,53 @@
+# Python & uv virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Local Studio secrets & state (ADR-07)
+vault.enc
+.env
+.env.*
+studio.db
+studio.db*
+
+# Media assets, intermediates & masters (ADR-02 / ADR-05)
+*.mp4
+*.mkv
+*.mov
+*.vob
+*.mpg
+*.mpeg
+*.m2v
+*.ac3
+*.flac
+*.wav
+*.yuv
+*.p010
+
+# Model weights, TensorRT engines & temporary atomic artifacts
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.engine
+*.plan
+*.tmp
+*.log
+
+# Frontend / Node (Milestone 1.2+)
+node_modules/
+apps/web/dist/
+apps/web/.vite/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store

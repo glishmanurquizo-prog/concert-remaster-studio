@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.26.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "concert-remaster-studio"
+version = "2.0.0"
+description = "Concert Remaster Studio v2.0 — Forensic 10-bit DVD-to-HD Remastering Pipeline on Blackwell & Modal Serverless"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "modal>=1.7.0",
+    "numpy>=2.1.0",
+    "pydantic>=2.10.0",
+    "torch>=2.6.0",
+]
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "cryptography>=44.0.0",
+    "websockets>=14.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.9.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.9.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]

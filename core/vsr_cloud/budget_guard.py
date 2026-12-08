@@ -162,9 +162,9 @@ def estimate_batch_cost(
         vfi_usd=round(vfi_usd, 6),
         seal_usd=round(seal_usd, 6),
         estimated_usd=round(estimated_usd, 6),
-        buffered_usd=round(buffered_usd, 6),
+        buffered_usd=buffered_usd,
         safety_margin=safety_margin,
-        projected_volume_gib=round(current_volume_gib + temp_gib, 3),
+        projected_volume_gib=current_volume_gib + temp_gib,
         rate_card_source=rc.source,
     )
 

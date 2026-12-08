@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+import modal
 from pydantic import BaseModel, Field
 
 from apps.api.db.connection import StudioDatabase, utc_now_iso
 from apps.api.services.vault import CredentialVault
-from core.vsr_cloud.kill_switch import redact_secrets
 from core.vsr_cloud.modal_app import WORK_VOL_NAME
 
 
@@ -27,26 +27,22 @@ class ReconciliationReport(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
-def _poll_modal_call_status(call_id: str) -> str:
+def _poll_modal_call_status(call_id: str, vault: CredentialVault) -> str:
     """Return 'done', 'running', or 'failed' for a persisted Modal ``FunctionCall``."""
-    import modal
-
-    fc = modal.FunctionCall.from_id(call_id)
-    try:
-        fc.get(timeout=0)
-        return "done"
-    except TimeoutError:
-        return "running"
-    except Exception:
-        return "failed"
+    with vault.modal_client() as client:
+        fc = modal.FunctionCall.from_id(call_id, client=client)
+        try:
+            fc.get(timeout=0)
+            return "done"
+        except TimeoutError:
+            return "running"
 
 
-def _list_volume_done_markers(batch_id: str, work_vol_name: str = WORK_VOL_NAME) -> set[str]:
+def _list_volume_done_markers(batch_id: str, vault: CredentialVault) -> set[str]:
     """List completed ``seg_XXXX.done.json`` markers from Modal Volume."""
-    import modal
-
-    vol = modal.Volume.from_name(work_vol_name)
-    entries = vol.listdir(f"{batch_id}/segments")
+    with vault.modal_client() as client:
+        vol = modal.Volume.from_name(WORK_VOL_NAME, client=client)
+        entries = vol.listdir(f"{batch_id}/segments")
     markers: set[str] = set()
     for entry in entries:
         path = str(getattr(entry, "path", ""))
@@ -82,13 +78,13 @@ def reconcile_batch_state(
         return report
 
     done_markers: set[str] = set()
-    lister = volume_lister or _list_volume_done_markers
+    lister = volume_lister or (lambda bid: _list_volume_done_markers(bid, vault))
     try:
         done_markers = lister(batch_id)
-    except Exception as exc:
-        report.notes.append(redact_secrets(f"Volume.listdir omitido/no disponible: {exc}"))
+    except Exception:
+        report.notes.append("No se pudo consultar el volumen Modal.")
 
-    poller = call_poller or _poll_modal_call_status
+    poller = call_poller or (lambda cid: _poll_modal_call_status(cid, vault))
     now = utc_now_iso()
 
     with db.write_tx() as conn:
@@ -114,9 +110,10 @@ def reconcile_batch_state(
             if call_id:
                 try:
                     remote_state = poller(str(call_id))
-                except Exception as exc:
-                    remote_state = "failed"
-                    report.notes.append(redact_secrets(f"FunctionCall {call_id}: {exc}"))
+                except Exception:
+                    report.still_running += 1
+                    report.notes.append(f"No se pudo verificar la llamada Modal {call_id}.")
+                    continue
 
                 if remote_state == "done":
                     conn.execute(

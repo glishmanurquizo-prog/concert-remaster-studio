@@ -127,7 +127,7 @@ export interface GpuSlotSnapshot {
 
 export interface CloudStatusSnapshot {
   app_name: string;
-  live_containers: number;
+  live_containers: number | null;
   max_containers: number;
   kill_switch_frozen: boolean;
   spent_today_usd: number;

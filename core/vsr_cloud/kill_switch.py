@@ -83,21 +83,18 @@ def _default_cmd_runner(
 
 def _parse_modal_containers(stdout: str, app_name: str | None = None) -> list[str]:
     """Extract live container IDs from ``modal container list --json`` output."""
-    raw = stdout.strip()
-    if not raw:
-        return []
-    data = json.loads(raw)
+    data = json.loads(stdout)
     if isinstance(data, dict):
-        items = data.get("containers", [])
-    elif isinstance(data, list):
-        items = data
+        items = data.get("containers")
     else:
-        return []
+        items = data
+    if not isinstance(items, list):
+        raise ValueError("Respuesta de contenedores Modal invalida.")
 
     container_ids: list[str] = []
     for entry in items:
         if not isinstance(entry, dict):
-            continue
+            raise ValueError("Registro de contenedor Modal invalido.")
         cid = (
             entry.get("Container ID")
             or entry.get("container_id")
@@ -105,7 +102,7 @@ def _parse_modal_containers(stdout: str, app_name: str | None = None) -> list[st
             or entry.get("task_id")
         )
         if not cid:
-            continue
+            raise ValueError("Registro de contenedor Modal sin identificador.")
 
         entry_app = (
             entry.get("App Name")
@@ -113,7 +110,7 @@ def _parse_modal_containers(stdout: str, app_name: str | None = None) -> list[st
             or entry.get("App")
             or entry.get("app")
         )
-        if app_name and entry_app and str(entry_app) != app_name:
+        if app_name and entry_app != app_name:
             continue
 
         container_ids.append(str(cid))

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import inspect
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from core.vsr_cloud import modal_app
 from core.vsr_cloud.budget_guard import validate_modal_finops_spec
@@ -268,4 +271,31 @@ def test_atomic_write_bytes_creates_clean_file_without_leftover_tmp(tmp_path: Pa
     target = tmp_path / "nested" / "seg_0000.done.json"
     atomic_write_bytes(target, b'{"ok": true}')
     assert target.read_bytes() == b'{"ok": true}'
-    assert not target.with_suffix(".json.tmp").exists()
+    assert not list(target.parent.glob("*.tmp"))
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed in PATH",
+)
+def test_stage2_stream_preserves_exact_packet_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_command = modal_app.build_stage2_nvenc_cmd
+
+    def cpu_command(output: str, *, width: int, height: int, fps) -> list[str]:
+        cmd = real_command(output, width=width, height=height, fps=fps)
+        return [*cmd[:cmd.index("-c:v")], "-c:v", "ffv1", "-pix_fmt", "yuv420p10le", output]
+
+    monkeypatch.setattr(modal_app, "build_stage2_nvenc_cmd", cpu_command)
+    restored = torch.full((617, 16, 16, 3), 0.25, dtype=torch.float16)
+    reference = torch.full_like(restored, 0.4)
+    output = tmp_path / "test_segment.mkv"
+    with pytest.raises(ValueError, match="requires FP16"):
+        modal_app._stream_stage2_nvenc(output, restored.float(), reference, fps=NTSC_2997)
+    modal_app._stream_stage2_nvenc(
+        output, restored, reference, fps=NTSC_2997, trim_left=8, trim_right=9
+    )
+    packets = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(output),
+    ], text=True)
+    assert int(packets.strip()) == 600

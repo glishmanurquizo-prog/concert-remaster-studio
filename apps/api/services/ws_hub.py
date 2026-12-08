@@ -21,10 +21,11 @@ class StudioWebSocketHub:
     async def connect(self, websocket: WebSocket, *, last_seq: int = 0) -> None:
         """Accept connection, replay missed ``app_events`` where ``seq > last_seq``, and register."""
         await websocket.accept()
-        missed = self.db.fetch_events_since(last_seq=last_seq)
-        for event in missed:
-            await websocket.send_json(event)
         async with self._lock:
+            while missed := self.db.fetch_events_since(last_seq=last_seq):
+                for event in missed:
+                    await websocket.send_json(event)
+                last_seq = missed[-1]["seq"]
             self._clients.add(websocket)
 
     async def disconnect(self, websocket: WebSocket) -> None:
@@ -39,20 +40,12 @@ class StudioWebSocketHub:
         tag: str = "SYSTEM",
     ) -> dict[str, Any]:
         """Persist event to ``app_events`` (redacting secrets) and push to all active clients."""
-        event = self.db.append_event(event_type, payload, tag=tag)
         async with self._lock:
-            clients = list(self._clients)
-
-        stale: list[WebSocket] = []
-        for ws in clients:
-            try:
-                await ws.send_json(event)
-            except Exception:
-                stale.append(ws)
-
-        if stale:
-            async with self._lock:
-                for ws in stale:
+            event = self.db.append_event(event_type, payload, tag=tag)
+            for ws in tuple(self._clients):
+                try:
+                    await ws.send_json(event)
+                except Exception:
                     self._clients.discard(ws)
         return event
 

@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -102,6 +103,7 @@ def launch_edge_app(
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-background-mode",
             "--window-size=1440,920",
         ]
     )
@@ -129,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
     job_guard = WindowsJobGuard()
     job_attached = job_guard.attach_current_process()
     logger.info("Windows Job Object KILL_ON_JOB_CLOSE activo=%s", job_attached)
+    if sys.platform == "win32" and not job_attached:
+        logger.error("No se pudo proteger el arbol de procesos de Studio.")
+        return 1
 
     host = "127.0.0.1"
     port = pick_available_port(host=host, preferred=args.port)
@@ -144,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         log_level="warning",
         access_log=False,
         loop="asyncio",
+        timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(uv_config)
 
@@ -152,23 +158,29 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("Servidor local no respondio en /api/health dentro del limite.")
             return
         logger.info("Servidor listo en http://%s:%d (SQLite WAL activo)", host, port)
-        if not args.no_browser:
-            proc = launch_edge_app(
-                host=host,
-                port=port,
-                session_token=token,
-                profile_dir=settings.resolved_edge_profile_dir,
-            )
-            if proc is None:
-                logger.warning("msedge.exe no encontrado; abra http://%s:%d manualmente.", host, port)
+        if args.no_browser:
+            return
+        profile_root = settings.resolved_edge_profile_dir
+        try:
+            profile_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=profile_root, ignore_cleanup_errors=True) as profile:
+                proc = launch_edge_app(
+                    host=host, port=port, session_token=token, profile_dir=Path(profile)
+                )
+                if proc is None:
+                    logger.warning("msedge.exe no encontrado; abra http://%s:%d manualmente.", host, port)
+                    return
+                proc.wait()
+                server.should_exit = True
+        except OSError:
+            logger.error("No se pudo iniciar la ventana de Microsoft Edge.")
 
     t = threading.Thread(target=_open_browser_when_ready, daemon=True)
     t.start()
 
-    try:
-        server.run()
-    finally:
-        job_guard.close()
+    # Closing this handle here would kill the launcher itself before normal Python exit.
+    # Windows closes it at process teardown, terminating any remaining descendants.
+    server.run()
     return 0
 
 

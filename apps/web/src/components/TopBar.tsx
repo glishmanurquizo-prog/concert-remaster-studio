@@ -19,7 +19,7 @@ export function TopBar({
   onOpenVault,
   onTriggerKillSwitch,
 }: TopBarProps) {
-  const liveContainers = cloud?.live_containers ?? 0;
+  const liveContainers = cloud?.live_containers ?? null;
   const maxContainers = cloud?.max_containers ?? 10;
   const spentToday = cloud?.spent_today_usd ?? 0;
   const maxDaily = cloud?.max_daily_usd ?? 25;
@@ -73,10 +73,10 @@ export function TopBar({
             <span className="text-slate-400">Contenedores</span>
             <span
               className={`font-mono-tabular font-semibold ${
-                liveContainers > 0 ? "text-amber-400" : "text-emerald-400"
+                liveContainers === 0 ? "text-emerald-400" : "text-amber-400"
               }`}
             >
-              {liveContainers}/{maxContainers}
+              {liveContainers === null ? "Sin verificar" : `${liveContainers}/${maxContainers}`}
             </span>
             {lastKillReport?.verified_zero && (
               <span className="rounded bg-emerald-950 px-1.5 py-0.5 font-mono-tabular text-[10px] text-emerald-300">

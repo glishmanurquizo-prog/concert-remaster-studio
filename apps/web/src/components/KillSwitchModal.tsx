@@ -3,6 +3,7 @@ import type { KillSwitchReport } from "../types/studio";
 interface KillSwitchModalProps {
   report: KillSwitchReport | null;
   killSwitchFrozen: boolean;
+  resetError: string;
   onClose: () => void;
   onResetQueue: () => Promise<void>;
 }
@@ -10,6 +11,7 @@ interface KillSwitchModalProps {
 export function KillSwitchModal({
   report,
   killSwitchFrozen,
+  resetError,
   onClose,
   onResetQueue,
 }: KillSwitchModalProps) {
@@ -29,7 +31,8 @@ export function KillSwitchModal({
                 : "bg-rose-950 text-rose-300"
             }`}
           >
-            live_containers == {report.live_containers}
+            {report.verified_zero || report.live_containers > 0
+              ? `Contenedores: ${report.live_containers}` : "Contenedores sin verificar"}
           </span>
         </div>
 
@@ -62,6 +65,7 @@ export function KillSwitchModal({
           ))}
         </div>
 
+        {resetError && <p role="alert" className="mt-3 text-xs text-rose-300">{resetError}</p>}
         <div className="mt-4 flex justify-end gap-2">
           {killSwitchFrozen && report.verified_zero && (
             <button

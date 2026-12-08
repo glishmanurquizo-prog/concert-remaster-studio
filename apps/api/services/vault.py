@@ -12,19 +12,23 @@ Security invariants:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import ctypes
 import ctypes.wintypes as wintypes
 import json
 import os
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import modal
 from cryptography.fernet import Fernet
 from pydantic import BaseModel
 
-from core.vsr_cloud.kill_switch import redact_secrets
 from core.vsr_cloud.modal_app import atomic_write_bytes
 
 SUPPORTED_CREDENTIAL_KEYS: tuple[str, ...] = (
@@ -35,6 +39,7 @@ SUPPORTED_CREDENTIAL_KEYS: tuple[str, ...] = (
 )
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
+_ENV_CLIENT_LOCK = threading.Lock()
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -80,12 +85,13 @@ def dpapi_protect(plaintext: bytes, entropy: bytes = b"ConcertRemasterStudioV2")
         CRYPTPROTECT_UI_FORBIDDEN,
         ctypes.byref(out_blob),
     )
-    if not ok:
-        raise ctypes.WinError()
     try:
+        if not ok:
+            raise ctypes.WinError()
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        kernel32.LocalFree(out_blob.pbData)
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
 
 
 def dpapi_unprotect(ciphertext: bytes, entropy: bytes = b"ConcertRemasterStudioV2") -> bytes:
@@ -124,12 +130,13 @@ def dpapi_unprotect(ciphertext: bytes, entropy: bytes = b"ConcertRemasterStudioV
         CRYPTPROTECT_UI_FORBIDDEN,
         ctypes.byref(out_blob),
     )
-    if not ok:
-        raise ctypes.WinError()
     try:
+        if not ok:
+            raise ctypes.WinError()
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        kernel32.LocalFree(out_blob.pbData)
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
 
 
 def mask_secret_suffix(secret: str | None) -> str:
@@ -172,6 +179,7 @@ class CredentialVault:
 
     def __init__(self, vault_path: Path) -> None:
         self.vault_path = Path(vault_path)
+        self._write_lock = threading.Lock()
 
     def _load_envelope(self) -> dict[str, Any] | None:
         if not self.vault_path.is_file():
@@ -194,6 +202,10 @@ class CredentialVault:
 
     def save_credentials(self, updates: dict[str, str | None]) -> VaultStatusResponse:
         """Merge ``updates`` into ``vault.enc`` encrypted with DPAPI + Fernet atomically."""
+        with self._write_lock:
+            return self._save_credentials(updates)
+
+    def _save_credentials(self, updates: dict[str, str | None]) -> VaultStatusResponse:
         current = self.load_credentials() if self.vault_path.is_file() else {}
         for key, value in updates.items():
             if key not in SUPPORTED_CREDENTIAL_KEYS:
@@ -265,6 +277,27 @@ class CredentialVault:
             return {"MODAL_TOKEN_ID": tid, "MODAL_TOKEN_SECRET": tsec}
         return {}
 
+    @contextlib.contextmanager
+    def modal_client(
+        self, credentials: tuple[str | None, str | None, str] | None = None
+    ) -> Iterator[modal.Client]:
+        """Scope an authenticated Modal connection to the operation that owns it."""
+        token_id, token_secret, _ = credentials or self.get_modal_credentials()
+        if token_id and token_secret:
+            client = modal.Client.from_credentials(token_id, token_secret)
+            try:
+                yield client
+            finally:
+                client.close()
+        else:
+            # The SDK shares from_env() globally, so only one Studio operation may own it.
+            with _ENV_CLIENT_LOCK:
+                client = modal.Client.from_env()
+                try:
+                    yield client
+                finally:
+                    client.close()
+
 
 async def test_modal_credentials_live(
     vault: CredentialVault,
@@ -273,8 +306,6 @@ async def test_modal_credentials_live(
     override_token_secret: str | None = None,
 ) -> ModalCredentialTestResult:
     """Validate Modal credentials using ``modal.Client.from_credentials()`` and always close it."""
-    import modal
-
     if override_token_id and override_token_secret:
         token_id, token_secret, source = (
             override_token_id.strip(),
@@ -291,31 +322,20 @@ async def test_modal_credentials_live(
             detail="Credenciales Modal no configuradas en boveda ni en ~/.modal.toml.",
         )
 
-    client: Any = None
+    def check() -> None:
+        with vault.modal_client((token_id, token_secret, source)) as client:
+            modal.Workspace.from_context(client=client).hydrate()
+
     try:
-        if token_id and token_secret:
-            client = await modal.Client.from_credentials.aio(token_id, token_secret)
-        else:
-            client = await modal.Client.from_env.aio()
-        # Lightweight ping via client health/hello if available, otherwise successful auth suffices
+        await asyncio.to_thread(check)
         return ModalCredentialTestResult(
             ok=True,
             source=source,
             detail=f"Autenticacion Modal verificada correctamente (origen: {source}).",
         )
-    except Exception as exc:
+    except Exception:
         return ModalCredentialTestResult(
             ok=False,
             source=source,
-            detail=redact_secrets(f"Fallo de autenticacion Modal ({source}): {exc}"),
+            detail=f"Fallo de autenticacion Modal (origen: {source}).",
         )
-    finally:
-        if client is not None:
-            close_aio = getattr(getattr(client, "close", None), "aio", None)
-            try:
-                if callable(close_aio):
-                    await close_aio()
-                elif hasattr(client, "close"):
-                    client.close()
-            except Exception:
-                pass

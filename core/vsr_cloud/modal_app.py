@@ -25,15 +25,19 @@ import json
 import os
 import shlex
 import subprocess
+import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import modal
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 # ---------------------------------------------------------------------------
 # Architectural Constants & Hard Silicon Guards (ADR-01 / ADR-02 / ADR-03)
@@ -569,6 +573,48 @@ def build_stage2_nvenc_cmd(
     ]
 
 
+def _stream_stage2_nvenc(
+    output: Path,
+    rest_ext: Tensor,
+    ref_ext: Tensor,
+    *,
+    fps: Fraction,
+    trim_left: int = 0,
+    trim_right: int = 0,
+) -> None:
+    import torch
+
+    from core.color_and_vfi.oklab_p010 import iter_oklab_p010le
+
+    if rest_ext.dtype != torch.float16 or ref_ext.dtype != torch.float16:
+        raise ValueError("Stage 2 requires FP16 restored frames and reference frames.")
+    _, height, width, _ = rest_ext.shape
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp_dir:
+        temp_video = Path(tmp_dir) / output.name
+        cmd = build_stage2_nvenc_cmd(str(temp_video), width=width, height=height, fps=fps)
+        # Drain encoder diagnostics separately so stderr cannot block the stdin producer.
+        with (
+            tempfile.TemporaryFile() as errors,
+            subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors) as encoder,
+        ):
+            assert encoder.stdin is not None
+            try:
+                with encoder.stdin as pipe:
+                    for batch in iter_oklab_p010le(
+                        rest_ext, ref_ext, trim_left=trim_left, trim_right=trim_right
+                    ):
+                        pipe.write(batch.to_le_bytes())
+            except BrokenPipeError:
+                encoder.wait()
+                errors.seek(0)
+                raise RuntimeError(errors.read().decode(errors="replace").strip()) from None
+            if encoder.wait() != 0:
+                errors.seek(0)
+                raise RuntimeError(errors.read().decode(errors="replace").strip())
+        atomic_commit_file(temp_video, output)
+
+
 def build_stage3_master_nvenc_cmd(
     input_concat_path: str,
     output_video_path: str,
@@ -736,12 +782,19 @@ def build_dual_delivery_cmds(
 def atomic_write_bytes(dest_path: Path, payload: bytes) -> Path:
     """Write ``payload`` to ``.tmp``, verify byte size, and atomically ``os.replace``."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
-    tmp_path.write_bytes(payload)
-    if tmp_path.stat().st_size != len(payload):
-        tmp_path.unlink(missing_ok=True)
-        raise OSError(f"Atomic write verification failed for {dest_path}")
-    os.replace(tmp_path, dest_path)
+    with tempfile.NamedTemporaryFile(
+        dir=dest_path.parent, prefix=f".{dest_path.name}.", suffix=".tmp", delete=False
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(payload)
+            tmp.close()
+            if tmp_path.stat().st_size != len(payload):
+                raise OSError(f"Atomic write verification failed for {dest_path}")
+            os.replace(tmp_path, dest_path)
+        finally:
+            tmp.close()
+            tmp_path.unlink(missing_ok=True)
     return dest_path
 
 
@@ -930,7 +983,7 @@ def stage1_prepare_chunks(
     image=blackwell_image,
     gpu="RTX-PRO-6000",
     cpu=(2.0, 4.0),
-    memory=(16384, 24576),
+    memory=(16384, 32768),
     scaledown_window=5,
     enable_memory_snapshot=True,
     timeout=1800,
@@ -973,13 +1026,33 @@ class Stage2Worker:
         fps_num: int = 30000,
         fps_den: int = 1001,
     ) -> dict[str, Any]:
-        """Process one 600f+overlap segment and commit atomic ``seg_XXXX.done.json``."""
-        t0 = time.monotonic()
-        tiles = compute_static_2x2_tile_grid(canvas_h=height, canvas_w=width)
-        dit_passes = plan_dit_passes(STAGE1_USEFUL_FRAMES + STAGE1_OVERLAP_FRAMES * 2 + 1)
+        """Encode the padded FP16 tensors for a Stage 1 chunk and publish its completion marker."""
+        import torch
 
-        seg_dir = Path(WORK_MOUNT) / job_id / "segments"
-        done_marker = seg_dir / f"seg_{segment_index:04d}.done.json"
+        t0 = time.monotonic()
+        job_dir = Path(WORK_MOUNT) / job_id
+        seg_dir = job_dir / "segments"
+        prefix = f"seg_{segment_index:04d}"
+        manifest = json.loads((job_dir / "stage1_manifest.json").read_text(encoding="utf-8"))
+        chunk = manifest["chunks"][segment_index]
+        frames = int(chunk["total_model_frames"])
+        rest_ext, ref_ext = (
+            torch.load(seg_dir / f"{prefix}.{name}.pt", mmap=True, weights_only=True, map_location="cpu")
+            for name in ("rest_ext", "ref_ext")
+        )
+        for tensor in (rest_ext, ref_ext):
+            if (not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float16
+                or tensor.ndim != 4 or tensor.shape[0] != frames or tensor.shape[-1] != 3):
+                raise ValueError("Stage 2 expects padded FP16 THWC tensors matching the chunk manifest.")
+        _, height, width, _ = rest_ext.shape
+        tiles = compute_static_2x2_tile_grid(canvas_h=height, canvas_w=width)
+        dit_passes = plan_dit_passes(frames)
+        fps = Fraction(fps_num, fps_den)
+        output = seg_dir / f"{prefix}.mp4"
+        _stream_stage2_nvenc(
+            output, rest_ext.to("cuda"), ref_ext.to("cuda"), fps=fps,
+            trim_left=int(chunk["trim_left"]), trim_right=int(chunk["trim_right"]),
+        )
         payload = {
             "job_id": job_id,
             "segment_index": segment_index,
@@ -993,10 +1066,11 @@ class Stage2Worker:
             "tile_count": len(tiles),
             "tile_hw": [tiles[0].height, tiles[0].width],
             "dit_pass_count": len(dit_passes),
-            "fps": format_rational_fps(Fraction(fps_num, fps_den)),
+            "fps": format_rational_fps(fps),
+            "output": str(output),
             "elapsed_s": round(time.monotonic() - t0, 3),
         }
-        atomic_write_bytes(done_marker, json.dumps(payload, indent=2).encode("utf-8"))
+        atomic_write_bytes(seg_dir / f"{prefix}.done.json", json.dumps(payload, indent=2).encode("utf-8"))
         work_vol.commit()
         return payload
 
@@ -1123,8 +1197,6 @@ def canary_129f() -> dict[str, Any]:
     """Mandatory 129-frame silicon canary (4n+1, n=32) verifying Blackwell + NVENC + Oklab."""
     import torch
 
-    from core.color_and_vfi.oklab_p010 import oklab_color_match_to_p010le
-
     t0 = time.monotonic()
     torch.backends.cudnn.benchmark = False
     torch.set_grad_enabled(False)
@@ -1138,24 +1210,26 @@ def canary_129f() -> dict[str, Any]:
     # 1. Verify Oklab FP32 + Bilateral FIR R=8 + Bayer 8x8 -> P010LE on 129 synthetic frames
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     width, height = 256, 144
-    src = torch.rand((129, height, width, 3), dtype=torch.float16, device=device)
-    ref = (src * 0.92 + 0.04).clamp(0.0, 1.0)
-    p010 = oklab_color_match_to_p010le(src, ref, apply_dither=True)
-    raw_bytes = p010.to_le_bytes()
+    rest_ext = torch.rand((129, height, width, 3), dtype=torch.float16, device=device)
+    ref_ext = (rest_ext * 0.92 + 0.04).clamp(0.0, 1.0)
 
     # 2. Verify Stage 2 hevc_nvenc Main10 p010le
     s2_out = Path("/tmp/canary_129f_s2.mp4")
-    s2_cmd = build_stage2_nvenc_cmd(str(s2_out), width=width, height=height, fps=NTSC_2997)
-    p2 = subprocess.run(s2_cmd, input=raw_bytes, capture_output=True, check=False)
-    nvenc_s2_ok = p2.returncode == 0 and s2_out.is_file() and s2_out.stat().st_size > 0
+    try:
+        _stream_stage2_nvenc(s2_out, rest_ext, ref_ext, fps=NTSC_2997)
+        nvenc_s2_ok = True
+    except (OSError, RuntimeError):
+        nvenc_s2_ok = False
 
     # 3. Verify Stage 3 Master Hot RTX Seal hevc_nvenc Main10
     concat_file = Path("/tmp/canary_129f_concat.txt")
     concat_file.write_text(f"file '{s2_out}'\n", encoding="utf-8")
     s3_out = Path("/tmp/canary_129f_s3.mp4")
     s3_cmd = build_stage3_master_nvenc_cmd(str(concat_file), str(s3_out), fps=NTSC_2997)
-    p3 = subprocess.run(s3_cmd, capture_output=True, text=True, check=False)
-    nvenc_s3_ok = p3.returncode == 0 and s3_out.is_file() and s3_out.stat().st_size > 0
+    nvenc_s3_ok = False
+    if nvenc_s2_ok:
+        p3 = subprocess.run(s3_cmd, capture_output=True, text=True, check=False)
+        nvenc_s3_ok = p3.returncode == 0 and s3_out.is_file() and s3_out.stat().st_size > 0
 
     tiles = compute_static_2x2_tile_grid(canvas_h=1200, canvas_w=1808)
     return {

@@ -79,7 +79,6 @@ class StudioDatabase:
             str(self.db_path),
             timeout=5.0,
             isolation_level=None,  # explicit BEGIN IMMEDIATE control
-            check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -119,7 +118,7 @@ class StudioDatabase:
         try:
             for sql_file in sql_files:
                 script = sql_file.read_text(encoding="utf-8")
-                conn.executescript(script)
+                conn.executescript(f"BEGIN IMMEDIATE;\n{script}\nCOMMIT;")
         finally:
             conn.close()
 
@@ -180,12 +179,18 @@ class StudioDatabase:
                 (key, value, now),
             )
 
-    def is_kill_switch_frozen(self) -> bool:
-        return self.get_setting("kill_switch_frozen", "0") == "1"
+    def is_kill_switch_frozen(self, conn: sqlite3.Connection | None = None) -> bool:
+        if conn is None:
+            with self.read_conn() as reader:
+                return self.is_kill_switch_frozen(reader)
+        row = conn.execute("SELECT value FROM app_settings WHERE key = 'kill_switch_frozen'").fetchone()
+        return row is not None and row["value"] == "1"
 
-    def set_kill_switch_frozen(self, frozen: bool) -> None:
+    def set_kill_switch_frozen(self, frozen: bool) -> list[str]:
+        """Freeze the queue and capture cancellable call IDs in the same transaction."""
         now = utc_now_iso()
         val = "1" if frozen else "0"
+        active_calls: list[str] = []
         with self.write_tx() as conn:
             conn.execute(
                 """
@@ -196,6 +201,15 @@ class StudioDatabase:
                 (val, now),
             )
             if frozen:
+                active_calls = [
+                    row["modal_call_id"]
+                    for row in conn.execute(
+                        """
+                        SELECT DISTINCT modal_call_id FROM segments
+                        WHERE modal_call_id IS NOT NULL AND status IN ('queued', 'running', 'cancelled')
+                        """
+                    )
+                ]
                 conn.execute(
                     """
                     UPDATE batches
@@ -219,6 +233,7 @@ class StudioDatabase:
                     WHERE status IN ('queued', 'running')
                     """
                 )
+        return active_calls
 
     def append_event(
         self,

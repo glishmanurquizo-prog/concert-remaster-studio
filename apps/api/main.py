@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from apps.api.config import StudioSettings
 from apps.api.db.connection import StudioDatabase, utc_now_iso
@@ -61,7 +63,7 @@ class BatchEstimateRequest(BaseModel):
     max_usd_cap: float = Field(default=10.0, gt=0.0)
     max_daily_usd: float | None = Field(default=None, gt=0.0)
     current_volume_gib: float = Field(default=0.0, ge=0.0)
-    budget_override_ack: bool = False
+    budget_override_ack: StrictBool = False
 
 
 class BatchCreateRequest(BatchEstimateRequest):
@@ -119,13 +121,23 @@ def create_app(
     app.state.ws_hub = ws_hub
     app.state.orchestrator = orchestrator
     app.state.started_at = started_at
+    session_token_bytes = cfg.session_token.encode("utf-8")
+
+    def valid_session(token: str) -> bool:
+        return bool(token) and secrets.compare_digest(token.encode("utf-8"), session_token_bytes)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        if request.url.path.startswith("/api/vault/"):
+            return JSONResponse(status_code=422, content={"detail": "Formato de credenciales invalido."})
+        return await request_validation_exception_handler(request, exc)
 
     # Mandatory CSRF / Local Session Gate on every /api/* endpoint (ADR-07)
     @app.middleware("http")
     async def enforce_studio_session(request: Request, call_next: Any) -> Any:
         if request.url.path.startswith("/api/"):
             header_token = request.headers.get("X-Studio-Session", "")
-            if not header_token or not secrets.compare_digest(header_token, cfg.session_token):
+            if not valid_session(header_token):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Acceso denegado: cabecera X-Studio-Session invalida."},
@@ -321,6 +333,11 @@ def create_app(
 
     @app.post("/api/cloud/kill-switch/reset")
     async def post_cloud_kill_switch_reset() -> dict[str, Any]:
+        if db.is_kill_switch_frozen() and orchestrator.poll_live_container_count() != 0:
+            raise HTTPException(
+                status_code=409,
+                detail="La cola sigue congelada hasta verificar cero contenedores activos.",
+            )
         db.set_kill_switch_frozen(False)
         await ws_hub.emit_log(
             "KILLSWITCH",
@@ -371,19 +388,19 @@ def create_app(
         last_seq: int = Query(default=0, ge=0),
         token: str = Query(default=""),
     ) -> None:
-        if not token or not secrets.compare_digest(token, cfg.session_token):
+        if not valid_session(websocket.headers.get("X-Studio-Session", token)):
             await websocket.close(code=4403)
             return
 
-        await ws_hub.connect(websocket, last_seq=last_seq)
         try:
+            await ws_hub.connect(websocket, last_seq=last_seq)
             while True:
                 msg = await websocket.receive_text()
                 if msg == "ping":
                     await websocket.send_json({"type": "pong"})
         except WebSocketDisconnect:
-            await ws_hub.disconnect(websocket)
-        except Exception:
+            pass
+        finally:
             await ws_hub.disconnect(websocket)
 
     # ------------------------------------------------------------------

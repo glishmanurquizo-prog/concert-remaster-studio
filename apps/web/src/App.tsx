@@ -5,7 +5,7 @@ import { MonitorPanel } from "./components/MonitorPanel";
 import { RecipePanel } from "./components/RecipePanel";
 import { TopBar } from "./components/TopBar";
 import { VaultModal } from "./components/VaultModal";
-import { apiRequest, buildWebSocketUrl, initSessionToken } from "./lib/api";
+import { ApiError, apiRequest, buildWebSocketUrl, initSessionToken } from "./lib/api";
 import type {
   BatchDetail,
   BatchEstimateResponse,
@@ -36,6 +36,7 @@ export function App() {
   const [vaultOpen, setVaultOpen] = useState(false);
   const [killModalReport, setKillModalReport] = useState<KillSwitchReport | null>(null);
   const [lastKillReport, setLastKillReport] = useState<KillSwitchReport | null>(null);
+  const [killResetError, setKillResetError] = useState("");
 
   const lastSeqRef = useRef<number>(0);
 
@@ -124,7 +125,8 @@ export function App() {
               prev
                 ? {
                     ...prev,
-                    live_containers: report.live_containers,
+                    live_containers: report.verified_zero || report.live_containers > 0
+                      ? report.live_containers : null,
                     kill_switch_frozen: true,
                   }
                 : prev
@@ -256,9 +258,15 @@ export function App() {
   };
 
   const handleResetKillSwitch = async () => {
-    await apiRequest("/api/cloud/kill-switch/reset", { method: "POST" });
-    setKillModalReport(null);
-    await refreshAll();
+    setKillResetError("");
+    try {
+      await apiRequest("/api/cloud/kill-switch/reset", { method: "POST" });
+      setKillModalReport(null);
+      setLastKillReport(null);
+      await refreshAll();
+    } catch (error) {
+      setKillResetError(error instanceof ApiError ? error.message : "No se pudo descongelar la cola.");
+    }
   };
 
   return (
@@ -330,6 +338,7 @@ export function App() {
       />
 
       <KillSwitchModal
+        resetError={killResetError}
         report={killModalReport}
         killSwitchFrozen={Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen)}
         onClose={() => setKillModalReport(null)}

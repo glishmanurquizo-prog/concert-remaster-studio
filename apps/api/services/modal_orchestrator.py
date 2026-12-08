@@ -9,13 +9,17 @@ Handles:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+import modal
 from pydantic import BaseModel, Field
 
 from apps.api.db.connection import StudioDatabase, utc_now_iso
@@ -56,7 +60,7 @@ class CloudStatusSnapshot(BaseModel):
     """Live cloud & FinOps status returned by ``GET /api/cloud/status``."""
 
     app_name: str
-    live_containers: int
+    live_containers: int | None
     max_containers: int = 10
     kill_switch_frozen: bool
     spent_today_usd: float
@@ -89,6 +93,8 @@ class ModalOrchestrator:
         self._cancel_call_cb = cancel_call_cb
         self._spawn_segment_cb = spawn_segment_cb
         self._spawn_canary_cb = spawn_canary_cb
+        bundled_cli = Path(sys.executable).with_name("modal.exe" if os.name == "nt" else "modal")
+        self._modal_cli = str(bundled_cli) if cmd_runner is None and bundled_cli.is_file() else "modal"
 
     def get_rate_card(self) -> RateCard:
         return load_rate_card(try_live_modal=False)
@@ -236,14 +242,12 @@ class ModalOrchestrator:
         dispatch_cloud: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Validate Kill-Switch & FinOps budget guard (409 on block) and persist batch atomically."""
+        frozen_response = {
+            "detail": "Cola local congelada por Kill-Switch activo.",
+            "code": "KILL_SWITCH_FROZEN",
+        }
         if self.db.is_kill_switch_frozen():
-            return 409, {
-                "detail": (
-                    "Cola local congelada por Kill-Switch activo. "
-                    "Restablezca el estado de paro tras confirmar live_containers == 0."
-                ),
-                "code": "KILL_SWITCH_FROZEN",
-            }
+            return 409, frozen_response
 
         est_payload = self.estimate_batch(
             asset_ids,
@@ -280,6 +284,8 @@ class ModalOrchestrator:
         created_segments: list[tuple[str, int, int, int]] = []
 
         with self.db.write_tx() as conn:
+            if self.db.is_kill_switch_frozen(conn):
+                return 409, frozen_response
             conn.execute(
                 """
                 INSERT INTO batches (
@@ -292,7 +298,7 @@ class ModalOrchestrator:
                     batch_id,
                     name.strip() or f"Lote {batch_id[-6:]}",
                     preset_id,
-                    "running" if dispatch_cloud else "queued",
+                    "queued",
                     max_usd_cap,
                     est_payload["max_daily_usd"],
                     est["estimated_usd"],
@@ -332,7 +338,7 @@ class ModalOrchestrator:
                         song_id,
                         batch_id,
                         canary_asset_id,
-                        "running" if dispatch_cloud else "queued",
+                        "queued",
                         est["estimated_usd"],
                         now,
                         now,
@@ -367,7 +373,7 @@ class ModalOrchestrator:
                             song_id,
                             batch_id,
                             asset["id"],
-                            "running" if dispatch_cloud else "queued",
+                            "queued",
                             temporal_policy.value,
                             1 if enable_rife_vfi else 0,
                             len(chunks),
@@ -401,11 +407,17 @@ class ModalOrchestrator:
         # Optional durable cloud dispatch via Function.spawn() persisting modal_call_id
         spawned_ids: list[str] = []
         if dispatch_cloud:
-            spawned_ids = self._spawn_segments_durable(
-                batch_id=batch_id,
-                preset_mode=preset_mode,
-                segments=created_segments,
-            )
+            try:
+                spawned_ids = self._spawn_segments_durable(
+                    batch_id=batch_id, preset_mode=preset_mode, segments=created_segments,
+                )
+            except Exception:
+                return 502, {
+                    "detail": "El despacho Modal no pudo completarse.",
+                    "batch_id": batch_id,
+                }
+            if len(spawned_ids) != len(created_segments):
+                return 409, frozen_response
 
         await self.ws_hub.emit_log(
             "STAGE-1",
@@ -433,25 +445,25 @@ class ModalOrchestrator:
         """Spawn durable Modal functions and store every ``modal_call_id`` in SQLite."""
         spawned: list[str] = []
         now = utc_now_iso()
-        with self.db.write_tx() as conn:
+        canary = preset_mode == "canary_129f"
+        injected = self._spawn_canary_cb if canary else self._spawn_segment_cb
+        client_context = self.vault.modal_client() if injected is None else contextlib.nullcontext()
+        with client_context as client:
             for seg_id, seg_idx, width, height in segments:
-                call_id: str | None = None
-                if preset_mode == "canary_129f":
-                    if self._spawn_canary_cb is not None:
-                        call_id = self._spawn_canary_cb()
-                    else:
-                        import modal
-
-                        fn = modal.Function.from_name(self.app_name, "canary_129f")
-                        fc = fn.spawn()
-                        call_id = str(fc.object_id)
-                else:
-                    if self._spawn_segment_cb is not None:
+                # Commit each ID before a subsequent spawn can fail or the queue can freeze.
+                with self.db.write_tx() as conn:
+                    if self.db.is_kill_switch_frozen(conn):
+                        return spawned
+                    if canary:
+                        if self._spawn_canary_cb is not None:
+                            call_id = self._spawn_canary_cb()
+                        else:
+                            fn = modal.Function.from_name(self.app_name, "canary_129f", client=client)
+                            call_id = str(fn.spawn().object_id)
+                    elif self._spawn_segment_cb is not None:
                         call_id = self._spawn_segment_cb(batch_id, seg_idx, width, height)
                     else:
-                        import modal
-
-                        worker_cls = modal.Cls.from_name(self.app_name, "Stage2Worker")
+                        worker_cls = modal.Cls.from_name(self.app_name, "Stage2Worker", client=client)
                         fc = worker_cls().process_segment.spawn(
                             job_id=batch_id,
                             segment_index=seg_idx,
@@ -460,7 +472,6 @@ class ModalOrchestrator:
                         )
                         call_id = str(fc.object_id)
 
-                if call_id:
                     conn.execute(
                         """
                         UPDATE segments
@@ -468,6 +479,16 @@ class ModalOrchestrator:
                         WHERE id = ?
                         """,
                         (call_id, now, seg_id),
+                    )
+                    conn.execute(
+                        "UPDATE songs SET status = 'running', updated_at = ? "
+                        "WHERE status = 'queued' AND id = (SELECT song_id FROM segments WHERE id = ?)",
+                        (now, seg_id),
+                    )
+                    conn.execute(
+                        "UPDATE batches SET status = 'running', updated_at = ? "
+                        "WHERE id = ? AND status = 'queued'",
+                        (now, batch_id),
                     )
                     spawned.append(call_id)
         return spawned
@@ -491,31 +512,23 @@ class ModalOrchestrator:
         )
         return report
 
-    def get_active_modal_call_ids(self) -> list[str]:
-        with self.db.read_conn() as conn:
-            rows = conn.execute(
-                """
-                SELECT modal_call_id FROM segments
-                WHERE modal_call_id IS NOT NULL
-                  AND status IN ('queued', 'running')
-                """
-            ).fetchall()
-        return [str(r["modal_call_id"]) for r in rows if r["modal_call_id"]]
-
     async def trigger_kill_switch(self) -> KillSwitchReport:
         """Execute 4-stage Kill-Switch (freeze SQLite -> cancel calls -> app stop -> poll=0)."""
-        active_calls = self.get_active_modal_call_ids()
-        await self.ws_hub.emit_log(
-            "KILLSWITCH",
-            f"Activando Kill-Switch global (calls activos={len(active_calls)})...",
-            level="WARNING",
-        )
+        active_calls: list[str] = []
+
+        def cancel_call(call_id: str) -> None:
+            try:
+                with self.vault.modal_client() as client:
+                    modal.FunctionCall.from_id(call_id, client=client).cancel(terminate_containers=True)
+            except Exception:
+                raise RuntimeError("No se pudo cancelar la llamada Modal.") from None
 
         executor = KillSwitchExecutor(
             app_name=self.app_name,
+            modal_cli=self._modal_cli,
             modal_env=self.vault.get_modal_subprocess_env(),
-            freeze_queue_cb=lambda: self.db.set_kill_switch_frozen(True),
-            cancel_call_cb=self._cancel_call_cb,
+            freeze_queue_cb=lambda: active_calls.extend(self.db.set_kill_switch_frozen(True)),
+            cancel_call_cb=self._cancel_call_cb or cancel_call,
             cmd_runner=self._cmd_runner,
             max_poll_attempts=5,
             poll_interval_s=1.0,
@@ -539,16 +552,17 @@ class ModalOrchestrator:
         )
         return report
 
-    def poll_live_container_count(self) -> int:
-        """Query ``modal container list --json`` safely (returns 0 if Modal CLI/auth unavailable)."""
+    def poll_live_container_count(self) -> int | None:
+        """Return the verified count, or None when the CLI cannot establish it."""
+        cmd = [self._modal_cli, "container", "list", "--json"]
         try:
             if self._cmd_runner is not None:
-                rc, stdout, _ = self._cmd_runner(["modal", "container", "list", "--json"], 10.0)
+                rc, stdout, _ = self._cmd_runner(cmd, 10.0)
             else:
                 env = self.vault.get_modal_subprocess_env()
                 full_env = {**os.environ, **env}
                 proc = subprocess.run(
-                    ["modal", "container", "list", "--json"],
+                    cmd,
                     capture_output=True,
                     text=True,
                     timeout=8,
@@ -557,10 +571,10 @@ class ModalOrchestrator:
                 )
                 rc, stdout = proc.returncode, proc.stdout
             if rc != 0:
-                return 0
+                return None
             return len(_parse_modal_containers(stdout, app_name=self.app_name))
         except Exception:
-            return 0
+            return None
 
     def get_gpu_slots(self) -> list[GpuSlotSnapshot]:
         """Build live 9+1 GPU slot grid (Slots 1..9 Stage 2 RTX-PRO-6000 + Slot 10 Hot RTX Seal)."""
@@ -616,7 +630,7 @@ class ModalOrchestrator:
     def get_cloud_status(self, *, query_live_cli: bool = False) -> CloudStatusSnapshot:
         _, _, auth_src = self.vault.get_modal_credentials()
         rc = self.get_rate_card()
-        live_count = self.poll_live_container_count() if query_live_cli else 0
+        live_count = self.poll_live_container_count() if query_live_cli else None
         return CloudStatusSnapshot(
             app_name=self.app_name,
             live_containers=live_count,

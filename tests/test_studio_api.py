@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
+import modal
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -135,6 +137,45 @@ def test_secret_redacting_log_filter() -> None:
     assert flt.filter(rec) is True
     for prefix in ("ak-", "as-", "hf_", "rpa_", "ya29."):
         assert prefix not in str(rec.msg)
+
+
+def test_vault_errors_do_not_expose_tokens_and_modal_client_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, headers = _make_test_client(tmp_path)
+    secret = "opaque-example-token"
+    bad_payload = client.put(
+        "/api/vault/credentials", headers=headers, json={"HF_TOKEN": {"input": secret}}
+    )
+    assert bad_payload.status_code == 422
+    assert secret not in bad_payload.text
+
+    sdk_client = Mock()
+    from_credentials = Mock(return_value=sdk_client)
+    workspace = Mock()
+    workspace.hydrate.side_effect = ValueError(secret)
+    monkeypatch.setattr(modal.Client, "from_credentials", from_credentials)
+    monkeypatch.setattr(modal.Workspace, "from_context", Mock(return_value=workspace))
+    failed_auth = client.post(
+        "/api/vault/test-modal", headers=headers, json={"token_id": "id", "token_secret": secret}
+    )
+    assert failed_auth.json()["ok"] is False
+    assert secret not in failed_auth.text
+    sdk_client.close.assert_called_once()
+    assert all(secret not in str(event) for event in client.app.state.db.fetch_events_since(0))
+
+
+def test_kill_switch_reset_rejects_unverified_container_count(tmp_path: Path) -> None:
+    client, _, headers = _make_test_client(
+        tmp_path, orchestrator_kwargs={"cmd_runner": lambda *_: (0, "", "")}
+    )
+    db: StudioDatabase = client.app.state.db
+    db.set_kill_switch_frozen(True)
+    reset = client.post("/api/cloud/kill-switch/reset", headers=headers)
+    assert reset.status_code == 409
+    assert db.is_kill_switch_frozen()
+    snapshot = client.get("/api/cloud/status?live=true", headers=headers)
+    assert snapshot.json()["live_containers"] is None
 
 
 def test_csrf_session_header_enforced_on_rest_and_websocket(tmp_path: Path) -> None:

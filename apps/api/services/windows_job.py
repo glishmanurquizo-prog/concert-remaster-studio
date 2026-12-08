@@ -63,7 +63,7 @@ class WindowsJobGuard:
         if self._handle is not None:
             return True
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
         kernel32.SetInformationJobObject.argtypes = [
@@ -82,7 +82,7 @@ class WindowsJobGuard:
 
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
-            raise ctypes.WinError()
+            raise ctypes.WinError(ctypes.get_last_error())
 
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -94,8 +94,9 @@ class WindowsJobGuard:
             ctypes.sizeof(info),
         )
         if not ok:
+            err = ctypes.get_last_error()
             kernel32.CloseHandle(job)
-            raise ctypes.WinError()
+            raise ctypes.WinError(err)
 
         proc = kernel32.GetCurrentProcess()
         assigned = kernel32.AssignProcessToJobObject(job, proc)
@@ -105,13 +106,13 @@ class WindowsJobGuard:
             kernel32.CloseHandle(job)
             if err == 5:  # ERROR_ACCESS_DENIED
                 return False
-            return False
+            raise ctypes.WinError(err)
 
         self._handle = int(job)
         return True
 
     def close(self) -> None:
-        """Close the Job Object handle cleanly."""
+        """Close the last handle, terminating all members including the attached caller."""
         if sys.platform == "win32" and self._handle is not None:
             kernel32 = ctypes.windll.kernel32
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]

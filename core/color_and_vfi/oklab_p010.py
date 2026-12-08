@@ -15,6 +15,7 @@ Implements ADR-02 invariants:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -571,19 +572,47 @@ def oklab_color_match_to_p010le(
     overlap frames), trims ``[trim_left : T - trim_right]`` to retain only useful frames,
     and packs directly into MSB-aligned ``P010LE``.
     """
-    src_mu, params = _match_parameters(src_rgb, ref_rgb, roi, config)
-    total_frames = src_rgb.shape[0]
+    _validate_rgb_tensor(src_rgb, "src_rgb")
+    end_idx = _overlap_end(src_rgb.shape[0], trim_left, trim_right)
+    packed = _allocate_p010(src_rgb, end_idx - trim_left)
+    for start, batch in enumerate(iter_oklab_p010le(
+        src_rgb, ref_rgb, trim_left=trim_left, trim_right=trim_right,
+        roi=roi, config=config, apply_dither=apply_dither,
+    )):
+        offset = start * _COLOR_BATCH_FRAMES
+        packed[offset : offset + batch.packed.shape[0]] = batch.packed
+    return _p010_planes(packed, src_rgb.shape[1])
+
+
+def _overlap_end(total_frames: int, trim_left: int, trim_right: int) -> int:
     end_idx = total_frames - trim_right if trim_right > 0 else total_frames
     if trim_left < 0 or trim_right < 0 or trim_left >= end_idx:
         raise ValueError(
             f"Invalid overlap trim [{trim_left}:{end_idx}] for total_frames={total_frames}."
         )
-    packed = _allocate_p010(src_rgb, end_idx - trim_left)
+    return end_idx
+
+
+@torch.no_grad()
+def iter_oklab_p010le(
+    src_rgb: torch.Tensor,
+    ref_rgb: torch.Tensor,
+    *,
+    trim_left: int = 0,
+    trim_right: int = 0,
+    roi: RoiCrop | None = None,
+    config: BilateralFirConfig | None = None,
+    apply_dither: bool = True,
+) -> Iterator[P010FrameBatch]:
+    """Pack up to eight useful frames at a time, using FIR statistics across the padded segment."""
+    src_mu, params = _match_parameters(src_rgb, ref_rgb, roi, config)
+    end_idx = _overlap_end(src_rgb.shape[0], trim_left, trim_right)
+    _, height, width, _ = src_rgb.shape
+    if height % 2 or width % 2:
+        raise ValueError(f"P010LE 4:2:0 requires even dimensions, got {height}x{width}.")
     for start in range(trim_left, end_idx, _COLOR_BATCH_FRAMES):
         end = min(start + _COLOR_BATCH_FRAMES, end_idx)
         batch = slice(start, end)
         matched = _apply_color_match(src_rgb[batch], src_mu[batch], params[batch])
-        packed[start - trim_left : end - trim_left] = _pack_p010_batch(
-            matched, apply_dither=apply_dither
-        )
-    return _p010_planes(packed, src_rgb.shape[1])
+        packed = _pack_p010_batch(matched, apply_dither=apply_dither)
+        yield _p010_planes(packed, height)

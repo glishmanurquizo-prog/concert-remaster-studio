@@ -10,4 +10,4 @@ if not exist ".venv\Scripts\python.exe" (
 
 echo Iniciando Concert Remaster Studio v2.0 (127.0.0.1 + Edge --app)...
 ".venv\Scripts\python.exe" -m apps.api.launcher %*
-endlocal
+endlocal & exit /b %ERRORLEVEL%

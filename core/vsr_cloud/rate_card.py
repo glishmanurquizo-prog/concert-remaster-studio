@@ -29,7 +29,7 @@ class WorkerResourceSpec(BaseModel):
     cpu_request: float = Field(default=2.0, gt=0.0)
     cpu_limit: float = Field(default=4.0, gt=0.0)
     memory_mib_request: int = Field(default=16384, gt=0)
-    memory_mib_limit: int = Field(default=24576, gt=0)
+    memory_mib_limit: int = Field(default=32768, gt=0)
     scaledown_window_s: int = Field(default=5, ge=1, le=60)
 
     @property

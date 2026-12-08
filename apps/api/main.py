@@ -106,6 +106,7 @@ def create_app(
         vault=vault,
         ws_hub=ws_hub,
         app_name=cfg.modal_app_name,
+        output_dir=cfg.resolved_outputs_dir,
         **(orchestrator_kwargs or {}),
     )
 

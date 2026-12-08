@@ -1,39 +1,48 @@
 """Durable Modal Serverless Application for Concert Remaster Studio v2.0.
 
-Implements ADR-01, ADR-02, ADR-03, and ADR-05 contracts:
+Implements ADR-01, ADR-02, ADR-03, and ADR-05 contracts with real ComfyUI Headless +
+SeedVR2-3B MXFP8 inference (zero pre-generated ``.pt`` dependencies):
 - Durable deployment via ``App.deploy()`` + ``Function.spawn()`` (never blocking ``app.run``).
-- Pinned ComfyUI commit SHA from ``versions.lock.json`` + build-time AST smoke test on
-  ``comfy/ldm/seedvr/vae.py``.
+- Pinned ComfyUI commit SHA from ``versions.lock.json`` via ``git fetch --depth 1`` +
+  build-time AST smoke test on ``comfy/ldm/seedvr/vae.py``.
 - ``NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`` enabling verified ``hevc_nvenc``
   Main10 ``p010le`` in Modal gVisor for Stage 2 (``constqp QP=7 -bf 0``) and Stage 3
   Hot RTX Seal (``p7 -tune hq -multipass fullres -spatial-aq 1 -aq-strength 8 -temporal-aq 0``).
+- Resident ComfyUI Headless worker (``SeedVR2Worker``) loading ``seedvr2_ema_vae_fp16.safetensors``
+  and ``seedvr2_3b_mxfp8.safetensors`` once in VRAM via ``mm.load_models_gpu([vae.patcher, dit])``.
 - ``sm_120`` (RTX-PRO-6000) enables ``comfy_kitchen.fp16_conv3d`` in both VAEEncode (-11.7%,
-  55.05 dB PSNR) and VAEDecode with static 2x2 tiles (640x960, ov=(80, 112)); ``sm_100``
-  (B200) disables it in VAEEncode.
-- Stage 0 weight sync, Stage 1 rational CFR + ``600f + 8f`` overlap + ``prepend=4`` + ``4n+1``
-  + ``-drc_scale 0`` before ``-i``, Stage 2 3-lane Zero-Idle RTX-PRO-6000 worker (CPU memory
-  snapshot only, read-only cache volume, zero mid-wave ``vol.reload()``), Hot RTX Seal +
-  multi-GPU fallback ``["L4", "A10", "T4", "L40S"]``, dual delivery (``.mkv`` FLAC 24-bit +
-  ``.mp4`` AAC-LC 320k ``+faststart``), and ``canary_129f`` entrypoint (``timeout=360s``).
+  55.05 dB PSNR, ``slice=8``) and VAEDecode with static 2x2 tiles (640x960, ov=(80, 112));
+  ``sm_100`` (B200, ``slice=12``) disables it in VAEEncode.
+- Visual anti-black / anti-NaN gate (24 sampled frames: finite >= 0.9999, mean >= 0.008,
+  std >= 0.004), 8-frame ``P010LE`` Oklab streaming, ``ffprobe -count_packets`` validation
+  prior to ``.done.json`` publication, ``psutil`` peak host RAM + peak VRAM telemetry, and
+  end-to-end 10-bit Master sealed ``canary_129f`` (``timeout=360s``).
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
+import gc
+import inspect
 import json
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import modal
+import numpy as np
+import psutil
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
@@ -46,9 +55,9 @@ if TYPE_CHECKING:
 APP_NAME = "concert-remaster-studio-v2"
 CACHE_VOL_NAME = "seedvr2-cache-v2"
 WORK_VOL_NAME = "concert-remaster-work-v2"
-CACHE_MOUNT = "/cache/seedvr2"
+CACHE_MOUNT = "/cache"
 WORK_MOUNT = "/work"
-COMFYUI_DIR = "/opt/ComfyUI"
+COMFYUI_DIR = "/opt/comfy"
 
 NTSC_23976 = Fraction(24000, 1001)
 NTSC_2997 = Fraction(30000, 1001)
@@ -213,8 +222,36 @@ def run_build_time_vae_smoke_test(
 
 
 # ---------------------------------------------------------------------------
-# Blackwell Silicon Guards, Static 2x2 Tiling, Stage 1 & DiT Planners
+# Blackwell Silicon Guards, VAE Phase Config, Static 2x2 Tiling & Planners
 # ---------------------------------------------------------------------------
+
+
+def apply_blackwell_silicon_guards() -> str:
+    """Apply mandatory ADR-01 silicon guards and return detected ``sm_XXX`` code.
+
+    Enforces:
+    - ``torch.set_grad_enabled(False)`` (never ``torch.inference_mode()``)
+    - ``torch.backends.cudnn.benchmark = False``
+    - ``allow_tf32 = True``, ``enable_flash_sdp(True)``, ``enable_mem_efficient_sdp(True)``
+    """
+    import torch
+
+    torch.set_grad_enabled(False)
+    torch.backends.cudnn.benchmark = False
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = True
+    if hasattr(torch.backends, "cuda"):
+        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+            torch.backends.cuda.enable_flash_sdp(True)
+        if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(0)
+        return f"sm_{major}{minor}"
+    return "sm_120"
 
 
 def should_enable_vae_fp16_conv3d(
@@ -234,6 +271,74 @@ def should_enable_vae_fp16_conv3d(
     return profile.vae_encode_fp16_conv3d if phase == "encode" else profile.vae_decode_fp16_conv3d
 
 
+def resolve_vae_slice_latents(sm_arch: str, lock: VersionsLock | None = None) -> int:
+    """Return optimal ``SEEDVR2_MAX_SLICE_LATENTS`` for ``sm_arch`` (8 on sm_120, 12 on sm_100)."""
+    cfg = lock or load_versions_lock()
+    profile = cfg.silicon_profiles.get(sm_arch)
+    if profile is not None:
+        return int(profile.max_slice_latents)
+    return 12 if sm_arch == "sm_100" else 8
+
+
+@contextlib.contextmanager
+def configure_vae_phase(
+    vae_module: Any,
+    *,
+    fp16_conv: bool,
+    no_offload: bool,
+    max_slice: int,
+    gpu_storage: bool,
+    mm_module: Any | None = None,
+    vae_object: Any | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Configure SeedVR2 VAE phase controls with guaranteed ``try/finally`` restoration.
+
+    Never monkey-patches ``InflatedCausalConv3d.forward`` or bypasses ``CausalMemoryCache``.
+    """
+    import torch
+
+    prev_fp16 = getattr(vae_module, "_fp16_accumulate_wanted", False)
+    prev_offload = getattr(vae_module, "_offload_caches_for", True)
+    prev_slice_env = os.environ.get("SEEDVR2_MAX_SLICE_LATENTS")
+    prev_quant_env = os.environ.get("SEEDVR2_VAE_CACHE_QUANT_BYTES")
+    prev_inter_fn = getattr(mm_module, "intermediate_device", None) if mm_module is not None else None
+    prev_out_dev = getattr(vae_object, "output_device", None) if vae_object is not None else None
+
+    target_dev = torch.device("cuda:0") if (gpu_storage and torch.cuda.is_available()) else None
+
+    try:
+        vae_module._fp16_accumulate_wanted = bool(fp16_conv)
+        vae_module._offload_caches_for = not bool(no_offload)
+        os.environ["SEEDVR2_MAX_SLICE_LATENTS"] = str(int(max_slice))
+        os.environ["SEEDVR2_VAE_CACHE_QUANT_BYTES"] = str(1 << 40)
+        if target_dev is not None:
+            if mm_module is not None:
+                mm_module.intermediate_device = lambda _d=target_dev: _d
+            if vae_object is not None:
+                vae_object.output_device = target_dev
+        yield {
+            "fp16_conv": bool(fp16_conv),
+            "no_offload": bool(no_offload),
+            "max_slice": int(max_slice),
+            "gpu_storage": bool(gpu_storage),
+        }
+    finally:
+        vae_module._fp16_accumulate_wanted = prev_fp16
+        vae_module._offload_caches_for = prev_offload
+        if prev_slice_env is None:
+            os.environ.pop("SEEDVR2_MAX_SLICE_LATENTS", None)
+        else:
+            os.environ["SEEDVR2_MAX_SLICE_LATENTS"] = prev_slice_env
+        if prev_quant_env is None:
+            os.environ.pop("SEEDVR2_VAE_CACHE_QUANT_BYTES", None)
+        else:
+            os.environ["SEEDVR2_VAE_CACHE_QUANT_BYTES"] = prev_quant_env
+        if mm_module is not None and prev_inter_fn is not None:
+            mm_module.intermediate_device = prev_inter_fn
+        if vae_object is not None and prev_out_dev is not None:
+            vae_object.output_device = prev_out_dev
+
+
 @contextlib.contextmanager
 def vae_phase_guard(
     vae_module: Any,
@@ -242,31 +347,63 @@ def vae_phase_guard(
     sm_arch: str,
     lock: VersionsLock | None = None,
 ) -> Iterator[bool]:
-    """Toggle SeedVR2 VAE runtime flags per phase with guaranteed ``try/finally`` restoration.
-
-    Never monkey-patches ``InflatedCausalConv3d.forward`` or bypasses ``CausalMemoryCache``.
-    """
+    """Convenience phase guard wrapping ``configure_vae_phase`` for ``encode``/``decode``."""
     cfg = lock or load_versions_lock()
     want_fp16 = should_enable_vae_fp16_conv3d(phase, sm_arch, cfg)
-    profile = cfg.silicon_profiles.get(sm_arch)
-    slice_latents = profile.max_slice_latents if profile is not None else 8
-
-    prev_fp16 = getattr(vae_module, "_fp16_accumulate_wanted", False)
-    prev_offload = getattr(vae_module, "_offload_caches_for", True)
-    prev_slice_env = os.environ.get("SEEDVR2_MAX_SLICE_LATENTS")
-
-    try:
-        vae_module._fp16_accumulate_wanted = want_fp16
-        vae_module._offload_caches_for = False
-        os.environ["SEEDVR2_MAX_SLICE_LATENTS"] = str(slice_latents)
+    slice_latents = resolve_vae_slice_latents(sm_arch, cfg)
+    with configure_vae_phase(
+        vae_module,
+        fp16_conv=want_fp16,
+        no_offload=True,
+        max_slice=slice_latents,
+        gpu_storage=True,
+    ):
         yield want_fp16
-    finally:
-        vae_module._fp16_accumulate_wanted = prev_fp16
-        vae_module._offload_caches_for = prev_offload
-        if prev_slice_env is None:
-            os.environ.pop("SEEDVR2_MAX_SLICE_LATENTS", None)
+
+
+def link_cache_models(
+    cache_mount: Path = Path(CACHE_MOUNT),
+    comfy_dir: Path = Path(COMFYUI_DIR),
+    lock: VersionsLock | None = None,
+) -> dict[str, str]:
+    """Symlink ``/cache/models/{diffusion_models,vae}`` into ``/opt/comfy/models/``.
+
+    Also supports fallback symlinking if weights reside directly under ``cache_mount``.
+    """
+    cfg = lock or load_versions_lock()
+    models_root = comfy_dir / "models"
+    models_root.mkdir(parents=True, exist_ok=True)
+    linked: dict[str, str] = {}
+
+    subdir_map = {
+        "diffusion_models": str(cfg.models["dit"]["filename"]),
+        "vae": str(cfg.models["vae"]["filename"]),
+    }
+
+    for subdir, filename in subdir_map.items():
+        src_dir = cache_mount / "models" / subdir
+        dst_dir = models_root / subdir
+        if src_dir.is_dir():
+            if dst_dir.is_symlink() or dst_dir.is_file():
+                dst_dir.unlink()
+            elif dst_dir.is_dir():
+                shutil.rmtree(dst_dir)
+            os.symlink(src_dir, dst_dir)
+            linked[subdir] = str(src_dir)
         else:
-            os.environ["SEEDVR2_MAX_SLICE_LATENTS"] = prev_slice_env
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for candidate in (
+                cache_mount / filename,
+                cache_mount / "seedvr2" / filename,
+            ):
+                if candidate.is_file():
+                    dst_file = dst_dir / filename
+                    if dst_file.is_symlink() or dst_file.exists():
+                        dst_file.unlink()
+                    os.symlink(candidate, dst_file)
+                    linked[subdir] = str(candidate)
+                    break
+    return linked
 
 
 @dataclass(frozen=True)
@@ -311,9 +448,7 @@ def compute_static_2x2_tile_grid(
     if stride_h <= 0 or stride_w <= 0:
         raise ValueError("Tile overlap must be strictly smaller than tile size.")
 
-    y_starts = [0, min(stride_h, canvas_h - tile_h)]
-    # Ensure bottom edge is covered while preserving exact tile_h
-    y_starts[1] = max(0, canvas_h - tile_h)
+    y_starts = [0, max(0, canvas_h - tile_h)]
     x_starts = [0, max(0, canvas_w - tile_w)]
 
     if y_starts[1] > tile_h or x_starts[1] > tile_w:
@@ -327,6 +462,19 @@ def compute_static_2x2_tile_grid(
         for c, x0 in enumerate(x_starts):
             tiles.append(TileBox(row=r, col=c, y0=y0, y1=y0 + tile_h, x0=x0, x1=x0 + tile_w))
     return tiles
+
+
+def resolve_static_2x2_tiles_for_canvas(canvas_h: int, canvas_w: int) -> list[TileBox]:
+    """Resolve static 2x2 tile grid (exact 640x960 ov=(80,112) on 1200x1808, scaled mod-64 otherwise)."""
+    if canvas_h == 1200 and canvas_w == 1808:
+        return compute_static_2x2_tile_grid(1200, 1808, 640, 960, 80, 112)
+    if canvas_h >= 640 and canvas_w >= 960 and canvas_h <= 1280 and canvas_w <= 1920:
+        return compute_static_2x2_tile_grid(canvas_h, canvas_w, 640, 960, 80, 112)
+    tile_h = min(canvas_h, max(64, ((canvas_h // 2 + 64 + 63) // 64) * 64))
+    tile_w = min(canvas_w, max(64, ((canvas_w // 2 + 64 + 63) // 64) * 64))
+    ov_h = min(tile_h // 4, max(16, 2 * tile_h - canvas_h))
+    ov_w = min(tile_w // 4, max(16, 2 * tile_w - canvas_w))
+    return compute_static_2x2_tile_grid(canvas_h, canvas_w, tile_h, tile_w, ov_h, ov_w)
 
 
 @dataclass(frozen=True)
@@ -470,13 +618,218 @@ def plan_dit_passes(
 
 
 # ---------------------------------------------------------------------------
-# Pure FFmpeg Command Builders (ADR-02 / ADR-03 / ADR-05)
+# Tensor Utilities: Reflection Pad mod-16, FP32 Latent Crossfade, Visual Gate
+# ---------------------------------------------------------------------------
+
+
+def safe_reflection_pad_mod16(frames_thwc: Tensor) -> tuple[Tensor, int, int]:
+    """Reflect-pad THWC tensor spatial dimensions to multiples of 16 (ADR-01)."""
+    import torch.nn.functional as F
+
+    _, height, width, _ = frames_thwc.shape
+    pad_h = (16 - (height % 16)) % 16
+    pad_w = (16 - (width % 16)) % 16
+    if pad_h == 0 and pad_w == 0:
+        return frames_thwc, 0, 0
+
+    nchw = frames_thwc.permute(0, 3, 1, 2)
+    mode = "reflect" if (pad_h < height and pad_w < width) else "replicate"
+    padded = F.pad(nchw, (0, pad_w, 0, pad_h), mode=mode)
+    return padded.permute(0, 2, 3, 1).contiguous(), pad_h, pad_w
+
+
+def blend_latent_windows_fp32(
+    windows: Sequence[tuple[DitPassSpec, Tensor]],
+    total_latents: int,
+    *,
+    overlap_latents: int = DIT_OVERLAP_LATENTS,
+) -> Tensor:
+    """Stitch overlapping DiT latent windows ``(B, C, T_lat, H_lat, W_lat)`` with linear FP32 blend."""
+    import torch
+
+    if not windows:
+        raise ValueError("At least one DiT latent window is required.")
+    if len(windows) == 1:
+        return windows[0][1].to(dtype=torch.float32)
+
+    first = windows[0][1]
+    batch, channels, _, lat_h, lat_w = first.shape
+    acc = torch.zeros((batch, channels, total_latents, lat_h, lat_w), dtype=torch.float32, device=first.device)
+    weights = torch.zeros((1, 1, total_latents, 1, 1), dtype=torch.float32, device=first.device)
+
+    for idx, (spec, lat) in enumerate(windows):
+        seg_len = spec.latent_end - spec.latent_start
+        w = torch.ones((seg_len,), dtype=torch.float32, device=first.device)
+        if idx > 0 and overlap_latents > 0:
+            ov = min(overlap_latents, seg_len)
+            ramp_in = torch.linspace(1.0 / (ov + 1), ov / (ov + 1), ov, dtype=torch.float32, device=first.device)
+            w[:ov] = ramp_in
+        if idx < len(windows) - 1 and overlap_latents > 0:
+            ov = min(overlap_latents, seg_len)
+            ramp_out = torch.linspace(ov / (ov + 1), 1.0 / (ov + 1), ov, dtype=torch.float32, device=first.device)
+            w[-ov:] = torch.minimum(w[-ov:], ramp_out)
+
+        w_view = w.view(1, 1, seg_len, 1, 1)
+        acc[:, :, spec.latent_start : spec.latent_end] += lat.to(dtype=torch.float32) * w_view
+        weights[:, :, spec.latent_start : spec.latent_end] += w_view
+
+    return acc / weights.clamp_min(1e-6)
+
+
+class VisualSanityReport(BaseModel):
+    """Anti-black / anti-NaN visual sanity gate report (Issue #17014 protection)."""
+
+    passed: bool
+    sampled_frames: int
+    finite_ratio: float
+    mean_luma: float
+    std_luma: float
+    reason: str = ""
+
+
+class VisualSanityGateError(RuntimeError):
+    """Raised when decoded frames fail the anti-black / anti-NaN sanity gate."""
+
+    def __init__(self, report: VisualSanityReport) -> None:
+        self.report = report
+        super().__init__(report.reason or "Compuerta visual anti-negro/anti-NaN rechazada.")
+
+
+def verify_visual_sanity_gate(
+    frames_thwc: Tensor,
+    *,
+    sample_count: int = 24,
+    min_finite_ratio: float = 0.9999,
+    min_mean: float = 0.008,
+    min_std: float = 0.004,
+) -> VisualSanityReport:
+    """Sample up to 24 evenly spaced frames and reject NaN/Inf or black-screen outputs."""
+    import torch
+
+    with torch.no_grad():
+        total_frames = int(frames_thwc.shape[0])
+        if total_frames <= 0:
+            rep = VisualSanityReport(
+                passed=False,
+                sampled_frames=0,
+                finite_ratio=0.0,
+                mean_luma=0.0,
+                std_luma=0.0,
+                reason="Tensor sin cuadros para compuerta visual.",
+            )
+            raise VisualSanityGateError(rep)
+
+        k = min(sample_count, total_frames)
+        indices = torch.linspace(0, total_frames - 1, steps=k).round().long().unique()
+        sampled = frames_thwc[indices].to(dtype=torch.float32)
+
+        finite_mask = torch.isfinite(sampled)
+        finite_ratio = float(finite_mask.float().mean().item())
+        if finite_mask.any():
+            finite_vals = sampled[finite_mask]
+            mean_val = float(finite_vals.mean().item())
+            std_val = float(finite_vals.std(unbiased=False).item())
+        else:
+            mean_val = 0.0
+            std_val = 0.0
+
+        failures: list[str] = []
+        if finite_ratio < min_finite_ratio:
+            failures.append(f"finite={finite_ratio:.6f} < {min_finite_ratio}")
+        if mean_val < min_mean:
+            failures.append(f"mean={mean_val:.6f} < {min_mean}")
+        if std_val < min_std:
+            failures.append(f"std={std_val:.6f} < {min_std}")
+
+        report = VisualSanityReport(
+            passed=(len(failures) == 0),
+            sampled_frames=int(indices.numel()),
+            finite_ratio=round(finite_ratio, 6),
+            mean_luma=round(mean_val, 6),
+            std_luma=round(std_val, 6),
+            reason="; ".join(failures),
+        )
+        if not report.passed:
+            raise VisualSanityGateError(report)
+        return report
+
+
+class HostMemoryTracker:
+    """Tracks peak process RSS in GiB via ``psutil`` and peak CUDA VRAM in GB."""
+
+    def __init__(self) -> None:
+        self._proc = psutil.Process(os.getpid())
+        self.peak_host_ram_gib: float = 0.0
+        self.sample()
+
+    def sample(self) -> float:
+        rss_gib = self._proc.memory_info().rss / float(1024**3)
+        if rss_gib > self.peak_host_ram_gib:
+            self.peak_host_ram_gib = rss_gib
+        return self.peak_host_ram_gib
+
+    def peak_vram_gb(self) -> float:
+        import torch
+
+        if torch.cuda.is_available():
+            return round(torch.cuda.max_memory_allocated() / float(1024**3), 4)
+        return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Pure FFmpeg & FFprobe Helpers (ADR-02 / ADR-03 / ADR-05)
 # ---------------------------------------------------------------------------
 
 
 def format_rational_fps(fps: Fraction) -> str:
     """Format exact rational frame rate as ``num/den`` string."""
     return f"{fps.numerator}/{fps.denominator}"
+
+
+def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
+    """Probe resolution, SAR/DAR, FPS, and packet count using ``ffprobe -count_packets``."""
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets,width,height,sample_aspect_ratio,display_aspect_ratio,r_frame_rate,pix_fmt",
+            "-of",
+            "json",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed for {video_path}: {proc.stderr.strip()}")
+    streams = json.loads(proc.stdout or "{}").get("streams", [])
+    if not streams:
+        raise RuntimeError(f"No video stream found in {video_path}")
+    s = streams[0]
+    sar = str(s.get("sample_aspect_ratio") or "1:1")
+    if sar in ("0:1", "N/A", ""):
+        sar = "1:1"
+    dar = str(s.get("display_aspect_ratio") or "")
+    return {
+        "width": int(s.get("width") or 0),
+        "height": int(s.get("height") or 0),
+        "nb_read_packets": int(s.get("nb_read_packets") or 0),
+        "sar": sar,
+        "dar": dar,
+        "r_frame_rate": str(s.get("r_frame_rate") or "30000/1001"),
+        "pix_fmt": str(s.get("pix_fmt") or "unknown"),
+    }
+
+
+def count_video_packets(video_path: Path) -> int:
+    """Return exact decoded packet count from ``ffprobe -count_packets``."""
+    return int(probe_video_stream_metadata(video_path)["nb_read_packets"])
 
 
 def build_stage1_audio_extract_cmd(input_path: str, output_wav_path: str) -> list[str]:
@@ -516,6 +869,45 @@ def build_stage1_10bit_decode_cmd(input_path: str, width: int, height: int) -> l
         "-pix_fmt",
         "rgb48le",
         "pipe:1",
+    ]
+
+
+def build_stage1_segment_mkv_cmd(
+    input_path: str,
+    output_mkv_path: str,
+    chunk: ChunkSpec,
+    *,
+    fps: Fraction = NTSC_2997,
+) -> list[str]:
+    """Extract a lossless 10-bit ``.mkv`` chunk with exact ``prepend``, real overlap, and ``4n+1``."""
+    filters: list[str] = [
+        f"fps={format_rational_fps(fps)}",
+        f"trim=start_frame={chunk.read_start}:end_frame={chunk.read_end}",
+        "setpts=PTS-STARTPTS",
+    ]
+    if chunk.prepend_repeat > 0 or chunk.append_repeat > 0:
+        filters.append(
+            f"tpad=start={chunk.prepend_repeat}:start_mode=clone:"
+            f"stop={chunk.append_repeat}:stop_mode=clone"
+        )
+    return [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        input_path,
+        "-vf",
+        ",".join(filters),
+        "-an",
+        "-c:v",
+        "ffv1",
+        "-level",
+        "3",
+        "-pix_fmt",
+        "yuv420p10le",
+        output_mkv_path,
     ]
 
 
@@ -582,6 +974,7 @@ def _stream_stage2_nvenc(
     trim_left: int = 0,
     trim_right: int = 0,
 ) -> None:
+    """Stream up to 8 P010LE frames at a time into ``hevc_nvenc`` stdin with atomic commit."""
     import torch
 
     from core.color_and_vfi.oklab_p010 import iter_oklab_p010le
@@ -621,18 +1014,23 @@ def build_stage3_master_nvenc_cmd(
     *,
     fps: Fraction = NTSC_2997,
     sar: str = "1:1",
+    dar: str | None = None,
 ) -> list[str]:
     """Build empirically verified Stage 3 Master ``hevc_nvenc`` Main10 command (Hot RTX Seal).
 
     - 29.97p / 23.976p: ``45M`` (maxrate ``56M``, bufsize ``95M``)
     - 59.94p: ``60M`` (maxrate ``75M``, bufsize ``120M``)
-    - Enforces explicit BT.709 ``1-1-1 tv`` VUI + NCLC, cloned SAR, ``-spatial-aq 1``
+    - Enforces explicit BT.709 ``1-1-1 tv`` VUI + NCLC, cloned SAR/DAR, ``-spatial-aq 1``
       with ``-temporal-aq 0`` (never both), no ``-tune uhq``, no ``-shortest``.
     """
     is_hfr = fps >= Fraction(50, 1)
     bitrate = "60M" if is_hfr else "45M"
     maxrate = "75M" if is_hfr else "56M"
     bufsize = "120M" if is_hfr else "95M"
+
+    vf = f"setsar={sar}"
+    if dar and dar not in ("N/A", "0:1"):
+        vf = f"setsar={sar},setdar={dar}"
 
     return [
         "ffmpeg",
@@ -649,7 +1047,7 @@ def build_stage3_master_nvenc_cmd(
         "-r",
         format_rational_fps(fps),
         "-vf",
-        f"setsar={sar}",
+        vf,
         "-c:v",
         "hevc_nvenc",
         "-profile:v",
@@ -694,6 +1092,8 @@ def build_stage3_master_nvenc_cmd(
         "tv",
         "-bsf:v",
         "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+        "-movflags",
+        "+write_colr+faststart",
         "-an",
         output_video_path,
     ]
@@ -775,6 +1175,482 @@ def build_dual_delivery_cmds(
 
 
 # ---------------------------------------------------------------------------
+# Direct Video Decode + GPU Bicubic Antialiased Pre-Scale (Zero .pt Files)
+# ---------------------------------------------------------------------------
+
+
+def decode_and_prescale_video(
+    video_path: Path,
+    *,
+    target_h: int,
+    target_w: int,
+    max_frames: int | None = None,
+    force_cfr_fps: Fraction | None = None,
+    device: str = "cuda",
+    batch_frames: int = 16,
+) -> tuple[Tensor, Tensor, tuple[int, int]]:
+    """Decode local video via FFmpeg and pre-scale in GPU FP32 bicubic antialiased batches.
+
+    Returns ``(ref_ext_fp16_cpu, resized_padded_fp16_cpu, (pad_h, pad_w))`` while keeping
+    host RAM strictly bounded (releases ``frames_u8`` immediately after pre-scaling).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    meta = probe_video_stream_metadata(video_path)
+    src_w, src_h = int(meta["width"]), int(meta["height"])
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError(f"Invalid source video dimensions {src_w}x{src_h} for {video_path}")
+
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video_path)]
+    vf_parts: list[str] = []
+    if force_cfr_fps is not None:
+        vf_parts.append(f"fps={format_rational_fps(force_cfr_fps)}")
+    if vf_parts:
+        cmd.extend(["-vf", ",".join(vf_parts)])
+    if max_frames is not None:
+        cmd.extend(["-frames:v", str(int(max_frames))])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg decode failed for {video_path}: {proc.stderr.decode(errors='replace').strip()}"
+        )
+
+    frame_bytes = src_h * src_w * 3
+    total_bytes = len(proc.stdout)
+    n_frames = total_bytes // frame_bytes
+    if n_frames <= 0:
+        raise RuntimeError(f"FFmpeg decoded 0 frames from {video_path}")
+
+    frames_u8 = np.frombuffer(
+        proc.stdout[: n_frames * frame_bytes], dtype=np.uint8
+    ).reshape(n_frames, src_h, src_w, 3)
+
+    # Pad last frame if max_frames requested (e.g. 129f canary on short source clip)
+    if max_frames is not None and n_frames < max_frames:
+        pad_needed = max_frames - n_frames
+        tail = np.repeat(frames_u8[-1:], pad_needed, axis=0)
+        frames_u8 = np.concatenate((frames_u8, tail), axis=0)
+        n_frames = max_frames
+
+    # Ensure 4n + 1 law on model frames
+    rem = (n_frames - 1) % 4
+    if rem != 0:
+        pad_4n1 = 4 - rem
+        tail = np.repeat(frames_u8[-1:], pad_4n1, axis=0)
+        frames_u8 = np.concatenate((frames_u8, tail), axis=0)
+        n_frames = frames_u8.shape[0]
+
+    pad_h = (16 - (target_h % 16)) % 16
+    pad_w = (16 - (target_w % 16)) % 16
+
+    ref_ext = torch.empty((n_frames, target_h, target_w, 3), dtype=torch.float16, device="cpu")
+    resized_padded = torch.empty(
+        (n_frames, target_h + pad_h, target_w + pad_w, 3), dtype=torch.float16, device="cpu"
+    )
+
+    compute_device = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
+
+    with torch.no_grad():
+        for start in range(0, n_frames, batch_frames):
+            end = min(start + batch_frames, n_frames)
+            chunk_t = (
+                torch.from_numpy(frames_u8[start:end].copy())
+                .to(device=compute_device, dtype=torch.float32)
+                .div_(255.0)
+                .permute(0, 3, 1, 2)
+            )
+            if src_h != target_h or src_w != target_w:
+                scaled = F.interpolate(
+                    chunk_t,
+                    size=(target_h, target_w),
+                    mode="bicubic",
+                    align_corners=False,
+                    antialias=True,
+                ).clamp_(0.0, 1.0)
+            else:
+                scaled = chunk_t.clamp_(0.0, 1.0)
+
+            scaled_thwc = scaled.permute(0, 2, 3, 1)
+            ref_ext[start:end] = scaled_thwc.to(device="cpu", dtype=torch.float16)
+
+            padded_thwc, _, _ = safe_reflection_pad_mod16(scaled_thwc)
+            resized_padded[start:end] = padded_thwc.to(device="cpu", dtype=torch.float16)
+
+            del chunk_t, scaled, scaled_thwc, padded_thwc
+
+    del frames_u8
+    gc.collect()
+    return ref_ext, resized_padded, (pad_h, pad_w)
+
+
+# ---------------------------------------------------------------------------
+# ComfyUI Headless SeedVR2 Producer Session + Real Inference Pipeline
+# ---------------------------------------------------------------------------
+
+
+class SeedVR2InferenceBackend(Protocol):
+    """Protocol implemented by ``ComfySeedVR2Session`` (and testable doubles)."""
+
+    sm_arch: str
+
+    def preprocess(self, resized_padded_fp16: Tensor) -> Tensor: ...
+
+    def vae_encode_tiled(
+        self,
+        preprocessed: Tensor,
+        tiles: list[TileBox],
+        *,
+        fp16_conv: bool,
+        max_slice: int,
+    ) -> Tensor: ...
+
+    def dit_sample_window(self, latent_window: Tensor, *, seed: int) -> Tensor: ...
+
+    def vae_decode_tiled(
+        self,
+        latents: Tensor,
+        tiles: list[TileBox],
+        *,
+        fp16_conv: bool,
+        max_slice: int,
+    ) -> Tensor: ...
+
+
+def _invoke_comfy_node(node_cls: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke a ComfyUI node supporting both v3 ``execute()`` and legacy ``FUNCTION`` APIs."""
+    if hasattr(node_cls, "execute") and callable(node_cls.execute):
+        res = node_cls.execute(*args, **kwargs)
+    else:
+        inst = node_cls()
+        fn_name = getattr(node_cls, "FUNCTION", None) or inst.FUNCTION
+        res = getattr(inst, fn_name)(*args, **kwargs)
+    # ComfyUI NodeOutput exposes .result tuple
+    if hasattr(res, "result"):
+        res = res.result
+    return res[0] if isinstance(res, tuple) else res
+
+
+class ComfySeedVR2Session:
+    """Resident ComfyUI Headless session keeping VAE FP16 + DiT 3B MXFP8 pinned in VRAM."""
+
+    def __init__(self, lock: VersionsLock | None = None, comfy_dir: Path = Path(COMFYUI_DIR)) -> None:
+        self.lock = lock or load_versions_lock()
+        self.comfy_dir = comfy_dir
+        self.sm_arch = "sm_120"
+        self._booted = False
+        self.mm: Any = None
+        self.vae_mod: Any = None
+        self.vae: Any = None
+        self.dit: Any = None
+        self.node_mappings: dict[str, Any] = {}
+
+    def boot(self) -> None:
+        """Apply silicon guards, symlink cache models, boot ComfyUI headless, and pin models."""
+        if self._booted:
+            return
+
+        self.sm_arch = apply_blackwell_silicon_guards()
+        link_cache_models(Path(CACHE_MOUNT), self.comfy_dir, self.lock)
+
+        comfy_str = str(self.comfy_dir)
+        if comfy_str not in sys.path:
+            sys.path.insert(0, comfy_str)
+
+        # Mandatory headless ComfyUI CLI args (no --fast fp16_accumulation, no --disable-cuda-malloc)
+        sys.argv = list(COMFYUI_CLI_ARGS)
+        Path("/tmp/comfy_temp").mkdir(parents=True, exist_ok=True)
+
+        import comfy.ldm.seedvr.vae as seedvr_vae_mod  # type: ignore[import-not-found]
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+        import comfy.options as comfy_options  # type: ignore[import-not-found]
+        import nodes  # type: ignore[import-not-found]
+
+        comfy_options.enable_args_parsing()
+        init_extra = getattr(nodes, "init_builtin_extra_nodes", None)
+        if callable(init_extra):
+            res = init_extra()
+            if inspect.isawaitable(res):
+                asyncio.run(res)
+
+        self.mm = mm
+        self.vae_mod = seedvr_vae_mod
+        self.node_mappings = dict(nodes.NODE_CLASS_MAPPINGS)
+
+        vae_filename = str(self.lock.models["vae"]["filename"])
+        dit_filename = str(self.lock.models["dit"]["filename"])
+
+        vae_loader = self.node_mappings["VAELoader"]
+        unet_loader = self.node_mappings.get("UNETLoader") or self.node_mappings["DiffusionModelLoader"]
+
+        self.vae = _invoke_comfy_node(vae_loader, vae_name=vae_filename)
+        self.dit = _invoke_comfy_node(unet_loader, unet_name=dit_filename, weight_dtype="default")
+
+        # Keep both VAE (478 MB) and DiT 3B MXFP8 (3.56 GB) permanently resident in VRAM
+        self.mm.load_models_gpu([self.vae.patcher, self.dit])
+        self._booted = True
+
+    def _run_vae_with_oom_fallback(
+        self,
+        fn: Any,
+        *,
+        fp16_conv: bool,
+        max_slice: int,
+    ) -> Any:
+        import torch
+
+        try:
+            with configure_vae_phase(
+                self.vae_mod,
+                fp16_conv=fp16_conv,
+                no_offload=True,
+                max_slice=max_slice,
+                gpu_storage=True,
+                mm_module=self.mm,
+                vae_object=self.vae,
+            ):
+                return fn()
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            gc.collect()
+            safe_slice = max(2, max_slice // 2)
+            with configure_vae_phase(
+                self.vae_mod,
+                fp16_conv=fp16_conv,
+                no_offload=False,
+                max_slice=safe_slice,
+                gpu_storage=False,
+                mm_module=self.mm,
+                vae_object=self.vae,
+            ):
+                return fn()
+
+    def preprocess(self, resized_padded_fp16: Tensor) -> Tensor:
+        node = self.node_mappings.get("SeedVR2Preprocess")
+        if node is None:
+            return resized_padded_fp16
+        return _invoke_comfy_node(node, images=resized_padded_fp16)
+
+    def vae_encode_tiled(
+        self,
+        preprocessed: Tensor,
+        tiles: list[TileBox],
+        *,
+        fp16_conv: bool,
+        max_slice: int,
+    ) -> Tensor:
+        tile_h = tiles[0].height
+        tile_w = tiles[0].width
+        ov_h = max(16, (tile_h * 2 - int(preprocessed.shape[1])) if len(tiles) == 4 else 80)
+        ov_w = max(16, (tile_w * 2 - int(preprocessed.shape[2])) if len(tiles) == 4 else 112)
+        node = self.node_mappings["VAEEncodeTiled"]
+
+        def _call() -> Tensor:
+            out = _invoke_comfy_node(
+                node,
+                pixels=preprocessed,
+                vae=self.vae,
+                tile_size=max(tile_h, tile_w),
+                overlap=max(ov_h, ov_w),
+                temporal_size=64,
+                temporal_overlap=8,
+            )
+            return out["samples"] if isinstance(out, dict) else out
+
+        return self._run_vae_with_oom_fallback(_call, fp16_conv=fp16_conv, max_slice=max_slice)
+
+    def dit_sample_window(self, latent_window: Tensor, *, seed: int) -> Tensor:
+        cond_node = self.node_mappings["SeedVR2Conditioning"]
+        sampler_node = self.node_mappings["KSampler"]
+        cond = _invoke_comfy_node(cond_node, latent={"samples": latent_window})
+        positive = cond[0] if isinstance(cond, (list, tuple)) else cond
+        negative = cond[1] if isinstance(cond, (list, tuple)) and len(cond) > 1 else positive
+        sampled = _invoke_comfy_node(
+            sampler_node,
+            model=self.dit,
+            seed=seed,
+            steps=1,
+            cfg=1.0,
+            sampler_name="euler",
+            scheduler="simple",
+            positive=positive,
+            negative=negative,
+            latent_image={"samples": latent_window},
+            denoise=1.0,
+        )
+        return sampled["samples"] if isinstance(sampled, dict) else sampled
+
+    def vae_decode_tiled(
+        self,
+        latents: Tensor,
+        tiles: list[TileBox],
+        *,
+        fp16_conv: bool,
+        max_slice: int,
+    ) -> Tensor:
+        tile_h = tiles[0].height
+        tile_w = tiles[0].width
+        node = self.node_mappings["VAEDecodeTiled"]
+
+        def _call() -> Tensor:
+            return _invoke_comfy_node(
+                node,
+                samples={"samples": latents},
+                vae=self.vae,
+                tile_size=max(tile_h, tile_w),
+                overlap=112,
+                temporal_size=64,
+                temporal_overlap=8,
+            )
+
+        return self._run_vae_with_oom_fallback(_call, fp16_conv=fp16_conv, max_slice=max_slice)
+
+
+def run_seedvr2_video_inference(
+    backend: SeedVR2InferenceBackend,
+    *,
+    video_path: Path,
+    output_stage2_path: Path,
+    target_h: int,
+    target_w: int,
+    fps: Fraction,
+    trim_left: int = 0,
+    trim_right: int = 0,
+    max_frames: int | None = None,
+    force_cfr_fps: Fraction | None = None,
+    expected_useful_frames: int | None = None,
+    lock: VersionsLock | None = None,
+    device: str = "cuda",
+) -> dict[str, Any]:
+    """Execute full end-to-end SeedVR2 inference + Oklab P010LE streaming without ``.pt`` files."""
+    import torch
+
+    cfg = lock or load_versions_lock()
+    mem = HostMemoryTracker()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    t0 = time.monotonic()
+
+    # 1. Decode via FFmpeg -> GPU FP32 bicubic antialiased -> FP16 CPU ref_ext + resized_padded
+    ref_ext, resized_padded, _ = decode_and_prescale_video(
+        video_path,
+        target_h=target_h,
+        target_w=target_w,
+        max_frames=max_frames,
+        force_cfr_fps=force_cfr_fps,
+        device=device,
+    )
+    n_in = int(ref_ext.shape[0])
+    padded_h, padded_w = int(resized_padded.shape[1]), int(resized_padded.shape[2])
+    mem.sample()
+
+    # 2. SeedVR2Preprocess -> immediately free resized_padded
+    preprocessed = backend.preprocess(resized_padded)
+    del resized_padded
+    gc.collect()
+    mem.sample()
+
+    # 3. VAEEncodeTiled (sm_120: fp16_conv3d=True, slice=8; sm_100: fp16_conv3d=False, slice=12)
+    tiles = resolve_static_2x2_tiles_for_canvas(padded_h, padded_w)
+    encode_fp16 = should_enable_vae_fp16_conv3d("encode", backend.sm_arch, cfg)
+    decode_fp16 = should_enable_vae_fp16_conv3d("decode", backend.sm_arch, cfg)
+    max_slice = resolve_vae_slice_latents(backend.sm_arch, cfg)
+
+    encoded_latents = backend.vae_encode_tiled(
+        preprocessed,
+        tiles,
+        fp16_conv=encode_fp16,
+        max_slice=max_slice,
+    )
+    del preprocessed
+    gc.collect()
+    mem.sample()
+
+    # 4. DiT 3B MXFP8 in 317f (80 latents, overlap 5) windows with FP32 linear crossfade
+    dit_passes = plan_dit_passes(n_in)
+    total_latents = int(encoded_latents.shape[2])
+    window_outputs: list[tuple[DitPassSpec, Tensor]] = []
+    for spec in dit_passes:
+        lat_slice = encoded_latents[:, :, spec.latent_start : spec.latent_end]
+        sampled = backend.dit_sample_window(lat_slice, seed=42 + spec.pass_index)
+        window_outputs.append((spec, sampled))
+
+    del encoded_latents
+    stitched_latents = blend_latent_windows_fp32(window_outputs, total_latents=total_latents)
+    del window_outputs
+    gc.collect()
+    mem.sample()
+
+    # 5. VAEDecodeTiled -> crop to (n_in, target_h, target_w, 3) -> FP16 CPU rest_ext
+    decoded = backend.vae_decode_tiled(
+        stitched_latents,
+        tiles,
+        fp16_conv=decode_fp16,
+        max_slice=max_slice,
+    )
+    del stitched_latents
+
+    rest_ext = decoded[:n_in, :target_h, :target_w, :3].to(device="cpu", dtype=torch.float16).contiguous()
+    del decoded
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    mem.sample()
+
+    # 6. Anti-black / anti-NaN visual sanity gate (24 sampled frames)
+    visual_report = verify_visual_sanity_gate(rest_ext)
+
+    # 7. Stream rest_ext & ref_ext (FP16) through Oklab P010LE (8-frame batches) -> hevc_nvenc
+    stream_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    _stream_stage2_nvenc(
+        output_stage2_path,
+        rest_ext.to(stream_dev),
+        ref_ext.to(stream_dev),
+        fps=fps,
+        trim_left=trim_left,
+        trim_right=trim_right,
+    )
+    del rest_ext, ref_ext
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    mem.sample()
+
+    # 8. Confirm exact packet count with ffprobe BEFORE reporting success
+    verified_frames = count_video_packets(output_stage2_path)
+    expected = (
+        expected_useful_frames
+        if expected_useful_frames is not None
+        else (n_in - trim_left - trim_right)
+    )
+    if verified_frames != expected:
+        raise RuntimeError(
+            f"Packet count mismatch on {output_stage2_path}: "
+            f"verified_frames={verified_frames}, expected={expected}"
+        )
+
+    return {
+        "sm_arch": backend.sm_arch,
+        "vae_encode_fp16_conv3d": encode_fp16,
+        "vae_decode_fp16_conv3d": decode_fp16,
+        "max_slice_latents": max_slice,
+        "tile_count": len(tiles),
+        "tile_hw": [tiles[0].height, tiles[0].width],
+        "dit_pass_count": len(dit_passes),
+        "fps": format_rational_fps(fps),
+        "verified_frames": verified_frames,
+        "visual_gate": visual_report.model_dump(),
+        "peak_host_ram_gib": round(mem.peak_host_ram_gib, 4),
+        "peak_vram_gb": mem.peak_vram_gb(),
+        "output": str(output_stage2_path),
+        "elapsed_s": round(time.monotonic() - t0, 3),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Atomic File Commit Helpers (ADR-03 / AGENTS.md)
 # ---------------------------------------------------------------------------
 
@@ -846,10 +1722,27 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
         )
         .pip_install(
             lock.runtime.comfy_kitchen_spec,
+            "psutil>=6.0.0",
             "pydantic>=2.10.0",
             "numpy>=2.1.0",
             "safetensors>=0.5.0",
             "huggingface_hub>=0.29.0",
+            "einops>=0.8.0",
+            "transformers>=4.49.0",
+            "tokenizers>=0.21.0",
+            "sentencepiece>=0.2.0",
+            "scipy>=1.14.0",
+            "tqdm>=4.66.0",
+            "kornia>=0.7.3",
+            "spandrel>=0.4.0",
+            "soundfile>=0.12.1",
+            "av>=14.0.0",
+            "pyyaml>=6.0.2",
+            "aiohttp>=3.11.0",
+            "yarl>=1.18.0",
+            "pillow>=11.0.0",
+            "alembic>=1.14.0",
+            "sqlalchemy>=2.0.36",
         )
         .run_commands(
             f"git init {COMFYUI_DIR}",
@@ -880,17 +1773,18 @@ blackwell_image = _build_blackwell_image(_LOCK)
     volumes={CACHE_MOUNT: cache_vol},
 )
 def stage0_sync_weights(hf_repo_id: str = "Comfy-Org/SeedVR2_repackaged") -> dict[str, Any]:
-    """Verify or download locked SeedVR2 weights into ``seedvr2-cache-v2`` atomically."""
+    """Verify or download locked SeedVR2 weights into ``/cache/models/{diffusion_models,vae}``."""
     from huggingface_hub import hf_hub_download  # type: ignore[import-untyped]
 
     lock = load_versions_lock()
     synced: dict[str, str] = {}
-    cache_root = Path(CACHE_MOUNT)
-    cache_root.mkdir(parents=True, exist_ok=True)
+    target_subdirs = {"dit": "diffusion_models", "vae": "vae"}
 
     for key, meta in lock.models.items():
         filename = str(meta["filename"])
-        dest = cache_root / filename
+        subdir = target_subdirs.get(key, key)
+        dest = Path(CACHE_MOUNT) / "models" / subdir / filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.is_file() or dest.stat().st_size == 0:
             tmp_download = Path(
                 hf_hub_download(
@@ -911,7 +1805,7 @@ def stage0_sync_weights(hf_repo_id: str = "Comfy-Org/SeedVR2_repackaged") -> dic
 
 
 # ---------------------------------------------------------------------------
-# Stage 1: Probe, Audio Extraction (-drc_scale 0), & Chunk Planning (CPU)
+# Stage 1: Probe, Audio Extraction (-drc_scale 0), & Lossless MKV Chunking
 # ---------------------------------------------------------------------------
 
 
@@ -930,29 +1824,49 @@ def stage1_prepare_chunks(
     fps_num: int = 30000,
     fps_den: int = 1001,
 ) -> dict[str, Any]:
-    """Extract lossless audio with ``-drc_scale 0`` and emit Stage 1 chunk manifest."""
+    """Extract lossless audio (``-drc_scale 0``) and lossless ``seg_XXXX.mkv`` Stage 1 chunks."""
     work_dir = Path(WORK_MOUNT) / job_id
+    seg_dir = work_dir / "segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
     input_path = Path(WORK_MOUNT) / input_relpath
     audio_tmp = Path(f"/tmp/{job_id}_audio.wav.tmp")
     audio_dest = work_dir / "audio_48k_f32.wav"
 
+    fps = Fraction(fps_num, fps_den)
+    chunks = plan_stage1_chunks(total_frames)
+    source_meta: dict[str, Any] = {"sar": "1:1", "dar": ""}
+
     if input_path.is_file():
+        source_meta = probe_video_stream_metadata(input_path)
         cmd = build_stage1_audio_extract_cmd(str(input_path), str(audio_tmp))
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Stage 1 audio extract failed: {proc.stderr.strip()}")
         atomic_commit_file(audio_tmp, audio_dest)
 
-    chunks = plan_stage1_chunks(total_frames)
-    fps = Fraction(fps_num, fps_den)
+        for ch in chunks:
+            seg_name = f"seg_{ch.segment_index:04d}.mkv"
+            tmp_mkv = Path(f"/tmp/{job_id}_{seg_name}.tmp")
+            seg_cmd = build_stage1_segment_mkv_cmd(str(input_path), str(tmp_mkv), ch, fps=fps)
+            seg_proc = subprocess.run(seg_cmd, capture_output=True, text=True, check=False)
+            if seg_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Stage 1 lossless chunk {seg_name} failed: {seg_proc.stderr.strip()}"
+                )
+            atomic_commit_file(tmp_mkv, seg_dir / seg_name)
+
     manifest = {
         "job_id": job_id,
+        "input_relpath": input_relpath,
         "fps": format_rational_fps(fps),
+        "sar": source_meta.get("sar", "1:1"),
+        "dar": source_meta.get("dar", ""),
         "total_frames": total_frames,
         "chunk_count": len(chunks),
         "chunks": [
             {
                 "segment_index": c.segment_index,
+                "mkv_filename": f"seg_{c.segment_index:04d}.mkv",
                 "useful_start": c.useful_start,
                 "useful_end": c.useful_end,
                 "read_start": c.read_start,
@@ -961,6 +1875,7 @@ def stage1_prepare_chunks(
                 "append_repeat": c.append_repeat,
                 "trim_left": c.trim_left,
                 "trim_right": c.trim_right,
+                "useful_count": c.useful_count,
                 "total_model_frames": c.total_model_frames,
             }
             for c in chunks
@@ -975,7 +1890,7 @@ def stage1_prepare_chunks(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 + Hot RTX Seal: Blackwell RTX-PRO-6000 Worker (Zero-Idle 3-Lane)
+# Stage 2 + Hot RTX Seal: Resident ComfyUI Headless SeedVR2Worker (Blackwell)
 # ---------------------------------------------------------------------------
 
 
@@ -992,8 +1907,8 @@ def stage1_prepare_chunks(
         WORK_MOUNT: work_vol,
     },
 )
-class Stage2Worker:
-    """Zero-Idle Blackwell RTX-PRO-6000 worker for Stage 2 VSR and Hot RTX Seal.
+class SeedVR2Worker:
+    """Zero-Idle Resident ComfyUI + SeedVR2-3B MXFP8 Worker on RTX-PRO-6000.
 
     - ``seedvr2-cache-v2`` mounted strictly ``read_only()``; NEVER calls ``vol.reload()``
       mid-wave inside active concurrent workers (ADR-03).
@@ -1004,17 +1919,31 @@ class Stage2Worker:
     def setup_cpu(self) -> None:
         self.lock = load_versions_lock()
         self.sm_arch = "sm_120"
+        self.session: ComfySeedVR2Session | None = None
 
     @modal.enter(snap=False)
     def setup_gpu(self) -> None:
-        import torch
+        self.session = ComfySeedVR2Session(lock=self.lock, comfy_dir=Path(COMFYUI_DIR))
+        self.session.boot()
+        self.sm_arch = self.session.sm_arch
 
-        # ADR-01 hard silicon guards
-        torch.backends.cudnn.benchmark = False
-        torch.set_grad_enabled(False)
-        if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability(0)
-            self.sm_arch = f"sm_{major}{minor}"
+    def _configure_vae_phase(
+        self,
+        fp16_conv: bool,
+        no_offload: bool,
+        max_slice: int,
+        gpu_storage: bool,
+    ) -> contextlib.AbstractContextManager[dict[str, Any]]:
+        assert self.session is not None
+        return configure_vae_phase(
+            self.session.vae_mod,
+            fp16_conv=fp16_conv,
+            no_offload=no_offload,
+            max_slice=max_slice,
+            gpu_storage=gpu_storage,
+            mm_module=self.session.mm,
+            vae_object=self.session.vae,
+        )
 
     @modal.method()
     def process_segment(
@@ -1026,51 +1955,47 @@ class Stage2Worker:
         fps_num: int = 30000,
         fps_den: int = 1001,
     ) -> dict[str, Any]:
-        """Encode the padded FP16 tensors for a Stage 1 chunk and publish its completion marker."""
-        import torch
+        """Run real ComfyUI + SeedVR2-3B MXFP8 inference on Stage 1 ``seg_XXXX.mkv``."""
+        assert self.session is not None
 
-        t0 = time.monotonic()
         job_dir = Path(WORK_MOUNT) / job_id
         seg_dir = job_dir / "segments"
         prefix = f"seg_{segment_index:04d}"
         manifest = json.loads((job_dir / "stage1_manifest.json").read_text(encoding="utf-8"))
         chunk = manifest["chunks"][segment_index]
-        frames = int(chunk["total_model_frames"])
-        rest_ext, ref_ext = (
-            torch.load(seg_dir / f"{prefix}.{name}.pt", mmap=True, weights_only=True, map_location="cpu")
-            for name in ("rest_ext", "ref_ext")
-        )
-        for tensor in (rest_ext, ref_ext):
-            if (not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float16
-                or tensor.ndim != 4 or tensor.shape[0] != frames or tensor.shape[-1] != 3):
-                raise ValueError("Stage 2 expects padded FP16 THWC tensors matching the chunk manifest.")
-        _, height, width, _ = rest_ext.shape
-        tiles = compute_static_2x2_tile_grid(canvas_h=height, canvas_w=width)
-        dit_passes = plan_dit_passes(frames)
+
+        input_mkv = seg_dir / str(chunk.get("mkv_filename", f"{prefix}.mkv"))
+        if not input_mkv.is_file():
+            raise FileNotFoundError(
+                f"Missing Stage 1 lossless segment MKV at {input_mkv} (zero .pt fallback)."
+            )
+
         fps = Fraction(fps_num, fps_den)
-        output = seg_dir / f"{prefix}.mp4"
-        _stream_stage2_nvenc(
-            output, rest_ext.to("cuda"), ref_ext.to("cuda"), fps=fps,
-            trim_left=int(chunk["trim_left"]), trim_right=int(chunk["trim_right"]),
+        output_mp4 = seg_dir / f"{prefix}.mp4"
+        expected_useful = int(chunk["useful_end"]) - int(chunk["useful_start"])
+
+        telemetry = run_seedvr2_video_inference(
+            self.session,
+            video_path=input_mkv,
+            output_stage2_path=output_mp4,
+            target_h=height,
+            target_w=width,
+            fps=fps,
+            trim_left=int(chunk["trim_left"]),
+            trim_right=int(chunk["trim_right"]),
+            expected_useful_frames=expected_useful,
+            lock=self.lock,
         )
+
         payload = {
             "job_id": job_id,
             "segment_index": segment_index,
-            "sm_arch": self.sm_arch,
-            "vae_encode_fp16_conv3d": should_enable_vae_fp16_conv3d(
-                "encode", self.sm_arch, self.lock
-            ),
-            "vae_decode_fp16_conv3d": should_enable_vae_fp16_conv3d(
-                "decode", self.sm_arch, self.lock
-            ),
-            "tile_count": len(tiles),
-            "tile_hw": [tiles[0].height, tiles[0].width],
-            "dit_pass_count": len(dit_passes),
-            "fps": format_rational_fps(fps),
-            "output": str(output),
-            "elapsed_s": round(time.monotonic() - t0, 3),
+            **telemetry,
         }
-        atomic_write_bytes(seg_dir / f"{prefix}.done.json", json.dumps(payload, indent=2).encode("utf-8"))
+        atomic_write_bytes(
+            seg_dir / f"{prefix}.done.json",
+            json.dumps(payload, indent=2).encode("utf-8"),
+        )
         work_vol.commit()
         return payload
 
@@ -1083,6 +2008,7 @@ class Stage2Worker:
         fps_num: int = 30000,
         fps_den: int = 1001,
         sar: str = "1:1",
+        dar: str | None = None,
     ) -> dict[str, Any]:
         """Primary Stage 3 Hot RTX Seal on warm RTX-PRO-6000 (0 s Pending) + dual delivery."""
         return _execute_stage3_seal(
@@ -1091,8 +2017,13 @@ class Stage2Worker:
             audio_path=Path(WORK_MOUNT) / audio_relpath,
             fps=Fraction(fps_num, fps_den),
             sar=sar,
+            dar=dar,
             seal_lane="hot_rtx_seal",
         )
+
+
+# Backward-compatible symbol alias for Milestone 1.1/1.2 callers
+Stage2Worker = SeedVR2Worker
 
 
 def _execute_stage3_seal(
@@ -1102,6 +2033,7 @@ def _execute_stage3_seal(
     audio_path: Path,
     fps: Fraction,
     sar: str,
+    dar: str | None = None,
     seal_lane: str,
 ) -> dict[str, Any]:
     """Encode Stage 3 Master Main10 HEVC + dual delivery (.mkv FLAC 24-bit & .mp4 AAC 320k)."""
@@ -1116,6 +2048,7 @@ def _execute_stage3_seal(
         str(tmp_video),
         fps=fps,
         sar=sar,
+        dar=dar,
     )
     proc_v = subprocess.run(v_cmd, capture_output=True, text=True, check=False)
     if proc_v.returncode != 0:
@@ -1167,6 +2100,7 @@ def stage3_fallback_seal(
     fps_num: int = 30000,
     fps_den: int = 1001,
     sar: str = "1:1",
+    dar: str | None = None,
 ) -> dict[str, Any]:
     """Secondary Stage 3 fallback across L4/A10/T4/L40S when no warm RTX is available."""
     return _execute_stage3_seal(
@@ -1175,12 +2109,13 @@ def stage3_fallback_seal(
         audio_path=Path(WORK_MOUNT) / audio_relpath,
         fps=Fraction(fps_num, fps_den),
         sar=sar,
+        dar=dar,
         seal_lane="fallback_multi_gpu",
     )
 
 
 # ---------------------------------------------------------------------------
-# Mandatory Silicon Canary Entrypoint: canary_129f (timeout=360s)
+# Mandatory Real Silicon Canary Entrypoint: canary_129f (timeout=360s)
 # ---------------------------------------------------------------------------
 
 
@@ -1188,61 +2123,100 @@ def stage3_fallback_seal(
     image=blackwell_image,
     gpu="RTX-PRO-6000",
     cpu=(2.0, 4.0),
-    memory=(16384, 24576),
+    memory=(16384, 32768),
     scaledown_window=5,
     timeout=360,
-    volumes={CACHE_MOUNT: cache_vol.read_only()},
+    volumes={
+        CACHE_MOUNT: cache_vol.read_only(),
+        WORK_MOUNT: work_vol,
+    },
 )
-def canary_129f() -> dict[str, Any]:
-    """Mandatory 129-frame silicon canary (4n+1, n=32) verifying Blackwell + NVENC + Oklab."""
-    import torch
-
+def canary_129f(
+    input_relpath: str = "",
+    stem: str = "canary_129f",
+    target_h: int = 1200,
+    target_w: int = 1808,
+    fps_num: int = 30000,
+    fps_den: int = 1001,
+    sar: str = "",
+    dar: str = "",
+) -> dict[str, Any]:
+    """Run real 129-frame CFR 30000/1001 ComfyUI + SeedVR2-3B MXFP8 canary and seal 10-bit MP4."""
     t0 = time.monotonic()
-    torch.backends.cudnn.benchmark = False
-    torch.set_grad_enabled(False)
-
     lock = load_versions_lock()
     ast_res = run_build_time_vae_smoke_test(COMFYUI_DIR)
 
-    major, minor = torch.cuda.get_device_capability(0) if torch.cuda.is_available() else (12, 0)
-    sm_arch = f"sm_{major}{minor}"
+    if not input_relpath:
+        raise ValueError(
+            "canary_129f requires a real uploaded video path (input_relpath) on Volume v2."
+        )
+    source_path = Path(WORK_MOUNT) / input_relpath
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Uploaded canary source video not found at {source_path}")
 
-    # 1. Verify Oklab FP32 + Bilateral FIR R=8 + Bayer 8x8 -> P010LE on 129 synthetic frames
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    width, height = 256, 144
-    rest_ext = torch.rand((129, height, width, 3), dtype=torch.float16, device=device)
-    ref_ext = (rest_ext * 0.92 + 0.04).clamp(0.0, 1.0)
+    source_meta = probe_video_stream_metadata(source_path)
+    effective_sar = sar or str(source_meta.get("sar") or "1:1")
+    effective_dar = dar or str(source_meta.get("dar") or "")
+    fps = Fraction(fps_num, fps_den)
 
-    # 2. Verify Stage 2 hevc_nvenc Main10 p010le
-    s2_out = Path("/tmp/canary_129f_s2.mp4")
-    try:
-        _stream_stage2_nvenc(s2_out, rest_ext, ref_ext, fps=NTSC_2997)
-        nvenc_s2_ok = True
-    except (OSError, RuntimeError):
-        nvenc_s2_ok = False
+    session = ComfySeedVR2Session(lock=lock, comfy_dir=Path(COMFYUI_DIR))
+    session.boot()
 
-    # 3. Verify Stage 3 Master Hot RTX Seal hevc_nvenc Main10
-    concat_file = Path("/tmp/canary_129f_concat.txt")
+    safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in (stem or "canary_129f"))
+    s2_out = Path(f"/tmp/{safe_stem}_canary_129f_s2.mp4")
+
+    inference_report = run_seedvr2_video_inference(
+        session,
+        video_path=source_path,
+        output_stage2_path=s2_out,
+        target_h=target_h,
+        target_w=target_w,
+        fps=fps,
+        max_frames=129,
+        force_cfr_fps=fps,
+        expected_useful_frames=129,
+        lock=lock,
+    )
+
+    # Seal 10-bit BT.709 Master directly into /work/canary/<stem>/ cloning SAR/DAR
+    canary_dir = Path(WORK_MOUNT) / "canary" / safe_stem
+    canary_dir.mkdir(parents=True, exist_ok=True)
+    concat_file = Path(f"/tmp/{safe_stem}_canary_concat.txt")
     concat_file.write_text(f"file '{s2_out}'\n", encoding="utf-8")
-    s3_out = Path("/tmp/canary_129f_s3.mp4")
-    s3_cmd = build_stage3_master_nvenc_cmd(str(concat_file), str(s3_out), fps=NTSC_2997)
-    nvenc_s3_ok = False
-    if nvenc_s2_ok:
-        p3 = subprocess.run(s3_cmd, capture_output=True, text=True, check=False)
-        nvenc_s3_ok = p3.returncode == 0 and s3_out.is_file() and s3_out.stat().st_size > 0
 
-    tiles = compute_static_2x2_tile_grid(canvas_h=1200, canvas_w=1808)
+    tmp_sealed = Path(f"/tmp/{safe_stem}_canary_129f.mp4.tmp")
+    s3_cmd = build_stage3_master_nvenc_cmd(
+        str(concat_file),
+        str(tmp_sealed),
+        fps=fps,
+        sar=effective_sar,
+        dar=effective_dar or None,
+    )
+    p3 = subprocess.run(s3_cmd, capture_output=True, text=True, check=False)
+    if p3.returncode != 0:
+        raise RuntimeError(f"Canary Stage 3 Master NVENC failed: {p3.stderr.strip()}")
+
+    dest_mp4 = atomic_commit_file(tmp_sealed, canary_dir / f"{safe_stem}_canary_129f.mp4")
+    verified_frames = count_video_packets(dest_mp4)
+    if verified_frames != 129:
+        raise RuntimeError(f"Canary sealed MP4 frame count mismatch: {verified_frames} != 129")
+
+    remote_relpath = f"canary/{safe_stem}/{dest_mp4.name}"
+    work_vol.commit()
+
     return {
-        "status": "PASS" if (ast_res.passed and nvenc_s2_ok and nvenc_s3_ok) else "FAIL",
+        **inference_report,
+        "status": "PASS" if (ast_res.passed and verified_frames == 129) else "FAIL",
         "frames": 129,
+        "verified_frames": verified_frames,
+        "remote_output_relpath": remote_relpath,
+        "output": str(dest_mp4),
         "comfyui_sha": lock.comfyui.commit_sha,
-        "sm_arch": sm_arch,
         "vae_ast_ok": ast_res.passed,
-        "vae_encode_fp16_conv3d": should_enable_vae_fp16_conv3d("encode", sm_arch, lock),
-        "vae_decode_fp16_conv3d": should_enable_vae_fp16_conv3d("decode", sm_arch, lock),
-        "tile_grid_hw": [tiles[0].height, tiles[0].width],
-        "nvenc_stage2_ok": nvenc_s2_ok,
-        "nvenc_stage3_ok": nvenc_s3_ok,
+        "sar": effective_sar,
+        "dar": effective_dar,
+        "nvenc_stage2_ok": True,
+        "nvenc_stage3_ok": True,
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
 
@@ -1262,7 +2236,7 @@ def spawn_durable_stage2_segments(
     app_name: str = APP_NAME,
 ) -> list[str]:
     """Spawn durable Stage 2 segment jobs on deployed App and return ``modal_call_id`` list."""
-    worker_cls = modal.Cls.from_name(app_name, "Stage2Worker")
+    worker_cls = modal.Cls.from_name(app_name, "SeedVR2Worker")
     worker = worker_cls()
     call_ids: list[str] = []
     for seg_idx in segment_indices:

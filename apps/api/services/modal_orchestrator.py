@@ -9,19 +9,23 @@ Handles:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import inspect
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 import modal
 from pydantic import BaseModel, Field
 
+from apps.api.config import get_default_app_data_dir
 from apps.api.db.connection import StudioDatabase, utc_now_iso
 from apps.api.services.recovery import ReconciliationReport, reconcile_batch_state
 from apps.api.services.vault import CredentialVault
@@ -39,7 +43,7 @@ from core.vsr_cloud.kill_switch import (
     KillSwitchReport,
     _parse_modal_containers,
 )
-from core.vsr_cloud.modal_app import APP_NAME, plan_stage1_chunks
+from core.vsr_cloud.modal_app import APP_NAME, WORK_VOL_NAME, plan_stage1_chunks
 from core.vsr_cloud.rate_card import RateCard, load_rate_card
 
 
@@ -80,19 +84,29 @@ class ModalOrchestrator:
         ws_hub: StudioWebSocketHub,
         *,
         app_name: str = APP_NAME,
+        output_dir: Path | None = None,
         cmd_runner: CmdRunner | None = None,
         cancel_call_cb: Callable[[str], None] | None = None,
         spawn_segment_cb: Callable[[str, int, int, int], str] | None = None,
-        spawn_canary_cb: Callable[[], str] | None = None,
+        spawn_canary_cb: Callable[..., str] | None = None,
+        upload_file_cb: Callable[[Path, str], None] | None = None,
+        prepare_stage1_cb: Callable[[str, str, int, int, int], dict[str, Any]] | None = None,
+        download_stream_cb: Callable[[str], Iterable[bytes]] | None = None,
+        call_result_cb: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self.db = db
         self.vault = vault
         self.ws_hub = ws_hub
         self.app_name = app_name
+        self.output_dir = Path(output_dir) if output_dir else (get_default_app_data_dir() / "outputs")
         self._cmd_runner = cmd_runner
         self._cancel_call_cb = cancel_call_cb
         self._spawn_segment_cb = spawn_segment_cb
         self._spawn_canary_cb = spawn_canary_cb
+        self._upload_file_cb = upload_file_cb
+        self._prepare_stage1_cb = prepare_stage1_cb
+        self._download_stream_cb = download_stream_cb
+        self._call_result_cb = call_result_cb
         bundled_cli = Path(sys.executable).with_name("modal.exe" if os.name == "nt" else "modal")
         self._modal_cli = str(bundled_cli) if cmd_runner is None and bundled_cli.is_file() else "modal"
 
@@ -108,18 +122,33 @@ class ModalOrchestrator:
         preset_mode: str = "production",
     ) -> tuple[list[SongEstimateInput], list[dict[str, Any]]]:
         if preset_mode == "canary_129f":
+            canary_assets: list[dict[str, Any]] = []
+            if asset_ids:
+                with self.db.read_conn() as conn:
+                    row = conn.execute(
+                        """
+                        SELECT id, file_path, filename, duration_s, width, height,
+                               fps_num, fps_den, sar, dar, total_frames, segment_count_600f
+                        FROM media_assets
+                        WHERE id = ?
+                        """,
+                        (asset_ids[0],),
+                    ).fetchone()
+                if not row:
+                    raise KeyError(f"Activo de biblioteca no encontrado: {asset_ids[0]}")
+                canary_assets.append(dict(row))
             # 129 frames @ 29.97 fps ~= 4.304 seconds
             return (
                 [
                     SongEstimateInput(
-                        song_id="canary_129f",
+                        song_id=canary_assets[0]["id"] if canary_assets else "canary_129f",
                         duration_s=4.304,
                         temporal_policy=TemporalPolicy.STANDARD_2997,
                         enable_rife_vfi=False,
                         estimated_temp_gib=0.25,
                     )
                 ],
-                [],
+                canary_assets,
             )
 
         if not asset_ids:
@@ -129,8 +158,8 @@ class ModalOrchestrator:
         with self.db.read_conn() as conn:
             rows = conn.execute(
                 f"""
-                SELECT id, filename, duration_s, width, height, fps_num, fps_den,
-                       total_frames, segment_count_600f
+                SELECT id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                       sar, dar, total_frames, segment_count_600f
                 FROM media_assets
                 WHERE id IN ({placeholders})
                 """,
@@ -408,8 +437,12 @@ class ModalOrchestrator:
         spawned_ids: list[str] = []
         if dispatch_cloud:
             try:
-                spawned_ids = self._spawn_segments_durable(
-                    batch_id=batch_id, preset_mode=preset_mode, segments=created_segments,
+                spawned_ids = await asyncio.to_thread(
+                    self._spawn_segments_durable,
+                    batch_id=batch_id,
+                    preset_mode=preset_mode,
+                    segments=created_segments,
+                    assets=assets,
                 )
             except Exception:
                 return 502, {
@@ -435,35 +468,156 @@ class ModalOrchestrator:
         )
         return 201, batch_view
 
+    def _upload_local_video_to_volume(
+        self,
+        local_path: Path,
+        remote_relpath: str,
+        *,
+        client: modal.Client | None = None,
+    ) -> str:
+        """Upload a real local video file into Modal Volume v2 (zero ``.pt`` intermediates)."""
+        if not local_path.is_file():
+            raise FileNotFoundError(f"Video local no encontrado para subir a Modal: {local_path}")
+        if self._upload_file_cb is not None:
+            self._upload_file_cb(local_path, remote_relpath)
+            return remote_relpath
+
+        vol = modal.Volume.from_name(WORK_VOL_NAME, client=client)
+        with vol.batch_upload(force=True) as batch:
+            batch.put_file(str(local_path), remote_relpath)
+        return remote_relpath
+
+    def download_remote_file_atomic(
+        self,
+        remote_relpath: str,
+        local_dest: Path,
+        *,
+        client: modal.Client | None = None,
+    ) -> Path:
+        """Download a remote Volume v2 file atomically via ``.tmp`` -> verify -> ``os.replace``."""
+        local_dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=local_dest.parent,
+            prefix=f".{local_dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            written = 0
+            try:
+                if self._download_stream_cb is not None:
+                    chunks = self._download_stream_cb(remote_relpath)
+                else:
+                    vol = modal.Volume.from_name(WORK_VOL_NAME, client=client)
+                    chunks = vol.read_file(remote_relpath)
+
+                for chunk in chunks:
+                    if chunk:
+                        tmp.write(chunk)
+                        written += len(chunk)
+                tmp.close()
+                if written <= 0 or tmp_path.stat().st_size != written:
+                    raise OSError(f"Descarga atomica vacia o incompleta para {remote_relpath}")
+                os.replace(tmp_path, local_dest)
+            finally:
+                tmp.close()
+                tmp_path.unlink(missing_ok=True)
+        return local_dest
+
+    def _invoke_canary_spawn(
+        self,
+        *,
+        client: modal.Client | None,
+        canary_kwargs: dict[str, Any],
+    ) -> str:
+        if self._spawn_canary_cb is not None:
+            sig = inspect.signature(self._spawn_canary_cb)
+            if len(sig.parameters) == 0:
+                return self._spawn_canary_cb()
+            return self._spawn_canary_cb(**canary_kwargs)
+        fn = modal.Function.from_name(self.app_name, "canary_129f", client=client)
+        return str(fn.spawn(**canary_kwargs).object_id)
+
     def _spawn_segments_durable(
         self,
         *,
         batch_id: str,
         preset_mode: str,
         segments: list[tuple[str, int, int, int]],
+        assets: list[dict[str, Any]] | None = None,
     ) -> list[str]:
-        """Spawn durable Modal functions and store every ``modal_call_id`` in SQLite."""
+        """Upload source videos to Volume v2, spawn durable Modal calls, and save ``modal_call_id``."""
         spawned: list[str] = []
         now = utc_now_iso()
         canary = preset_mode == "canary_129f"
         injected = self._spawn_canary_cb if canary else self._spawn_segment_cb
-        client_context = self.vault.modal_client() if injected is None else contextlib.nullcontext()
+        need_client = (injected is None) or (
+            bool(assets) and self._upload_file_cb is None and injected is None
+        )
+        client_context = self.vault.modal_client() if need_client else contextlib.nullcontext()
+
         with client_context as client:
+            canary_kwargs: dict[str, Any] = {}
+            if canary and assets:
+                src = assets[0]
+                src_path = Path(str(src["file_path"]))
+                stem = src_path.stem or "canary_129f"
+                safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in stem)
+                remote_input = f"canary/{safe_stem}/input/{src_path.name}"
+                if src_path.is_file():
+                    self._upload_local_video_to_volume(src_path, remote_input, client=client)
+                canary_kwargs = {
+                    "input_relpath": remote_input,
+                    "stem": safe_stem,
+                    "target_h": 1200,
+                    "target_w": 1808,
+                    "fps_num": int(src.get("fps_num") or 30000),
+                    "fps_den": int(src.get("fps_den") or 1001),
+                    "sar": str(src.get("sar") or "1:1"),
+                    "dar": str(src.get("dar") or ""),
+                }
+            elif (not canary) and assets:
+                # Upload real video file(s) and prepare lossless Stage 1 MKV chunks (zero .pt)
+                for src in assets:
+                    src_path = Path(str(src["file_path"]))
+                    if not src_path.is_file():
+                        continue
+                    remote_input = f"{batch_id}/inputs/{src_path.name}"
+                    self._upload_local_video_to_volume(src_path, remote_input, client=client)
+                    total_frames = max(1, int(src.get("total_frames") or 600))
+                    fps_num = int(src.get("fps_num") or 30000)
+                    fps_den = int(src.get("fps_den") or 1001)
+                    if self._prepare_stage1_cb is not None:
+                        self._prepare_stage1_cb(
+                            batch_id, remote_input, total_frames, fps_num, fps_den
+                        )
+                    elif injected is None:
+                        s1_fn = modal.Function.from_name(
+                            self.app_name, "stage1_prepare_chunks", client=client
+                        )
+                        s1_fn.remote(
+                            job_id=batch_id,
+                            input_relpath=remote_input,
+                            total_frames=total_frames,
+                            fps_num=fps_num,
+                            fps_den=fps_den,
+                        )
+
             for seg_id, seg_idx, width, height in segments:
                 # Commit each ID before a subsequent spawn can fail or the queue can freeze.
                 with self.db.write_tx() as conn:
                     if self.db.is_kill_switch_frozen(conn):
                         return spawned
                     if canary:
-                        if self._spawn_canary_cb is not None:
-                            call_id = self._spawn_canary_cb()
-                        else:
-                            fn = modal.Function.from_name(self.app_name, "canary_129f", client=client)
-                            call_id = str(fn.spawn().object_id)
+                        call_id = self._invoke_canary_spawn(
+                            client=client, canary_kwargs=canary_kwargs
+                        )
                     elif self._spawn_segment_cb is not None:
                         call_id = self._spawn_segment_cb(batch_id, seg_idx, width, height)
                     else:
-                        worker_cls = modal.Cls.from_name(self.app_name, "Stage2Worker", client=client)
+                        worker_cls = modal.Cls.from_name(
+                            self.app_name, "SeedVR2Worker", client=client
+                        )
                         fc = worker_cls().process_segment.spawn(
                             job_id=batch_id,
                             segment_index=seg_idx,
@@ -493,9 +647,88 @@ class ModalOrchestrator:
                     spawned.append(call_id)
         return spawned
 
+    async def collect_canary_output(
+        self,
+        batch_id: str,
+        *,
+        local_output_dir: Path | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch completed ``canary_129f`` result and atomically download sealed 10-bit MP4."""
+        detail = self.get_batch_detail(batch_id)
+        if detail.get("preset_id") != "canary-129f" or not detail.get("songs"):
+            return None
+
+        song = detail["songs"][0]
+        segs = song.get("segments", [])
+        if not segs or not segs[0].get("modal_call_id"):
+            return None
+
+        call_id = str(segs[0]["modal_call_id"])
+        seg_id = str(segs[0]["id"])
+        song_id = str(song["id"])
+
+        need_client = self._call_result_cb is None or self._download_stream_cb is None
+        client_ctx = self.vault.modal_client() if need_client else contextlib.nullcontext()
+
+        with client_ctx as client:
+            if self._call_result_cb is not None:
+                result = self._call_result_cb(call_id)
+            else:
+                fc = modal.FunctionCall.from_id(call_id, client=client)
+                try:
+                    result = fc.get(timeout=0)
+                except TimeoutError:
+                    return None
+
+            remote_relpath = str(result.get("remote_output_relpath") or "")
+            if not remote_relpath:
+                return None
+
+            dest_root = (local_output_dir or self.output_dir) / "canary"
+            local_dest = dest_root / Path(remote_relpath).name
+            self.download_remote_file_atomic(remote_relpath, local_dest, client=client)
+
+        now = utc_now_iso()
+        with self.db.write_tx() as conn:
+            conn.execute(
+                "UPDATE segments SET status = 'done', finished_at = ? WHERE id = ?",
+                (now, seg_id),
+            )
+            conn.execute(
+                """
+                UPDATE songs
+                SET status = 'done', completed_segments = 1, output_mp4_path = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (str(local_dest), now, song_id),
+            )
+            conn.execute(
+                "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
+                (now, batch_id),
+            )
+
+        await self.ws_hub.emit_log(
+            "STAGE-3",
+            (
+                f"Canario 129f descargado atomicamente en {local_dest} "
+                f"(verified_frames={result.get('verified_frames')}, "
+                f"peak_host_ram_gib={result.get('peak_host_ram_gib')}, "
+                f"peak_vram_gb={result.get('peak_vram_gb')})."
+            ),
+        )
+        return {
+            "batch_id": batch_id,
+            "local_mp4_path": str(local_dest),
+            "remote_output_relpath": remote_relpath,
+            "telemetry": result,
+        }
+
     async def resume_batch(self, batch_id: str) -> ReconciliationReport:
-        """Reconcile persisted segments against Modal and emit updated progress."""
-        report = reconcile_batch_state(self.db, self.vault, batch_id)
+        """Reconcile persisted segments against Modal, collect finished canary MP4, and emit progress."""
+        canary_download = await self.collect_canary_output(batch_id)
+        report = await asyncio.to_thread(reconcile_batch_state, self.db, self.vault, batch_id)
+        if canary_download is not None:
+            report.notes.append(f"Canario descargado en {canary_download['local_mp4_path']}.")
         await self.ws_hub.emit_log(
             "STAGE-1",
             (

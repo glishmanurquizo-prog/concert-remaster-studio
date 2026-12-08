@@ -465,3 +465,105 @@ def test_windows_job_object_kills_descendant_without_zombies() -> None:
         check=False,
     )
     assert check.returncode == 0, f"Grandchild PID {child_pid} survived Job Object close!"
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed",
+)
+def test_canary_129f_uploads_real_video_and_downloads_mp4_atomically(tmp_path: Path) -> None:
+    """ModalOrchestrator uploads real source video for canary_129f and downloads sealed MP4 atomically."""
+    clip = tmp_path / "queen_live_dvd.mkv"
+    enc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30000/1001",
+            "-frames:v",
+            "10",
+            "-c:v",
+            "ffv1",
+            str(clip),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert enc.returncode == 0
+
+    uploaded: list[tuple[Path, str]] = []
+    spawn_payloads: list[dict] = []
+
+    def fake_upload(local_p: Path, remote_p: str) -> None:
+        uploaded.append((local_p, remote_p))
+
+    def fake_spawn_canary(**kwargs) -> str:
+        spawn_payloads.append(kwargs)
+        return "fc-canary-real-01"
+
+    sealed_bytes = b"\x00\x00\x00\x18ftypmp42" + b"0" * 512
+
+    def fake_call_result(call_id: str) -> dict:
+        assert call_id == "fc-canary-real-01"
+        return {
+            "status": "PASS",
+            "verified_frames": 129,
+            "remote_output_relpath": "canary/queen_live_dvd/queen_live_dvd_canary_129f.mp4",
+            "peak_host_ram_gib": 3.42,
+            "peak_vram_gb": 11.8,
+        }
+
+    client, settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": fake_upload,
+            "spawn_canary_cb": fake_spawn_canary,
+            "call_result_cb": fake_call_result,
+            "download_stream_cb": lambda _rel: [sealed_bytes[:128], sealed_bytes[128:]],
+        },
+    )
+
+    # 1. Scan real local clip into library
+    scanned = client.post("/api/library/scan", headers=headers, json={"paths": [str(clip)]})
+    assert scanned.status_code == 200
+    asset_id = scanned.json()[0]["id"]
+
+    # 2. Launch Canary 129f using the real library asset (no .pt files)
+    launched = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Canario Real Queen",
+            "asset_ids": [asset_id],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "dispatch_cloud": True,
+        },
+    )
+    assert launched.status_code == 201
+    batch = launched.json()
+    assert len(uploaded) == 1
+    assert uploaded[0][0] == clip.resolve()
+    assert uploaded[0][1] == "canary/queen_live_dvd/input/queen_live_dvd.mkv"
+    assert spawn_payloads[0]["input_relpath"] == "canary/queen_live_dvd/input/queen_live_dvd.mkv"
+    assert spawn_payloads[0]["stem"] == "queen_live_dvd"
+
+    # 3. Collect finished canary via resume endpoint -> atomic download to local outputs/canary/
+    resumed = client.post(f"/api/batches/{batch['id']}/resume", headers=headers)
+    assert resumed.status_code == 200
+
+    expected_local = (
+        settings.resolved_outputs_dir / "canary" / "queen_live_dvd_canary_129f.mp4"
+    )
+    assert expected_local.is_file()
+    assert expected_local.read_bytes() == sealed_bytes
+    assert not list(expected_local.parent.glob("*.tmp"))
+
+    updated_batch = client.get(f"/api/batches/{batch['id']}", headers=headers).json()
+    assert updated_batch["status"] == "done"
+    assert updated_batch["songs"][0]["output_mp4_path"] == str(expected_local)

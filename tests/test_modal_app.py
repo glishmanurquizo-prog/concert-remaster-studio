@@ -19,19 +19,29 @@ from core.vsr_cloud.modal_app import (
     NTSC_2997,
     NTSC_5994,
     STAGE3_FALLBACK_GPUS,
+    TileBox,
+    VisualSanityGateError,
+    apply_blackwell_silicon_guards,
     atomic_write_bytes,
+    blend_latent_windows_fp32,
     build_dual_delivery_cmds,
     build_stage1_10bit_decode_cmd,
     build_stage1_audio_extract_cmd,
     build_stage2_nvenc_cmd,
     build_stage3_master_nvenc_cmd,
     compute_static_2x2_tile_grid,
+    configure_vae_phase,
+    link_cache_models,
     load_versions_lock,
     plan_dit_passes,
     plan_stage1_chunks,
+    resolve_vae_slice_latents,
+    run_seedvr2_video_inference,
+    safe_reflection_pad_mod16,
     should_enable_vae_fp16_conv3d,
     vae_phase_guard,
     verify_vae_ast,
+    verify_visual_sanity_gate,
 )
 
 
@@ -254,6 +264,10 @@ def test_hard_silicon_and_modal_bans_never_appear_in_modal_app() -> None:
     }
     assert "inference_mode" not in called_attrs
     assert "reload" not in called_attrs
+    # Ensure .pt tensor loading was eliminated completely in Milestone 1.3
+    assert "torch.load(" not in inspect.getsource(modal_app)
+    assert "git fetch --depth 1 origin" in inspect.getsource(modal_app)
+    assert "memory=(16384, 32768)" in inspect.getsource(modal_app)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -299,3 +313,201 @@ def test_stage2_stream_preserves_exact_packet_count(tmp_path: Path, monkeypatch:
         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(output),
     ], text=True)
     assert int(packets.strip()) == 600
+
+
+def test_configure_vae_phase_silicon_guards_and_cache_symlinks(tmp_path: Path) -> None:
+    """Verify silicon guards, sm_120 vs sm_100 slice/fp16 rules, try/finally restore, and symlinks."""
+    sm_code = apply_blackwell_silicon_guards()
+    assert sm_code.startswith("sm_")
+    assert torch.is_grad_enabled() is False
+    assert torch.backends.cudnn.benchmark is False
+
+    assert resolve_vae_slice_latents("sm_120") == 8
+    assert resolve_vae_slice_latents("sm_100") == 12
+
+    fake_vae_mod = SimpleNamespace(_fp16_accumulate_wanted=False, _offload_caches_for=True)
+    fake_mm = SimpleNamespace(intermediate_device=lambda: torch.device("cpu"))
+    fake_vae_obj = SimpleNamespace(output_device=torch.device("cpu"))
+
+    with configure_vae_phase(
+        fake_vae_mod,
+        fp16_conv=True,
+        no_offload=True,
+        max_slice=8,
+        gpu_storage=True,
+        mm_module=fake_mm,
+        vae_object=fake_vae_obj,
+    ) as state:
+        assert state["fp16_conv"] is True
+        assert fake_vae_mod._fp16_accumulate_wanted is True
+        assert fake_vae_mod._offload_caches_for is False
+
+    assert fake_vae_mod._fp16_accumulate_wanted is False
+    assert fake_vae_mod._offload_caches_for is True
+
+    # Cache model symlinks (/cache/models/{diffusion_models,vae} -> /opt/comfy/models/)
+    cache_root = tmp_path / "cache"
+    comfy_root = tmp_path / "comfy"
+    (cache_root / "models" / "diffusion_models").mkdir(parents=True)
+    (cache_root / "models" / "vae").mkdir(parents=True)
+    (cache_root / "models" / "diffusion_models" / "seedvr2_3b_mxfp8.safetensors").write_bytes(b"x")
+    (cache_root / "models" / "vae" / "seedvr2_ema_vae_fp16.safetensors").write_bytes(b"y")
+
+    linked = link_cache_models(cache_mount=cache_root, comfy_dir=comfy_root)
+    assert "diffusion_models" in linked
+    assert "vae" in linked
+    assert (comfy_root / "models" / "diffusion_models" / "seedvr2_3b_mxfp8.safetensors").is_file()
+    assert (comfy_root / "models" / "vae" / "seedvr2_ema_vae_fp16.safetensors").is_file()
+
+
+def test_reflection_pad_mod16_and_fp32_latent_crossfade() -> None:
+    """Verify mod-16 reflection padding and exact FP32 linear blending across overlapping DiT passes."""
+    t_in = torch.rand((5, 50, 70, 3), dtype=torch.float32)
+    padded, pad_h, pad_w = safe_reflection_pad_mod16(t_in)
+    assert padded.shape == (5, 64, 80, 3)
+    assert pad_h == 14 and pad_w == 10
+    assert torch.equal(padded[:, :50, :70, :], t_in)
+
+    passes = plan_dit_passes(617)
+    assert len(passes) == 2
+    total_latents = (617 - 1) // 4 + 1  # 155 latents
+    win0 = torch.zeros((1, 16, passes[0].latent_end - passes[0].latent_start, 4, 4))
+    win1 = torch.ones((1, 16, passes[1].latent_end - passes[1].latent_start, 4, 4))
+    blended = blend_latent_windows_fp32([(passes[0], win0), (passes[1], win1)], total_latents)
+    assert blended.dtype == torch.float32
+    assert blended.shape == (1, 16, total_latents, 4, 4)
+    # Pure win0 region stays 0.0, pure win1 region stays 1.0, overlap ramps monotonically
+    assert float(blended[0, 0, 0, 0, 0]) == pytest.approx(0.0)
+    assert float(blended[0, 0, -1, 0, 0]) == pytest.approx(1.0)
+    ov_slice = blended[0, 0, passes[1].latent_start : passes[0].latent_end, 0, 0]
+    assert torch.all(ov_slice[1:] > ov_slice[:-1])
+
+
+def test_visual_sanity_gate_rejects_black_and_nan() -> None:
+    """Anti-black / anti-NaN gate passes real gradients and blocks Issue #17014 black/NaN frames."""
+    gen = torch.Generator().manual_seed(7)
+    good = torch.rand((32, 16, 16, 3), generator=gen, dtype=torch.float16)
+    rep = verify_visual_sanity_gate(good)
+    assert rep.passed is True
+    assert rep.sampled_frames == 24
+    assert rep.finite_ratio == 1.0
+
+    black = torch.zeros((32, 16, 16, 3), dtype=torch.float16)
+    with pytest.raises(VisualSanityGateError, match="mean="):
+        verify_visual_sanity_gate(black)
+
+    corrupted = good.clone()
+    corrupted[0, :8, :8, :] = float("nan")
+    with pytest.raises(VisualSanityGateError, match="finite="):
+        verify_visual_sanity_gate(corrupted)
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed in PATH",
+)
+def test_end_to_end_real_video_inference_without_pt_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end real MKV -> SeedVR2 pipeline -> Oklab P010LE -> ffprobe verified without .pt."""
+    src_mkv = tmp_path / "stage1_seg_0000.mkv"
+    # Generate 17-frame (4n+1) real testsrc2 clip with varied luma/chroma
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=30000/1001",
+            "-frames:v",
+            "17",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p10le",
+            str(src_mkv),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    real_cmd = modal_app.build_stage2_nvenc_cmd
+
+    def cpu_cmd(output: str, *, width: int, height: int, fps) -> list[str]:
+        cmd = real_cmd(output, width=width, height=height, fps=fps)
+        return [*cmd[: cmd.index("-c:v")], "-c:v", "ffv1", "-pix_fmt", "yuv420p10le", output]
+
+    monkeypatch.setattr(modal_app, "build_stage2_nvenc_cmd", cpu_cmd)
+
+    class DummySeedVR2Backend:
+        sm_arch = "sm_120"
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def preprocess(self, resized_padded_fp16: torch.Tensor) -> torch.Tensor:
+            self.calls.append("preprocess")
+            return resized_padded_fp16
+
+        def vae_encode_tiled(
+            self,
+            preprocessed: torch.Tensor,
+            tiles: list[TileBox],
+            *,
+            fp16_conv: bool,
+            max_slice: int,
+        ) -> torch.Tensor:
+            assert fp16_conv is True
+            assert max_slice == 8
+            assert len(tiles) == 4
+            self.calls.append("encode")
+            n_frames = preprocessed.shape[0]
+            lat_t = (n_frames - 1) // 4 + 1
+            # Store frame tensor in latent-shaped proxy (B, C=3, T_lat, H, W)
+            self._saved = preprocessed
+            return preprocessed[:lat_t].permute(3, 0, 1, 2).unsqueeze(0).float()
+
+        def dit_sample_window(self, latent_window: torch.Tensor, *, seed: int) -> torch.Tensor:
+            self.calls.append(f"dit:{seed}")
+            return latent_window
+
+        def vae_decode_tiled(
+            self,
+            latents: torch.Tensor,
+            tiles: list[TileBox],
+            *,
+            fp16_conv: bool,
+            max_slice: int,
+        ) -> torch.Tensor:
+            assert fp16_conv is True
+            assert max_slice == 8
+            self.calls.append("decode")
+            return self._saved.float()
+
+    backend = DummySeedVR2Backend()
+    out_mkv = tmp_path / "seg_0000_out.mkv"
+    telemetry = run_seedvr2_video_inference(
+        backend,
+        video_path=src_mkv,
+        output_stage2_path=out_mkv,
+        target_h=128,
+        target_w=128,
+        fps=NTSC_2997,
+        trim_left=4,
+        trim_right=0,
+        expected_useful_frames=13,
+        device="cpu",
+    )
+
+    assert backend.calls == ["preprocess", "encode", "dit:42", "decode"]
+    assert telemetry["verified_frames"] == 13
+    assert telemetry["visual_gate"]["passed"] is True
+    assert telemetry["peak_host_ram_gib"] > 0.0
+    assert telemetry["vae_encode_fp16_conv3d"] is True
+    assert telemetry["vae_decode_fp16_conv3d"] is True
+    assert out_mkv.is_file()

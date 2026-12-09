@@ -147,6 +147,7 @@ class FrameExtractor:
         self.max_cache_entries = max(32, int(max_cache_entries))
         self.prefetch_radius = max(0, int(prefetch_radius))
         self._lock = threading.Lock()
+        self._cache_generation = 0
         self._cache: OrderedDict[tuple[str, int, int, int, float, str], bytes] = OrderedDict()
         self._rgb_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str], torch.Tensor] = OrderedDict()
         self._rgb_fast_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str], torch.Tensor] = OrderedDict()
@@ -164,12 +165,15 @@ class FrameExtractor:
         stat = path.stat()
         meta_key = (str(path), stat.st_mtime_ns, stat.st_size)
         with self._lock:
+            generation = self._cache_generation
             cached = self._meta_cache.get(meta_key)
             if cached is not None:
                 self._meta_cache.move_to_end(meta_key)
                 return cached
         meta = probe_source_color_meta(path)
         with self._lock:
+            if generation != self._cache_generation:
+                return meta
             self._meta_cache[meta_key] = meta
             while len(self._meta_cache) > 64:
                 self._meta_cache.popitem(last=False)
@@ -254,6 +258,7 @@ class FrameExtractor:
         cache_key = (str(path), int(frame_index), int(target_w), int(target_h), norm_start, fps_key)
 
         with self._lock:
+            generation = self._cache_generation
             cached = self._cache.get(cache_key)
             if cached is not None:
                 self._cache.move_to_end(cache_key)
@@ -282,6 +287,8 @@ class FrameExtractor:
         )
 
         with self._lock:
+            if generation != self._cache_generation:
+                return webp_bytes
             self._cache[cache_key] = webp_bytes
             self._cache.move_to_end(cache_key)
             while len(self._cache) > self.max_cache_entries:
@@ -340,10 +347,12 @@ class FrameExtractor:
                 if key in self._cache or key in self._inflight:
                     continue
                 self._inflight.add(key)
+                generation = self._cache_generation
 
             def _worker(
                 _key: tuple[str, int, int, int, float, str] = key,
                 _idx: int = f_idx,
+                _generation: int = generation,
             ) -> None:
                 try:
                     data = self._decode_single_webp(
@@ -356,6 +365,8 @@ class FrameExtractor:
                         fps=eff_fps,
                     )
                     with self._lock:
+                        if _generation != self._cache_generation:
+                            return
                         self._cache[_key] = data
                         self._cache.move_to_end(_key)
                         while len(self._cache) > self.max_cache_entries:
@@ -492,6 +503,7 @@ class FrameExtractor:
             width, height, norm_start, fps_key,
         )
         with self._lock:
+            generation = self._cache_generation
             cached = cache.get(key)
             if cached is not None:
                 cache.move_to_end(key)
@@ -507,18 +519,56 @@ class FrameExtractor:
             fps=eff_fps,
         )
         with self._lock:
+            if generation != self._cache_generation:
+                return frame_chw
             cache[key] = frame_chw
             cache.move_to_end(key)
             while len(cache) > capacity:
                 cache.popitem(last=False)
         return frame_chw
 
-    def clear_cache(self) -> None:
+    def clear_cache(self, paths: list[Path] | tuple[Path, ...] | None = None) -> dict[str, int]:
+        """Clear all or path-filtered LRU WebP, RGB FP32, fast RGB, and ffprobe metadata caches."""
         with self._lock:
-            self._cache.clear()
-            self._rgb_cache.clear()
-            self._rgb_fast_cache.clear()
-            self._meta_cache.clear()
+            self._cache_generation += 1
+            if paths is None:
+                counts = {
+                    "webp": len(self._cache),
+                    "rgb_full": len(self._rgb_cache),
+                    "rgb_fast": len(self._rgb_fast_cache),
+                    "meta": len(self._meta_cache),
+                }
+                self._cache.clear()
+                self._rgb_cache.clear()
+                self._rgb_fast_cache.clear()
+                self._meta_cache.clear()
+                counts["total"] = sum(counts.values())
+                return counts
+
+            target_strs = {str(Path(p).resolve()) for p in paths}
+            removed_webp = 0
+            for key in [k for k in self._cache if k[0] in target_strs]:
+                self._cache.pop(key, None)
+                removed_webp += 1
+            removed_full = 0
+            for key in [k for k in self._rgb_cache if k[0] in target_strs]:
+                self._rgb_cache.pop(key, None)
+                removed_full += 1
+            removed_fast = 0
+            for key in [k for k in self._rgb_fast_cache if k[0] in target_strs]:
+                self._rgb_fast_cache.pop(key, None)
+                removed_fast += 1
+            removed_meta = 0
+            for key in [k for k in self._meta_cache if k[0] in target_strs]:
+                self._meta_cache.pop(key, None)
+                removed_meta += 1
+            return {
+                "webp": removed_webp,
+                "rgb_full": removed_full,
+                "rgb_fast": removed_fast,
+                "meta": removed_meta,
+                "total": removed_webp + removed_full + removed_fast + removed_meta,
+            }
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)

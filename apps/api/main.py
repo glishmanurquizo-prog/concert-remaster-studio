@@ -46,11 +46,9 @@ from apps.api.services.vault import (
     test_modal_credentials_live,
 )
 from apps.api.services.ws_hub import StudioWebSocketHub
-from core.color_and_vfi.cinema_finish import (
-    DEFAULT_CINEMA_FINISH_PRESET,
-    list_studio_presets,
-)
+from core.color_and_vfi.cinema_finish import DEFAULT_CINEMA_FINISH_PRESET
 from core.color_and_vfi.smart_cinema import (
+    list_smart_studio_presets,
     preview_smart_single_frame,
     resolve_smart_cinema_config,
     scale_smart_config_for_resolution,
@@ -291,11 +289,34 @@ def create_app(
 
     @app.delete("/api/library/assets/{asset_id}")
     async def delete_library_asset(asset_id: str) -> dict[str, Any]:
-        with db.write_tx() as conn:
-            cur = conn.execute("DELETE FROM media_assets WHERE id = ?", (asset_id,))
-        if cur.rowcount == 0:
+        deleted, conflict = db.delete_library_entry_safe(asset_id)
+        if conflict is not None:
+            raise HTTPException(status_code=409, detail=conflict)
+        if not deleted:
             raise HTTPException(status_code=404, detail="Activo no encontrado.")
         return {"deleted": True, "asset_id": asset_id}
+
+    @app.delete("/api/library/songs/{song_id}")
+    async def delete_library_song(song_id: str) -> dict[str, Any]:
+        """Remove a song/asset from the SQLite library without deleting files on disk."""
+        deleted, conflict = db.delete_library_entry_safe(song_id)
+        if conflict is not None:
+            raise HTTPException(status_code=409, detail=conflict)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Cancion o activo no encontrado en biblioteca.")
+        return {"deleted": True, "song_id": song_id}
+
+    @app.post("/api/library/clear")
+    async def post_library_clear() -> dict[str, Any]:
+        """Clear all library assets not referenced by active RUNNING/QUEUED batches (SQLite only)."""
+        try:
+            result = db.clear_inactive_library_assets()
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await ws_hub.emit_log(
+            "STAGE-1", f"Biblioteca depurada: {result['deleted_assets']} registros SQLite eliminados."
+        )
+        return {"cleared": True, **result}
 
     # ------------------------------------------------------------------
     # Google Drive Real-Time Connector (rclone)
@@ -389,9 +410,9 @@ def create_app(
 
     @app.get("/api/cinema-finish/presets")
     async def get_cinema_finish_presets() -> list[dict[str, Any]]:
-        """Return the 5 closed ADR-08 factory presets plus all saved custom SQLite presets."""
+        """Return the 5 closed ADR-08/ADR-09 factory presets plus all saved custom SQLite presets."""
         items: list[dict[str, Any]] = []
-        for factory in list_studio_presets():
+        for factory in list_smart_studio_presets():
             items.append(
                 {
                     **factory,
@@ -537,6 +558,39 @@ def create_app(
     @app.get("/api/batches")
     async def get_batches() -> list[dict[str, Any]]:
         return orchestrator.list_batches()
+
+    @app.post("/api/batches/clear-history")
+    async def post_batches_clear_history() -> dict[str, Any]:
+        """Purge all non-active batches (done/failed/cancelled/frozen) from SQLite history."""
+        try:
+            result = db.clear_inactive_batches()
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        frame_extractor.clear_cache()
+        await ws_hub.emit_log("SYSTEM", f"Historial purgado: {result['deleted_batches']} lotes eliminados.")
+        return {"cleared": True, **result}
+
+    @app.delete("/api/batches/{batch_id}")
+    async def delete_batch(batch_id: str) -> dict[str, Any]:
+        """Delete an inactive batch from SQLite history; returns 409 if RUNNING/QUEUED."""
+        deleted, conflict = db.delete_batch_safe(batch_id)
+        if conflict is not None:
+            raise HTTPException(status_code=409, detail=conflict)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Lote no encontrado: {batch_id}")
+        await ws_hub.emit_log("SYSTEM", f"Lote eliminado del historial local: {batch_id}.")
+        return {"deleted": True, "batch_id": batch_id}
+
+    @app.post("/api/monitor/logs/clear")
+    async def post_monitor_logs_clear() -> dict[str, Any]:
+        """Clear historical console events in SQLite ``app_events`` and notify clients via WebSocket."""
+        deleted_events = db.clear_app_events()
+        await ws_hub.emit(
+            "console.cleared",
+            {"deleted_events": deleted_events},
+            tag="SYSTEM",
+        )
+        return {"cleared": True, "deleted_events": deleted_events}
 
     @app.get("/api/batches/{batch_id}")
     async def get_batch(batch_id: str) -> dict[str, Any]:
@@ -758,11 +812,53 @@ def create_app(
         )
         return report.model_dump()
 
+    @app.delete("/api/qa/{song_id}")
+    async def delete_qa_entry(song_id: str) -> dict[str, Any]:
+        """Clear a completed song's QA selector linkage and report reference in SQLite."""
+        cleared, conflict = db.clear_song_qa_entry(song_id)
+        if conflict is not None:
+            raise HTTPException(status_code=409, detail=conflict)
+        if cleared is None:
+            raise HTTPException(status_code=404, detail=f"Cancion QA no encontrada: {song_id}")
+
+        cache_paths: list[Path] = []
+        for p_str in (cleared.get("output_mp4_path"), cleared.get("output_mkv_path")):
+            if p_str:
+                cache_paths.append(Path(p_str))
+        if cache_paths:
+            frame_extractor.clear_cache(cache_paths)
+
+        await ws_hub.emit_log(
+            "QA",
+            f"Entrada QA despejada para {song_id} (archivos de video intactos en disco).",
+        )
+        return {
+            "deleted": True,
+            "song_id": song_id,
+            "removed_report": False,
+        }
+
+    @app.post("/api/viewer/cache/clear")
+    async def post_viewer_cache_clear(song_id: str | None = Query(default=None)) -> dict[str, Any]:
+        """Purge in-RAM WebP/RGB/metadata LRU caches in FrameExtractor (all or filtered by song_id)."""
+        if song_id:
+            ctx = _load_song_qa_context(song_id, require_master=False)
+            paths = [p for p in (ctx["master_path"], ctx["premaster_path"]) if p is not None]
+            removed = frame_extractor.clear_cache(paths)
+        else:
+            removed = frame_extractor.clear_cache()
+        return {
+            "cleared": True,
+            "song_id": song_id,
+            "removed_entries": removed,
+        }
+
     @app.get("/api/viewer/{song_id}/frame")
     async def get_viewer_frame(
         song_id: str,
         track: Literal["premaster", "master"] = Query(default="master"),
         frame: int = Query(default=0, ge=0),
+        cb: str | None = Query(default=None),
     ) -> Response:
         ctx = _load_song_qa_context(song_id)
         master_path: Path = ctx["master_path"]
@@ -811,7 +907,7 @@ def create_app(
         return Response(
             content=webp_bytes,
             media_type="image/webp",
-            headers={"Cache-Control": "max-age=3600"},
+            headers={"Cache-Control": "no-store" if cb else "max-age=3600"},
         )
 
     @app.get("/api/viewer/{song_id}/preview-finish")

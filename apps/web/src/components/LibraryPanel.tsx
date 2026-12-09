@@ -21,6 +21,8 @@ interface LibraryPanelProps {
   onToggleSelect: (id: string) => void;
   onSelectAll: (ids: string[]) => void;
   onDeleteAsset: (id: string) => Promise<void>;
+  onRescanLibrary: () => Promise<void>;
+  onClearLibrary: () => Promise<void>;
   onContinueToMastering: () => void;
 }
 
@@ -133,10 +135,13 @@ export function LibraryPanel({
   onToggleSelect,
   onSelectAll,
   onDeleteAsset,
+  onRescanLibrary,
+  onClearLibrary,
   onContinueToMastering,
 }: LibraryPanelProps) {
   const [sourceTab, setSourceTab] = useState<LibrarySourceTab>("local");
   const [manualPath, setManualPath] = useState("");
+  const [confirmClearLibrary, setConfirmClearLibrary] = useState(false);
 
   // Google Drive live browser state
   const [driveStatus, setDriveStatus] = useState<DriveStatusResponse | null>(null);
@@ -263,52 +268,117 @@ export function LibraryPanel({
           </div>
         </div>
 
-        {/* Local Tab Controls */}
+        {/* Local Tab Controls — Compact Cockpit Action Bar */}
         {sourceTab === "local" && (
           <div className="space-y-4 px-6 pb-6">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onPickNative("files")}
-                className="btn-expressive h-10 px-4 text-xs"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  className="h-4 w-4"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onPickNative("files")}
+                  className="btn-gemini-shimmer h-9 px-3.5 text-xs"
                 >
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <polyline points="14 2 14 8 20 8" />
-                  <line x1="12" y1="18" x2="12" y2="12" />
-                  <line x1="9" y1="15" x2="15" y2="15" />
-                </svg>
-                Agregar archivos
-              </button>
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <polyline points="14 2 14 8 20 8" />
+                    <line x1="12" y1="18" x2="12" y2="12" />
+                    <line x1="9" y1="15" x2="15" y2="15" />
+                  </svg>
+                  Anadir videos
+                </button>
 
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onPickNative("folder")}
-                className="btn-expressive h-10 px-4 text-xs"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  className="h-4 w-4"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onPickNative("folder")}
+                  className="btn-expressive h-9 px-3.5 text-xs"
                 >
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                </svg>
-                Agregar carpeta
-              </button>
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="h-3.5 w-3.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                  Anadir carpeta
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy || assets.length === 0}
+                  onClick={() => void onRescanLibrary()}
+                  className="btn-expressive h-9 px-3.5 text-xs"
+                  title="Re-ejecutar ffprobe sobre las rutas registradas"
+                >
+                  {busy ? "Escaneando..." : "Re-escanear"}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={selectedIds.length === 0}
+                  onClick={() => onSelectAll([])}
+                  className="btn-expressive h-9 px-3 text-xs"
+                >
+                  Limpiar seleccion ({selectedIds.length})
+                </button>
+
+                {!confirmClearLibrary ? (
+                  <button
+                    type="button"
+                    disabled={busy || assets.length === 0}
+                    onClick={() => setConfirmClearLibrary(true)}
+                    className="btn-expressive h-9 px-3 text-xs"
+                    title="Quita registros de SQLite sin borrar archivos originales en disco"
+                  >
+                    Vaciar biblioteca
+                  </button>
+                ) : (
+                  <div
+                    className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1"
+                    style={{
+                      background: "var(--accent-indigo-soft-bg)",
+                      border: "1px solid var(--border-accent)",
+                    }}
+                  >
+                    <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
+                      Solo SQLite · Confirmar?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setConfirmClearLibrary(false);
+                        await onClearLibrary();
+                      }}
+                      className="btn-gemini-shimmer h-7 px-2.5 text-[11px]"
+                    >
+                      Si, vaciar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearLibrary(false)}
+                      className="btn-expressive h-7 px-2 text-[11px]"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             <form

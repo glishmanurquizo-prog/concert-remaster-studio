@@ -622,3 +622,161 @@ class StudioDatabase:
                 (preset_id,),
             )
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Safe Studio Cleanup Operations (SQLite Only — Zero Disk Deletion)
+    # ------------------------------------------------------------------
+
+    ACTIVE_BATCH_STATUSES: tuple[str, ...] = ("running", "queued", "resuming")
+
+    def delete_library_entry_safe(self, entry_id: str) -> tuple[bool, str | None]:
+        """Remove a library ``media_assets`` row (or inactive ``songs`` row) without touching disk.
+
+        Returns ``(deleted, conflict_reason)``. Blocks with conflict if referenced by an active
+        ``running``/``queued``/``resuming`` batch.
+        """
+        placeholders = ",".join("?" for _ in self.ACTIVE_BATCH_STATUSES)
+        with self.write_tx() as conn:
+            asset_row = conn.execute(
+                "SELECT id FROM media_assets WHERE id = ?", (entry_id,)
+            ).fetchone()
+            if asset_row is not None:
+                active_ref = conn.execute(
+                    f"""
+                    SELECT b.id, b.status
+                    FROM songs s
+                    JOIN batches b ON b.id = s.batch_id
+                    WHERE s.asset_id = ?
+                      AND LOWER(b.status) IN ({placeholders})
+                    LIMIT 1
+                    """,
+                    (entry_id, *self.ACTIVE_BATCH_STATUSES),
+                ).fetchone()
+                if active_ref is not None:
+                    return (
+                        False,
+                        f"El activo pertenece al lote activo {active_ref['id']} ({active_ref['status']}).",
+                    )
+                affected = conn.execute(
+                    "SELECT DISTINCT batch_id FROM songs WHERE asset_id = ?", (entry_id,)
+                ).fetchall()
+                conn.execute("DELETE FROM songs WHERE asset_id = ?", (entry_id,))
+                conn.executemany(
+                    "DELETE FROM batches WHERE id = ? AND NOT EXISTS "
+                    "(SELECT 1 FROM songs WHERE batch_id = batches.id)",
+                    [(row["batch_id"],) for row in affected],
+                )
+                cur = conn.execute("DELETE FROM media_assets WHERE id = ?", (entry_id,))
+                return cur.rowcount > 0, None
+
+            song_row = conn.execute(
+                """
+                SELECT s.id, b.id AS batch_id, b.status AS batch_status
+                FROM songs s
+                JOIN batches b ON b.id = s.batch_id
+                WHERE s.id = ?
+                """,
+                (entry_id,),
+            ).fetchone()
+            if song_row is not None:
+                if str(song_row["batch_status"]).lower() in self.ACTIVE_BATCH_STATUSES:
+                    return (
+                        False,
+                        f"La cancion pertenece al lote activo {song_row['batch_id']} ({song_row['batch_status']}).",
+                    )
+                cur = conn.execute("DELETE FROM songs WHERE id = ?", (entry_id,))
+                return cur.rowcount > 0, None
+
+            return False, None
+
+    def _assert_cleanup_idle(self, conn: sqlite3.Connection) -> None:
+        placeholders = ",".join("?" for _ in self.ACTIVE_BATCH_STATUSES)
+        active = conn.execute(
+            f"SELECT id FROM batches WHERE LOWER(status) IN ({placeholders}) LIMIT 1",
+            self.ACTIVE_BATCH_STATUSES,
+        ).fetchone()
+        if active is not None:
+            raise PermissionError(f"No se puede limpiar mientras el lote {active['id']} sigue activo.")
+
+    def clear_inactive_library_assets(self) -> dict[str, int]:
+        """Clear SQLite library rows only when no batch is active."""
+        with self.write_tx() as conn:
+            self._assert_cleanup_idle(conn)
+            conn.execute("DELETE FROM songs")
+            cur = conn.execute("DELETE FROM media_assets")
+            conn.execute("DELETE FROM batches")
+            return {"deleted_assets": cur.rowcount}
+
+    def delete_batch_safe(self, batch_id: str) -> tuple[bool, str | None]:
+        """Delete a non-active batch (and cascade songs/segments). Blocks active batches."""
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT id, status FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone()
+            if row is None:
+                return False, None
+            status = str(row["status"]).lower()
+            if status in self.ACTIVE_BATCH_STATUSES:
+                return (
+                    False,
+                    f"No se puede eliminar el lote activo {batch_id} (estado: {row['status']}).",
+                )
+            cur = conn.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
+            return cur.rowcount > 0, None
+
+    def clear_inactive_batches(self) -> dict[str, int]:
+        """Clear batch history only when no batch is active."""
+        with self.write_tx() as conn:
+            self._assert_cleanup_idle(conn)
+            cur = conn.execute("DELETE FROM batches")
+            return {"deleted_batches": cur.rowcount}
+
+    def clear_app_events(self) -> int:
+        """Delete historical rows in ``app_events`` under ``BEGIN IMMEDIATE``."""
+        with self.write_tx() as conn:
+            cur = conn.execute("DELETE FROM app_events")
+            return int(cur.rowcount or 0)
+
+    def clear_song_qa_entry(self, song_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Clear a song's QA selector linkage (output paths + qa_report_path) without touching originals.
+
+        Returns ``(cleared_info, conflict_reason)``.
+        """
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT s.id, s.status AS song_status, s.output_mp4_path, s.output_mkv_path,
+                       s.qa_report_path, b.id AS batch_id, b.status AS batch_status
+                FROM songs s
+                JOIN batches b ON b.id = s.batch_id
+                WHERE s.id = ?
+                """,
+                (song_id,),
+            ).fetchone()
+            if row is None:
+                return None, None
+            if (
+                str(row["batch_status"]).lower() in self.ACTIVE_BATCH_STATUSES
+                or str(row["song_status"]).lower() in self.ACTIVE_BATCH_STATUSES
+            ):
+                return (
+                    None,
+                    f"No se puede quitar de QA mientras el lote {row['batch_id']} sigue activo.",
+                )
+            info = {
+                "song_id": str(row["id"]),
+                "output_mp4_path": str(row["output_mp4_path"] or "") or None,
+                "output_mkv_path": str(row["output_mkv_path"] or "") or None,
+                "qa_report_path": str(row["qa_report_path"] or "") or None,
+            }
+            conn.execute(
+                """
+                UPDATE songs
+                SET output_mp4_path = NULL, output_mkv_path = NULL, qa_report_path = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, song_id),
+            )
+            return info, None

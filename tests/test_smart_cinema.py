@@ -688,3 +688,123 @@ def test_smart_sliders_change_the_preview_independently(quality_scale: float) ->
         assert cfg.depth_radius_large == round(7 * quality_scale)
         actual = preview_smart_single_frame(frame, cfg)
         assert (actual - baseline).abs().max() > 1e-5, slider
+
+
+def test_factory_presets_calibrated_adr09_defaults_and_api_exposure(tmp_path: Path) -> None:
+    """All 5 factory presets must expose recalibrated ADR-09 defaults and Archival Puro stays bit-exact."""
+    expected = {
+        "Archival Puro (Bypass 100%)": {
+            "bypass": True,
+            "intelligence_level": "off",
+            "dehaze_strength": 0.0,
+            "glow_shield": 0.0,
+            "skin_recovery": 0.0,
+            "depth_sculpt": 0.0,
+            "enable_neural_detail": False,
+        },
+        "Archival Anti-Banding": {
+            "bypass": False,
+            "intelligence_level": "off",
+            "dehaze_strength": 0.0,
+            "glow_shield": 0.0,
+            "skin_recovery": 0.0,
+            "depth_sculpt": 0.0,
+            "enable_neural_detail": False,
+        },
+        "Micro-Detalle CAS + Cine": {
+            "bypass": False,
+            "intelligence_level": "analytic_v1",
+            "dehaze_strength": 0.26,
+            "glow_shield": 0.75,
+            "skin_recovery": 0.28,
+            "depth_sculpt": 0.30,
+            "enable_neural_detail": False,
+        },
+        "Cine Orgánico + Grano 35mm": {
+            "bypass": False,
+            "intelligence_level": "analytic_v1",
+            "dehaze_strength": 0.36,
+            "glow_shield": 0.80,
+            "skin_recovery": 0.35,
+            "depth_sculpt": 0.42,
+            "lut_blend": 0.35,
+            "halation_strength": 0.10,
+            "enable_neural_detail": False,
+        },
+        "Remate IA SPAN + Cine": {
+            "bypass": False,
+            "intelligence_level": "span_ultra",
+            "dehaze_strength": 0.32,
+            "glow_shield": 0.78,
+            "skin_recovery": 0.35,
+            "depth_sculpt": 0.40,
+            "enable_neural_detail": True,
+        },
+    }
+
+    for name, exp in expected.items():
+        cfg = resolve_smart_cinema_config(name)
+        for field_name, exp_val in exp.items():
+            actual = getattr(cfg, field_name)
+            if isinstance(exp_val, float):
+                assert actual == pytest.approx(exp_val), f"{name}.{field_name}: {actual} != {exp_val}"
+            else:
+                assert actual == exp_val, f"{name}.{field_name}: {actual} != {exp_val}"
+
+    # Verify Archival Puro remains 100% bit-exact bypass
+    frame = torch.rand((3, 24, 32), dtype=torch.float32)
+    out_bypass = preview_smart_single_frame(frame, resolve_smart_cinema_config("Archival Puro (Bypass 100%)"))
+    assert isinstance(out_bypass, torch.Tensor)
+    assert torch.equal(out_bypass, frame)
+
+    frames = frame.permute(1, 2, 0).unsqueeze(0).expand(11, -1, -1, -1).half()
+    bypass = SmartCinemaPipeline(resolve_smart_cinema_config())
+    trimmed = torch.cat(list(bypass.iter_stream(frames.split(5), trim_left=1, trim_right=2)))
+    assert trimmed.dtype == frames.dtype
+    assert torch.equal(trimmed, frames[1:-2])
+
+    # Verify GET /api/cinema-finish/presets returns calibrated ADR-09 fields for all 5 factory presets
+    client, _settings, headers = _make_test_client(tmp_path)
+    resp = client.get("/api/cinema-finish/presets", headers=headers)
+    assert resp.status_code == 200
+    by_name = {item["preset_name"]: item for item in resp.json() if not item["is_custom"]}
+    assert set(by_name.keys()) == set(expected.keys())
+    for name, exp in expected.items():
+        for field_name, exp_val in exp.items():
+            actual = by_name[name][field_name]
+            if isinstance(exp_val, float):
+                assert actual == pytest.approx(exp_val), f"API {name}.{field_name}"
+            else:
+                assert actual == exp_val, f"API {name}.{field_name}"
+
+
+@pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="FFmpeg required for source scan")
+def test_factory_presets_resolve_identically_at_modal_dispatch(tmp_path: Path) -> None:
+    received = []
+
+    def spawn(**kwargs):
+        received.append(kwargs)
+        return f"fc-factory-{len(received)}"
+
+    client, _, headers = _make_test_client(
+        tmp_path, orchestrator_kwargs={
+            "spawn_canary_cb": spawn,
+            "upload_file_cb": lambda _src, _dst: None,
+            "auto_watch": False,
+        },
+    )
+    source = tmp_path / "source.mp4"
+    _encode_tiny_mp4(source, width=64, height=48, frames=3)
+    asset = client.post("/api/library/scan", headers=headers, json={"paths": [str(source)]}).json()[0]
+    presets = client.get("/api/cinema-finish/presets", headers=headers).json()
+    for preset in presets:
+        response = client.post("/api/batches", headers=headers, json={
+            "name": preset["name"], "asset_ids": [asset["id"]], "preset_id": "canary-129f",
+            "max_usd_cap": 0.40, "dispatch_cloud": True, "cinema_finish_preset": preset["name"],
+        })
+        assert response.status_code == 201, response.text
+        config = resolve_smart_cinema_config(
+            received[-1]["cinema_finish_preset"], received[-1]["cinema_finish_overrides"],
+        )
+        for field in ("bypass", "intelligence_level", "dehaze_strength", "glow_shield", "skin_recovery", "depth_sculpt"):
+            assert getattr(config, field) == preset[field]

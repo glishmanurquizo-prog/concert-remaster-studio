@@ -9,6 +9,8 @@ export type CinemaFinishPresetName =
   | "Cine Orgánico + Grano 35mm"
   | "Remate IA SPAN + Cine";
 
+export type IntelligenceLevel = "off" | "analytic_v1" | "span_ultra";
+
 export interface CinemaFinishOverrides {
   cas_sharpness?: number;
   soft_toe?: number;
@@ -33,12 +35,15 @@ export interface CinemaFinishApiPreset {
   is_custom: boolean;
   created_at?: string;
   updated_at?: string;
+  intelligence_level?: IntelligenceLevel;
   cas_sharpness?: number;
   soft_toe?: number;
   filmic_contrast?: number;
   temperature?: number;
   oklab_vibrance?: number;
   grain_strength_luma?: number;
+  halation_strength?: number;
+  lut_blend?: number;
   dehaze_strength?: number;
   glow_shield?: number;
   skin_recovery?: number;
@@ -53,8 +58,10 @@ export interface CustomCinemaFinishPreset extends CinemaFinishApiPreset {
 export interface CinemaFinishPresetSpec {
   name: CinemaFinishPresetName;
   badge: string;
+  adr09Badges?: string[];
   summary: string;
   recommended?: boolean;
+  intelligence_level: IntelligenceLevel;
   defaults: {
     cas_sharpness: number;
     soft_toe: number;
@@ -62,6 +69,12 @@ export interface CinemaFinishPresetSpec {
     temperature: number;
     oklab_vibrance: number;
     grain_strength_luma: number;
+    halation_strength: number;
+    lut_blend: number;
+    dehaze_strength: number;
+    glow_shield: number;
+    skin_recovery: number;
+    depth_sculpt: number;
   };
 }
 
@@ -69,7 +82,8 @@ export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
   {
     name: "Archival Puro (Bypass 100%)",
     badge: "BYPASS · 0 BIT",
-    summary: "Salida Oklab Anti-Deriva intacta bit-a-bit sin etalonaje ni grano.",
+    summary: "Salida Oklab Anti-Deriva intacta bit-a-bit sin etalonaje, inteligencia 3D ni grano.",
+    intelligence_level: "off",
     defaults: {
       cas_sharpness: 0.0,
       soft_toe: 0.0,
@@ -77,12 +91,19 @@ export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
       temperature: 0.0,
       oklab_vibrance: 0.0,
       grain_strength_luma: 0.0,
+      halation_strength: 0.0,
+      lut_blend: 0.0,
+      dehaze_strength: 0.0,
+      glow_shield: 0.0,
+      skin_recovery: 0.0,
+      depth_sculpt: 0.0,
     },
   },
   {
     name: "Archival Anti-Banding",
     badge: "CAS 0.15 · DITHER",
-    summary: "Soft-Toe 0.0020, AgX 15% y micro-grano fino 0.005 anti-banding.",
+    summary: "Soft-Toe 0.0020, AgX 15% y micro-grano fino 0.005 anti-banding sin modificacion 3D.",
+    intelligence_level: "off",
     defaults: {
       cas_sharpness: 0.15,
       soft_toe: 0.002,
@@ -90,13 +111,21 @@ export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
       temperature: 0.0,
       oklab_vibrance: 0.0,
       grain_strength_luma: 0.005,
+      halation_strength: 0.0,
+      lut_blend: 0.0,
+      dehaze_strength: 0.0,
+      glow_shield: 0.0,
+      skin_recovery: 0.0,
+      depth_sculpt: 0.0,
     },
   },
   {
     name: "Micro-Detalle CAS + Cine",
     badge: "RECOMENDADO",
-    summary: "LCE 0.28 + CAS 0.48, AgX 35%, Vibrance 0.12 y Vision3 250D.",
+    adr09Badges: ["ADR-09 3D"],
+    summary: "Nivel 1 (Dehaze 0.26 · Piel 0.28 · 3D 0.30) + LCE/CAS, AgX 35% y Vision3 250D.",
     recommended: true,
+    intelligence_level: "analytic_v1",
     defaults: {
       cas_sharpness: 0.48,
       soft_toe: 0.003,
@@ -104,12 +133,20 @@ export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
       temperature: 0.0,
       oklab_vibrance: 0.12,
       grain_strength_luma: 0.011,
+      halation_strength: 0.05,
+      lut_blend: 0.0,
+      dehaze_strength: 0.26,
+      glow_shield: 0.75,
+      skin_recovery: 0.28,
+      depth_sculpt: 0.3,
     },
   },
   {
     name: "Cine Orgánico + Grano 35mm",
     badge: "LUT 2383 · 500T",
-    summary: "Halacion 0.10, LUT 2383 tetraedrica 35% y grano 35mm Vision3 500T.",
+    adr09Badges: ["ADR-09 3D"],
+    summary: "Nivel 1 (Dehaze 0.36 · Piel 0.35 · 3D 0.42) + Halacion 0.10, LUT 2383 35% y grano 500T.",
+    intelligence_level: "analytic_v1",
     defaults: {
       cas_sharpness: 0.22,
       soft_toe: 0.0035,
@@ -117,12 +154,20 @@ export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
       temperature: 0.0,
       oklab_vibrance: 0.0,
       grain_strength_luma: 0.016,
+      halation_strength: 0.1,
+      lut_blend: 0.35,
+      dehaze_strength: 0.36,
+      glow_shield: 0.8,
+      skin_recovery: 0.35,
+      depth_sculpt: 0.42,
     },
   },
   {
     name: "Remate IA SPAN + Cine",
     badge: "SPAN 2X · 35%",
-    summary: "Residuo pasa-altos SPAN 2x con damping 0.55 y fallback analitico.",
+    adr09Badges: ["ADR-09 3D", "SPAN 2x"],
+    summary: "SPAN 2x ch48 + Nivel 1 (Dehaze 0.32 · Piel 0.35 · 3D 0.40) con damping 0.55.",
+    intelligence_level: "span_ultra",
     defaults: {
       cas_sharpness: 0.48,
       soft_toe: 0.003,
@@ -130,6 +175,12 @@ export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
       temperature: 0.0,
       oklab_vibrance: 0.12,
       grain_strength_luma: 0.011,
+      halation_strength: 0.05,
+      lut_blend: 0.0,
+      dehaze_strength: 0.32,
+      glow_shield: 0.78,
+      skin_recovery: 0.35,
+      depth_sculpt: 0.4,
     },
   },
 ];

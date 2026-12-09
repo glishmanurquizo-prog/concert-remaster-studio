@@ -1175,3 +1175,146 @@ def test_custom_cinema_finish_presets_crud_dispatch_and_brand_assets(tmp_path: P
     svg_resp = client.get("/studio-logo.svg")
     assert svg_resp.status_code == 200
     assert b"<svg" in svg_resp.content
+
+
+def test_studio_cleanup_endpoints_protect_active_batches_and_preserve_disk_files(
+    tmp_path: Path,
+) -> None:
+    """Hito 2.2B cleanup endpoints enforce 409 on active batches, purge caches, and keep source files."""
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "auto_watch": False,
+            "spawn_canary_cb": lambda **_: "fc-cleanup-active",
+            "upload_file_cb": lambda _src, _dst: None,
+        },
+    )
+    db = client.app.state.db
+    extractor = client.app.state.frame_extractor
+
+    # Create dummy source/output files on disk to verify ZERO video file deletion
+    src_active = tmp_path / "source_active.mkv"
+    src_idle = tmp_path / "source_idle.mkv"
+    src_orphan = tmp_path / "source_orphan.mkv"
+    out_done_mp4 = tmp_path / "master_done.mp4"
+    qa_report_json = tmp_path / "master_done_qa_report.json"
+    for p in (src_active, src_idle, src_orphan, out_done_mp4):
+        p.write_bytes(b"fake-video-bytes-untouched")
+    qa_report_json.write_text('{"verdict":"PASS"}', encoding="utf-8")
+
+    now = "2026-12-09T12:00:00+00:00"
+    with db.write_tx() as conn:
+        for aid, fp in (
+            ("ast-active", src_active),
+            ("ast-idle", src_idle),
+            ("ast-orphan", src_orphan),
+        ):
+            conn.execute(
+                """
+                INSERT INTO media_assets (
+                    id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                    sar, dar, pix_fmt, codec_name, audio_codec, audio_channels,
+                    total_frames, segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+                ) VALUES (?, ?, ?, 120.0, 720, 480, 30000, 1001, '8:9', '4:3', 'yuv420p', 'ffv1', 'pcm_s24le', 2,
+                          3600, 6, 'VERDE', 'OK', '{}', ?)
+                """,
+                (aid, str(fp), fp.name, now),
+            )
+        conn.execute(
+            """
+            INSERT INTO batches (id, name, preset_id, status, created_at, updated_at)
+            VALUES ('bat-active', 'Activo', 'canary-129f', 'running', ?, ?),
+                   ('bat-done', 'Terminado', 'canary-129f', 'done', ?, ?),
+                   ('bat-failed', 'Fallido', 'canary-129f', 'failed', ?, ?)
+            """,
+            (now, now, now, now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO songs (id, batch_id, asset_id, status, output_mp4_path, qa_report_path, created_at, updated_at)
+            VALUES ('sng-active', 'bat-active', 'ast-active', 'running', NULL, NULL, ?, ?),
+                   ('sng-done', 'bat-done', 'ast-idle', 'done', ?, ?, ?, ?),
+                   ('sng-failed', 'bat-failed', 'ast-idle', 'failed', NULL, NULL, ?, ?)
+            """,
+            (now, now, str(out_done_mp4), str(qa_report_json), now, now, now, now),
+        )
+
+    # 1. Seed FrameExtractor RAM caches and test POST /api/viewer/cache/clear (filtered & global)
+    import torch
+
+    with extractor._lock:
+        extractor._cache[(str(out_done_mp4.resolve()), 0, 1800, 1200, 0.0, "30000/1001")] = b"RIFF0000WEBP"
+        extractor._rgb_cache[(str(out_done_mp4.resolve()), 1, 1, 0, 1800, 1200, 0.0, "30000/1001")] = torch.zeros(3, 2, 2)
+        extractor._rgb_fast_cache[(str(src_idle.resolve()), 1, 1, 0, 900, 600, 0.0, "30000/1001")] = torch.zeros(3, 2, 2)
+        extractor._cache[(str(src_active.resolve()), 0, 1800, 1200, 0.0, "30000/1001")] = b"RIFF0000WEBP"
+
+    clear_song_cache = client.post(
+        "/api/viewer/cache/clear",
+        headers=headers,
+        params={"song_id": "sng-done"},
+    )
+    assert clear_song_cache.status_code == 200
+    assert clear_song_cache.json()["removed_entries"]["total"] == 3
+    assert extractor.cache_size() == 1  # src_active cache entry untouched
+
+    clear_all_cache = client.post("/api/viewer/cache/clear", headers=headers)
+    assert clear_all_cache.status_code == 200
+    assert clear_all_cache.json()["removed_entries"]["total"] == 1
+    assert extractor.cache_size() == 0
+
+    # 2. DELETE /api/qa/{song_id}: blocks active (409), clears completed QA entry in SQLite
+    assert client.delete("/api/qa/sng-active", headers=headers).status_code == 409
+    qa_del = client.delete("/api/qa/sng-done", headers=headers)
+    assert qa_del.status_code == 200
+    assert qa_del.json()["deleted"] is True
+    assert qa_del.json()["removed_report"] is False
+    assert qa_report_json.exists()
+    assert out_done_mp4.is_file()  # Master MP4 preserved on disk!
+    assert src_idle.is_file()      # Original source preserved on disk!
+    with db.read_conn() as conn:
+        row = conn.execute("SELECT output_mp4_path, qa_report_path FROM songs WHERE id = 'sng-done'").fetchone()
+        assert row["output_mp4_path"] is None
+        assert row["qa_report_path"] is None
+
+    # 3. DELETE /api/batches/{batch_id} & POST /api/batches/clear-history (409 on active batch)
+    assert client.delete("/api/batches/bat-active", headers=headers).status_code == 409
+    del_failed = client.delete("/api/batches/bat-failed", headers=headers)
+    assert del_failed.status_code == 200
+    assert del_failed.json()["deleted"] is True
+
+    assert client.post("/api/batches/clear-history", headers=headers).status_code == 409
+    assert client.post("/api/library/clear", headers=headers).status_code == 409
+    assert client.delete("/api/library/songs/ast-active", headers=headers).status_code == 409
+    assert {b["id"] for b in client.get("/api/batches", headers=headers).json()} == {
+        "bat-active", "bat-done",
+    }
+
+    with db.write_tx() as conn:
+        conn.execute("UPDATE batches SET status = 'QUEUED' WHERE id = 'bat-active'")
+    assert client.post("/api/batches/clear-history", headers=headers).status_code == 409
+    assert client.post("/api/library/clear", headers=headers).status_code == 409
+    assert client.delete("/api/batches/bat-active", headers=headers).status_code == 409
+
+    with db.write_tx() as conn:
+        conn.execute("UPDATE batches SET status = 'done' WHERE id = 'bat-active'")
+    clear_hist = client.post("/api/batches/clear-history", headers=headers)
+    assert clear_hist.status_code == 200
+    assert clear_hist.json()["deleted_batches"] == 2
+
+    assert client.delete("/api/library/songs/ast-orphan", headers=headers).status_code == 200
+    clear_lib = client.post("/api/library/clear", headers=headers)
+    assert clear_lib.status_code == 200
+    assert clear_lib.json()["deleted_assets"] == 2
+    assert all(path.is_file() for path in (src_idle, src_active, src_orphan, out_done_mp4))
+    assert client.get("/api/library/assets", headers=headers).json() == []
+
+    # 5. POST /api/monitor/logs/clear clears app_events and emits console.cleared
+    db.append_event("log.line", {"tag": "GPU", "message": "linea historica 1"}, tag="GPU")
+    db.append_event("log.line", {"tag": "GPU", "message": "linea historica 2"}, tag="GPU")
+    clear_logs = client.post("/api/monitor/logs/clear", headers=headers)
+    assert clear_logs.status_code == 200
+    assert clear_logs.json()["cleared"] is True
+    assert clear_logs.json()["deleted_events"] >= 2
+    events_after = db.fetch_events_since(0)
+    assert len(events_after) == 1
+    assert events_after[0]["type"] == "console.cleared"

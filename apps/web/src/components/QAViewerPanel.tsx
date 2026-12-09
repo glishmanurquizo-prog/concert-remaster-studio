@@ -3,6 +3,7 @@ import { ApiError, apiFetchBlob, apiRequest } from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
   type BatchDetail,
+  type CinemaFinishApiPreset,
   type CinemaFinishOverrides,
   type CinemaFinishPresetName,
   type CustomCinemaFinishPreset,
@@ -17,6 +18,18 @@ type ViewMode = "split" | "side_by_side" | "diff_x4";
 type LoupeZoom = 0 | 2 | 4;
 type TrackSource = "premaster" | "master" | "cinema_finish";
 type PreviewQuality = "fast" | "full";
+type LabTab = "inteligencia_3d" | "color_cine" | "detalle_grano" | "todos";
+
+interface CommittedPair {
+  songId: string;
+  frame: number;
+  trackA: TrackSource;
+  trackB: TrackSource;
+  bmpA: ImageBitmap | null;
+  bmpB: ImageBitmap | null;
+  ownedA: boolean;
+  ownedB: boolean;
+}
 
 const TRACK_SOURCE_OPTIONS: { value: TrackSource; label: string; shortLabel: string }[] = [
   { value: "premaster", label: "Original Premaster", shortLabel: "Premaster" },
@@ -35,6 +48,7 @@ interface CompletedSongOption {
 interface QAViewerPanelProps {
   batches: BatchDetail[];
   initialSongId?: string | null;
+  factoryFinishPresets: CinemaFinishApiPreset[];
   customFinishPresets: CustomCinemaFinishPreset[];
   onSaveCustomFinishPreset: (payload: {
     name: string;
@@ -42,6 +56,7 @@ interface QAViewerPanelProps {
     overrides: CinemaFinishOverrides;
   }) => Promise<CustomCinemaFinishPreset>;
   onDeleteCustomFinishPreset: (presetId: string) => Promise<void>;
+  onDeleteQAEntry: (songId: string) => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
   onGoToMonitor: () => void;
 }
@@ -102,9 +117,11 @@ function formatBytes(bytes: number): string {
 export function QAViewerPanel({
   batches,
   initialSongId,
+  factoryFinishPresets,
   customFinishPresets,
   onSaveCustomFinishPreset,
   onDeleteCustomFinishPreset,
+  onDeleteQAEntry,
   onRevealPath,
   onGoToMonitor,
 }: QAViewerPanelProps) {
@@ -165,6 +182,9 @@ export function QAViewerPanel({
   const [loupePinned, setLoupePinned] = useState(false);
 
   const [activeFrame, setActiveFrame] = useState(0);
+  const [cacheBuster, setCacheBuster] = useState(0);
+  const [refreshingViewer, setRefreshingViewer] = useState(false);
+  const [confirmRemoveQA, setConfirmRemoveQA] = useState(false);
   const [frameBusy, setFrameBusy] = useState(false);
   const [frameError, setFrameError] = useState<string | null>(null);
   const [premasterMissing, setPremasterMissing] = useState(false);
@@ -172,7 +192,8 @@ export function QAViewerPanel({
   const [mpvStatus, setMpvStatus] = useState<MpvActionResult | null>(null);
   const [mpvBusy, setMpvBusy] = useState(false);
 
-  // Live ADR-08 Cinema Finish Lab ($0.00 local preview)
+  // Live ADR-08 + ADR-09 Cinema Finish Lab ($0.00 local preview)
+  const [labTab, setLabTab] = useState<LabTab>("inteligencia_3d");
   const [labPreset, setLabPreset] = useState<CinemaFinishPresetName>(
     "Micro-Detalle CAS + Cine"
   );
@@ -185,10 +206,11 @@ export function QAViewerPanel({
   const [labVibrance, setLabVibrance] = useState<number>(0.12);
   const [labGrain, setLabGrain] = useState<number>(0.011);
   const [labHalation, setLabHalation] = useState<number>(0.05);
-  const [labLutBlend, setLabLutBlend] = useState<number>(0);
-  const [labDehaze, setLabDehaze] = useState<number>(0);
-  const [labSkinRecovery, setLabSkinRecovery] = useState<number>(0);
-  const [labDepthSculpt, setLabDepthSculpt] = useState<number>(0);
+  const [labLutBlend, setLabLutBlend] = useState<number>(0.0);
+  const [labDehaze, setLabDehaze] = useState<number>(0.26);
+  const [labGlowShield, setLabGlowShield] = useState<number>(0.75);
+  const [labSkinRecovery, setLabSkinRecovery] = useState<number>(0.28);
+  const [labDepthSculpt, setLabDepthSculpt] = useState<number>(0.3);
   const [labBaseline, setLabBaseline] = useState({
     cas_sharpness: 0.48,
     soft_toe: 0.003,
@@ -198,9 +220,10 @@ export function QAViewerPanel({
     grain_strength_luma: 0.011,
     halation_strength: 0.05,
     lut_blend: 0.0,
-    dehaze_strength: 0.0,
-    skin_recovery: 0.0,
-    depth_sculpt: 0.0,
+    dehaze_strength: 0.26,
+    glow_shield: 0.75,
+    skin_recovery: 0.28,
+    depth_sculpt: 0.3,
   });
   const [labDebugMask, setLabDebugMask] = useState<boolean>(false);
   const [labBusy, setLabBusy] = useState<boolean>(false);
@@ -225,6 +248,7 @@ export function QAViewerPanel({
       Math.abs(labHalation - labBaseline.halation_strength) > 1e-5 ||
       Math.abs(labLutBlend - labBaseline.lut_blend) > 1e-5 ||
       Math.abs(labDehaze - labBaseline.dehaze_strength) > 1e-5 ||
+      Math.abs(labGlowShield - labBaseline.glow_shield) > 1e-5 ||
       Math.abs(labSkinRecovery - labBaseline.skin_recovery) > 1e-5 ||
       Math.abs(labDepthSculpt - labBaseline.depth_sculpt) > 1e-5
     );
@@ -238,6 +262,7 @@ export function QAViewerPanel({
     labHalation,
     labLutBlend,
     labDehaze,
+    labGlowShield,
     labSkinRecovery,
     labDepthSculpt,
     labBaseline,
@@ -246,62 +271,109 @@ export function QAViewerPanel({
   const cinemaTrackVisible = trackA === "cinema_finish" || trackB === "cinema_finish";
 
   const ensureCinemaTrackVisible = useCallback(() => {
+    if (trackA === "cinema_finish") return;
     setTrackB((prevB) => {
       if (prevB === "cinema_finish") return prevB;
       return "cinema_finish";
     });
-  }, []);
+  }, [trackA]);
+
+  const resolveFactoryDefaults = useCallback(
+    (presetName: CinemaFinishPresetName) => {
+      const spec =
+        CINEMA_FINISH_PRESETS.find((p) => p.name === presetName) ?? CINEMA_FINISH_PRESETS[0];
+      const apiPreset = factoryFinishPresets.find(
+        (p) => p.preset_name === spec.name || p.name === spec.name
+      );
+      return {
+        name: spec.name,
+        values: {
+          cas_sharpness:
+            typeof apiPreset?.cas_sharpness === "number"
+              ? apiPreset.cas_sharpness
+              : spec.defaults.cas_sharpness,
+          soft_toe:
+            typeof apiPreset?.soft_toe === "number"
+              ? apiPreset.soft_toe
+              : spec.defaults.soft_toe,
+          filmic_contrast:
+            typeof apiPreset?.filmic_contrast === "number"
+              ? apiPreset.filmic_contrast
+              : spec.defaults.filmic_contrast,
+          temperature:
+            typeof apiPreset?.temperature === "number"
+              ? apiPreset.temperature
+              : spec.defaults.temperature,
+          oklab_vibrance:
+            typeof apiPreset?.oklab_vibrance === "number"
+              ? apiPreset.oklab_vibrance
+              : spec.defaults.oklab_vibrance,
+          grain_strength_luma:
+            typeof apiPreset?.grain_strength_luma === "number"
+              ? apiPreset.grain_strength_luma
+              : spec.defaults.grain_strength_luma,
+          halation_strength:
+            typeof apiPreset?.halation_strength === "number"
+              ? apiPreset.halation_strength
+              : spec.defaults.halation_strength,
+          lut_blend:
+            typeof apiPreset?.lut_blend === "number"
+              ? apiPreset.lut_blend
+              : spec.defaults.lut_blend,
+          dehaze_strength:
+            typeof apiPreset?.dehaze_strength === "number"
+              ? apiPreset.dehaze_strength
+              : spec.defaults.dehaze_strength,
+          glow_shield:
+            typeof apiPreset?.glow_shield === "number"
+              ? apiPreset.glow_shield
+              : spec.defaults.glow_shield,
+          skin_recovery:
+            typeof apiPreset?.skin_recovery === "number"
+              ? apiPreset.skin_recovery
+              : spec.defaults.skin_recovery,
+          depth_sculpt:
+            typeof apiPreset?.depth_sculpt === "number"
+              ? apiPreset.depth_sculpt
+              : spec.defaults.depth_sculpt,
+        },
+      };
+    },
+    [factoryFinishPresets]
+  );
 
   const applyLabPreset = useCallback(
     (presetName: CinemaFinishPresetName, autoShow = true) => {
-      const spec =
-        CINEMA_FINISH_PRESETS.find((p) => p.name === presetName) ?? CINEMA_FINISH_PRESETS[0];
-      const organic = spec.name === "Cine Orgánico + Grano 35mm";
-      const microDetail =
-        spec.name === "Micro-Detalle CAS + Cine" || spec.name === "Remate IA SPAN + Cine";
-      const hal = organic ? 0.1 : microDetail ? 0.05 : 0;
-      const lut = organic ? 0.35 : 0;
-      setLabPreset(spec.name);
+      const resolved = resolveFactoryDefaults(presetName);
+      const v = resolved.values;
+      setLabPreset(resolved.name);
       setLabSelectedCustomId(null);
-      setLabSelectedLabel(spec.name);
-      setLabCas(spec.defaults.cas_sharpness);
-      setLabSoftToe(spec.defaults.soft_toe);
-      setLabContrast(spec.defaults.filmic_contrast);
-      setLabTemperature(spec.defaults.temperature);
-      setLabVibrance(spec.defaults.oklab_vibrance);
-      setLabGrain(spec.defaults.grain_strength_luma);
-      setLabHalation(hal);
-      setLabLutBlend(lut);
-      setLabDehaze(0);
-      setLabSkinRecovery(0);
-      setLabDepthSculpt(0);
-      setLabBaseline({
-        ...spec.defaults,
-        halation_strength: hal,
-        lut_blend: lut,
-        dehaze_strength: 0,
-        skin_recovery: 0,
-        depth_sculpt: 0,
-      });
+      setLabSelectedLabel(resolved.name);
+      setLabCas(v.cas_sharpness);
+      setLabSoftToe(v.soft_toe);
+      setLabContrast(v.filmic_contrast);
+      setLabTemperature(v.temperature);
+      setLabVibrance(v.oklab_vibrance);
+      setLabGrain(v.grain_strength_luma);
+      setLabHalation(v.halation_strength);
+      setLabLutBlend(v.lut_blend);
+      setLabDehaze(v.dehaze_strength);
+      setLabGlowShield(v.glow_shield);
+      setLabSkinRecovery(v.skin_recovery);
+      setLabDepthSculpt(v.depth_sculpt);
+      setLabBaseline(v);
       setSaveDialogOpen(false);
       setSaveError(null);
       if (autoShow) {
         ensureCinemaTrackVisible();
       }
     },
-    [ensureCinemaTrackVisible]
+    [resolveFactoryDefaults, ensureCinemaTrackVisible]
   );
 
   const applyCustomPreset = useCallback(
     (custom: CustomCinemaFinishPreset, autoShow = true) => {
-      const baseSpec =
-        CINEMA_FINISH_PRESETS.find((p) => p.name === custom.base_preset) ??
-        CINEMA_FINISH_PRESETS[2];
-      const organic = baseSpec.name === "Cine Orgánico + Grano 35mm";
-      const microDetail =
-        baseSpec.name === "Micro-Detalle CAS + Cine" || baseSpec.name === "Remate IA SPAN + Cine";
-      const defHal = organic ? 0.1 : microDetail ? 0.05 : 0;
-      const defLut = organic ? 0.35 : 0;
+      const base = resolveFactoryDefaults(custom.base_preset);
       const ov = custom.overrides || {};
       const next = {
         cas_sharpness:
@@ -309,60 +381,75 @@ export function QAViewerPanel({
             ? ov.cas_sharpness
             : typeof custom.cas_sharpness === "number"
             ? custom.cas_sharpness
-            : baseSpec.defaults.cas_sharpness,
+            : base.values.cas_sharpness,
         soft_toe:
           typeof ov.soft_toe === "number"
             ? ov.soft_toe
             : typeof custom.soft_toe === "number"
             ? custom.soft_toe
-            : baseSpec.defaults.soft_toe,
+            : base.values.soft_toe,
         filmic_contrast:
           typeof ov.filmic_contrast === "number"
             ? ov.filmic_contrast
             : typeof custom.filmic_contrast === "number"
             ? custom.filmic_contrast
-            : baseSpec.defaults.filmic_contrast,
+            : base.values.filmic_contrast,
         temperature:
           typeof ov.temperature === "number"
             ? ov.temperature
             : typeof custom.temperature === "number"
             ? custom.temperature
-            : baseSpec.defaults.temperature,
+            : base.values.temperature,
         oklab_vibrance:
           typeof ov.oklab_vibrance === "number"
             ? ov.oklab_vibrance
             : typeof custom.oklab_vibrance === "number"
             ? custom.oklab_vibrance
-            : baseSpec.defaults.oklab_vibrance,
+            : base.values.oklab_vibrance,
         grain_strength_luma:
           typeof ov.grain_strength_luma === "number"
             ? ov.grain_strength_luma
             : typeof custom.grain_strength_luma === "number"
             ? custom.grain_strength_luma
-            : baseSpec.defaults.grain_strength_luma,
+            : base.values.grain_strength_luma,
         halation_strength:
-          typeof ov.halation_strength === "number" ? ov.halation_strength : defHal,
-        lut_blend: typeof ov.lut_blend === "number" ? ov.lut_blend : defLut,
+          typeof ov.halation_strength === "number"
+            ? ov.halation_strength
+            : typeof custom.halation_strength === "number"
+            ? custom.halation_strength
+            : base.values.halation_strength,
+        lut_blend:
+          typeof ov.lut_blend === "number"
+            ? ov.lut_blend
+            : typeof custom.lut_blend === "number"
+            ? custom.lut_blend
+            : base.values.lut_blend,
         dehaze_strength:
           typeof ov.dehaze_strength === "number"
             ? ov.dehaze_strength
             : typeof custom.dehaze_strength === "number"
             ? custom.dehaze_strength
-            : 0,
+            : base.values.dehaze_strength,
+        glow_shield:
+          typeof ov.glow_shield === "number"
+            ? ov.glow_shield
+            : typeof custom.glow_shield === "number"
+            ? custom.glow_shield
+            : base.values.glow_shield,
         skin_recovery:
           typeof ov.skin_recovery === "number"
             ? ov.skin_recovery
             : typeof custom.skin_recovery === "number"
             ? custom.skin_recovery
-            : 0,
+            : base.values.skin_recovery,
         depth_sculpt:
           typeof ov.depth_sculpt === "number"
             ? ov.depth_sculpt
             : typeof custom.depth_sculpt === "number"
             ? custom.depth_sculpt
-            : 0,
+            : base.values.depth_sculpt,
       };
-      setLabPreset(baseSpec.name);
+      setLabPreset(base.name);
       setLabSelectedCustomId(custom.preset_id);
       setLabSelectedLabel(custom.name);
       setLabCas(next.cas_sharpness);
@@ -374,6 +461,7 @@ export function QAViewerPanel({
       setLabHalation(next.halation_strength);
       setLabLutBlend(next.lut_blend);
       setLabDehaze(next.dehaze_strength);
+      setLabGlowShield(next.glow_shield);
       setLabSkinRecovery(next.skin_recovery);
       setLabDepthSculpt(next.depth_sculpt);
       setLabBaseline(next);
@@ -383,7 +471,7 @@ export function QAViewerPanel({
         ensureCinemaTrackVisible();
       }
     },
-    [ensureCinemaTrackVisible]
+    [resolveFactoryDefaults, ensureCinemaTrackVisible]
   );
 
   useEffect(() => {
@@ -391,10 +479,6 @@ export function QAViewerPanel({
       applyLabPreset("Micro-Detalle CAS + Cine", false);
     }
   }, [labSelectedCustomId, customFinishPresets, applyLabPreset]);
-
-  const labGlowShield = customFinishPresets.find(
-    (profile) => profile.preset_id === labSelectedCustomId
-  )?.overrides?.glow_shield;
 
   const handleSaveProfile = useCallback(
     async (explicitName?: string) => {
@@ -416,13 +500,14 @@ export function QAViewerPanel({
           halation_strength: Number(labHalation.toFixed(4)),
           lut_blend: Number(labLutBlend.toFixed(4)),
           dehaze_strength: Number(labDehaze.toFixed(4)),
+          glow_shield: Number(labGlowShield.toFixed(4)),
           skin_recovery: Number(labSkinRecovery.toFixed(4)),
           depth_sculpt: Number(labDepthSculpt.toFixed(4)),
         };
         const saved = await onSaveCustomFinishPreset({
           name: targetName,
           base_preset: labPreset,
-          overrides: { ...currentValues, glow_shield: labGlowShield },
+          overrides: currentValues,
         });
         setLabSelectedCustomId(saved.preset_id);
         setLabSelectedLabel(saved.name);
@@ -439,7 +524,6 @@ export function QAViewerPanel({
     },
     [
       saveNameInput,
-      labGlowShield,
       labCas,
       labSoftToe,
       labContrast,
@@ -449,6 +533,7 @@ export function QAViewerPanel({
       labHalation,
       labLutBlend,
       labDehaze,
+      labGlowShield,
       labSkinRecovery,
       labDepthSculpt,
       labPreset,
@@ -461,15 +546,27 @@ export function QAViewerPanel({
   const draggingSplitRef = useRef(false);
   const pointerDownRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const bitmapCacheRef = useRef<Map<string, ImageBitmap>>(new Map());
-  const currentBitmapsRef = useRef<{
-    master: ImageBitmap | null;
-    premaster: ImageBitmap | null;
-    finishPreview: ImageBitmap | null;
-  }>({ master: null, premaster: null, finishPreview: null });
+  const pairGenerationRef = useRef<number>(0);
+  const committedPairRef = useRef<CommittedPair>({
+    songId: "",
+    frame: -1,
+    trackA: "premaster",
+    trackB: "master",
+    bmpA: null,
+    bmpB: null,
+    ownedA: false,
+    ownedB: false,
+  });
 
-  // Non-aborting throttled preview queue refs (prevents infinite abort storms on slider drag)
+  // Non-aborting throttled preview queue refs (only updates cinema track on same committed song/frame)
   const previewInFlightRef = useRef<boolean>(false);
-  const previewPendingRef = useRef<{ url: string; quality: PreviewQuality } | null>(null);
+  const previewPendingRef = useRef<{
+    url: string;
+    quality: PreviewQuality;
+    songId: string;
+    frame: number;
+    pairGen: number;
+  } | null>(null);
   const previewLastCompletedUrlRef = useRef<string>("");
   const previewThrottleTimerRef = useRef<number | null>(null);
   const previewLastDispatchMonoRef = useRef<number>(0);
@@ -483,45 +580,57 @@ export function QAViewerPanel({
   const currentPtsSec = activeFrame / fpsFloat;
   const canaryOffsetSec = qaReport?.canary_start_sec ?? activeEntry?.canaryStartSec ?? 0;
 
-  // Cleanup cached ImageBitmaps on unmount
+  // Cleanup cached & owned ImageBitmaps on unmount
   useEffect(() => {
     const cache = bitmapCacheRef.current;
-    const current = currentBitmapsRef.current;
     return () => {
+      const committed = committedPairRef.current;
+      if (committed.ownedA && committed.bmpA) {
+        committed.bmpA.close();
+      }
+      if (committed.ownedB && committed.bmpB && committed.bmpB !== committed.bmpA) {
+        committed.bmpB.close();
+      }
+      committed.bmpA = null;
+      committed.bmpB = null;
       for (const bmp of cache.values()) {
         bmp.close();
       }
       cache.clear();
-      if (current.finishPreview) {
-        current.finishPreview.close();
-        current.finishPreview = null;
-      }
     };
   }, []);
 
+  const qaRequestRef = useRef(0);
+  const selectedSongRef = useRef(selectedSongId);
   const loadQaReport = useCallback(async (songId: string, force = false) => {
     if (!songId) return;
+    const request = ++qaRequestRef.current;
     setQaLoading(true);
     setQaError(null);
     try {
       const url = `/api/qa/${encodeURIComponent(songId)}/report${force ? "?force=true" : ""}`;
       const report = await apiRequest<QAReport>(url);
+      if (request !== qaRequestRef.current) return;
       setQaReport(report);
       setActiveFrame((prev) =>
         Math.min(prev, Math.max(0, (report.atoms.nb_read_packets || 1) - 1))
       );
     } catch (err) {
+      if (request !== qaRequestRef.current) return;
       setQaError(err instanceof Error ? err.message : "No se pudo generar el reporte QA.");
       setQaReport(null);
     } finally {
-      setQaLoading(false);
+      if (request === qaRequestRef.current) setQaLoading(false);
     }
   }, []);
 
   // Load QA report & check mpv status when selected song changes
   useEffect(() => {
+    selectedSongRef.current = selectedSongId;
+    qaRequestRef.current += 1;
+    setQaReport(null);
     if (!selectedSongId) {
-      setQaReport(null);
+      setQaLoading(false);
       setMpvStatus(null);
       return;
     }
@@ -529,32 +638,39 @@ export function QAViewerPanel({
     setPremasterMissing(false);
     setLoupePinned(false);
     void loadQaReport(selectedSongId, false);
+    let current = true;
     apiRequest<MpvActionResult>(`/api/viewer/${encodeURIComponent(selectedSongId)}/mpv`, {
       method: "POST",
       body: JSON.stringify({ action: "status" }),
     })
-      .then(setMpvStatus)
-      .catch(() => setMpvStatus(null));
+      .then((status) => { if (current) setMpvStatus(status); })
+      .catch(() => { if (current) setMpvStatus(null); });
+    return () => {
+      current = false;
+      selectedSongRef.current = "";
+      qaRequestRef.current += 1;
+    };
   }, [selectedSongId, loadQaReport]);
 
-  const fetchBitmap = useCallback(
+  const fetchStaticBitmap = useCallback(
     async (
       songId: string,
       track: "master" | "premaster",
       frame: number,
+      cb: number,
       signal: AbortSignal
     ): Promise<ImageBitmap | null> => {
-      const key = `${songId}:${track}:${frame}`;
+      const key = `${songId}:${track}:${frame}:${cb}`;
       const cache = bitmapCacheRef.current;
       const existing = cache.get(key);
       if (existing) {
-        // Refresh LRU position
         cache.delete(key);
         cache.set(key, existing);
         return existing;
       }
+      const cbParam = cb > 0 ? `&cb=${cb}` : "";
       const blob = await apiFetchBlob(
-        `/api/viewer/${encodeURIComponent(songId)}/frame?track=${track}&frame=${frame}`,
+        `/api/viewer/${encodeURIComponent(songId)}/frame?track=${track}&frame=${frame}${cbParam}`,
         signal
       );
       const bmp = await createImageBitmap(blob);
@@ -569,8 +685,8 @@ export function QAViewerPanel({
         const oldest = cache.get(oldestKey);
         if (
           oldest &&
-          oldest !== currentBitmapsRef.current.master &&
-          oldest !== currentBitmapsRef.current.premaster
+          oldest !== committedPairRef.current.bmpA &&
+          oldest !== committedPairRef.current.bmpB
         ) {
           oldest.close();
           cache.delete(oldestKey);
@@ -582,14 +698,6 @@ export function QAViewerPanel({
     },
     []
   );
-
-  const resolveTrackBitmap = useCallback((source: TrackSource): ImageBitmap | null => {
-    if (source === "premaster") return currentBitmapsRef.current.premaster;
-    if (source === "cinema_finish") {
-      return currentBitmapsRef.current.finishPreview || currentBitmapsRef.current.master;
-    }
-    return currentBitmapsRef.current.master;
-  }, []);
 
   const formatTrackBadge = useCallback(
     (side: "A" | "B", source: TrackSource): string => {
@@ -613,17 +721,16 @@ export function QAViewerPanel({
 
   const renderMainCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    const bmpA = resolveTrackBitmap(trackA);
-    const bmpB = resolveTrackBitmap(trackB);
-    const anchor = currentBitmapsRef.current.master || bmpB || bmpA;
+    const { bmpA, bmpB } = committedPairRef.current;
+    const anchor = bmpB || bmpA;
     if (!canvas) return;
     if (!anchor) {
       canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
       return;
     }
 
-    const w = anchor.width;
-    const h = anchor.height;
+    const w = Math.max(bmpA?.width ?? 0, bmpB?.width ?? 0, anchor.width);
+    const h = Math.max(bmpA?.height ?? 0, bmpB?.height ?? 0, anchor.height);
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -719,13 +826,12 @@ export function QAViewerPanel({
         }
       }
     }
-  }, [viewMode, splitRatio, trackA, trackB, resolveTrackBitmap]);
+  }, [viewMode, splitRatio]);
 
   const renderLoupe = useCallback(() => {
     const loupeCanvas = loupeCanvasRef.current;
-    const bmpA = resolveTrackBitmap(trackA);
-    const bmpB = resolveTrackBitmap(trackB);
-    const anchor = currentBitmapsRef.current.master || bmpB || bmpA;
+    const { bmpA, bmpB } = committedPairRef.current;
+    const anchor = bmpB || bmpA;
     if (!loupeCanvas || loupeZoom === 0 || !loupePos) return;
     if (!anchor) {
       loupeCanvas.getContext("2d")?.clearRect(0, 0, loupeCanvas.width, loupeCanvas.height);
@@ -742,8 +848,8 @@ export function QAViewerPanel({
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, lSize, lSize);
 
-    const refW = anchor.width;
-    const refH = anchor.height;
+    const refW = Math.max(bmpA?.width ?? 0, bmpB?.width ?? 0, anchor.width);
+    const refH = Math.max(bmpA?.height ?? 0, bmpB?.height ?? 0, anchor.height);
     const srcW = lSize / loupeZoom;
     const srcH = lSize / loupeZoom;
     const sx = Math.max(0, Math.min(refW - srcW, loupePos.x * refW - srcW / 2));
@@ -792,7 +898,7 @@ export function QAViewerPanel({
     ctx.moveTo(c, c - 8);
     ctx.lineTo(c, c + 8);
     ctx.stroke();
-  }, [loupeZoom, loupePos, viewMode, trackA, trackB, resolveTrackBitmap]);
+  }, [loupeZoom, loupePos, viewMode]);
 
   const redrawRef = useRef({ renderMainCanvas, renderLoupe });
   useEffect(() => {
@@ -800,8 +906,9 @@ export function QAViewerPanel({
   }, [renderMainCanvas, renderLoupe]);
 
   const buildPreviewFinishUrl = useCallback(
-    (quality: PreviewQuality): string | null => {
+    (quality: PreviewQuality, cbOverride?: number): string | null => {
       if (!selectedSongId) return null;
+      const cbVal = cbOverride ?? cacheBuster;
       const params = new URLSearchParams({
         frame: String(activeFrame),
         preset: labPreset,
@@ -815,20 +922,21 @@ export function QAViewerPanel({
         halation_strength: labHalation.toFixed(4),
         lut_blend: labLutBlend.toFixed(4),
         dehaze_strength: labDehaze.toFixed(4),
+        glow_shield: labGlowShield.toFixed(4),
         skin_recovery: labSkinRecovery.toFixed(4),
         depth_sculpt: labDepthSculpt.toFixed(4),
         debug_mask: labDebugMask ? "true" : "false",
       });
-      if (typeof labGlowShield === "number") {
-        params.set("glow_shield", String(labGlowShield));
+      if (cbVal > 0) {
+        params.set("cb", String(cbVal));
       }
       return `/api/viewer/${encodeURIComponent(selectedSongId)}/preview-finish?${params.toString()}`;
     },
     [
       selectedSongId,
       activeFrame,
+      cacheBuster,
       labPreset,
-      labGlowShield,
       labCas,
       labSoftToe,
       labContrast,
@@ -838,20 +946,34 @@ export function QAViewerPanel({
       labHalation,
       labLutBlend,
       labDehaze,
+      labGlowShield,
       labSkinRecovery,
       labDepthSculpt,
       labDebugMask,
     ]
   );
 
-  // Non-aborting sequential preview runner: never cancels an in-flight drag preview;
-  // coalesces latest pending slider state and runs it cleanly when current request settles.
+  const buildPreviewUrlRef = useRef(buildPreviewFinishUrl);
+  useEffect(() => {
+    buildPreviewUrlRef.current = buildPreviewFinishUrl;
+  }, [buildPreviewFinishUrl]);
+
+  const loupeZoomRef = useRef(loupeZoom);
+  useEffect(() => {
+    loupeZoomRef.current = loupeZoom;
+  }, [loupeZoom]);
+
+  // Live slider updater: ONLY swaps cinema_finish track when response matches committed (songId, frame, pairGen)
   const pumpPreviewQueue = useCallback(() => {
     if (previewInFlightRef.current || previewThrottleTimerRef.current !== null) return;
     const nextReq = previewPendingRef.current;
     if (!nextReq) return;
     previewPendingRef.current = null;
-    if (nextReq.url === previewLastCompletedUrlRef.current && currentBitmapsRef.current.finishPreview) {
+    if (
+      nextReq.url === previewLastCompletedUrlRef.current &&
+      committedPairRef.current.songId === nextReq.songId &&
+      committedPairRef.current.frame === nextReq.frame
+    ) {
       setLabBusy(false);
       return;
     }
@@ -868,14 +990,42 @@ export function QAViewerPanel({
     apiFetchBlob(nextReq.url, controller.signal)
       .then((blob) => createImageBitmap(blob))
       .then((bmp) => {
-        if (controller.signal.aborted || previewEpochRef.current !== epoch) {
+        const committed = committedPairRef.current;
+        const stale =
+          controller.signal.aborted ||
+          previewEpochRef.current !== epoch ||
+          pairGenerationRef.current !== nextReq.pairGen ||
+          committed.songId !== nextReq.songId ||
+          committed.frame !== nextReq.frame;
+        if (stale) {
           bmp.close();
           return;
         }
-        if (currentBitmapsRef.current.finishPreview) {
-          currentBitmapsRef.current.finishPreview.close();
+        const prevA = committed.bmpA;
+        const prevB = committed.bmpB;
+        const prevOwnedA = committed.ownedA;
+        const prevOwnedB = committed.ownedB;
+        let used = false;
+        if (committed.trackA === "cinema_finish") {
+          committed.bmpA = bmp;
+          committed.ownedA = true;
+          used = true;
         }
-        currentBitmapsRef.current.finishPreview = bmp;
+        if (committed.trackB === "cinema_finish") {
+          committed.bmpB = bmp;
+          committed.ownedB = true;
+          used = true;
+        }
+        if (!used) {
+          bmp.close();
+          return;
+        }
+        if (prevOwnedA && prevA && prevA !== committed.bmpA && prevA !== committed.bmpB) {
+          prevA.close();
+        }
+        if (prevOwnedB && prevB && prevB !== prevA && prevB !== committed.bmpA && prevB !== committed.bmpB) {
+          prevB.close();
+        }
         previewLastCompletedUrlRef.current = nextReq.url;
         setLabRenderedQuality(nextReq.quality);
         setLabRenderMs(Math.round(performance.now() - t0));
@@ -904,9 +1054,22 @@ export function QAViewerPanel({
 
   const schedulePreviewFetch = useCallback(
     (quality: PreviewQuality, immediate = false) => {
+      if (!selectedSongId || !cinemaTrackVisible) return;
+      const committed = committedPairRef.current;
+      // Strict guard: never run slider-only updates while an atomic pair swap is still pending for another frame/song
+      if (committed.songId !== selectedSongId || committed.frame !== activeFrame ||
+          committed.trackA !== trackA || committed.trackB !== trackB) {
+        return;
+      }
       const url = buildPreviewFinishUrl(quality);
       if (!url) return;
-      previewPendingRef.current = { url, quality };
+      previewPendingRef.current = {
+        url,
+        quality,
+        songId: selectedSongId,
+        frame: activeFrame,
+        pairGen: pairGenerationRef.current,
+      };
 
       if (previewThrottleTimerRef.current !== null) {
         window.clearTimeout(previewThrottleTimerRef.current);
@@ -929,35 +1092,10 @@ export function QAViewerPanel({
         }, waitMs);
       }
     },
-    [buildPreviewFinishUrl, pumpPreviewQueue]
+    [selectedSongId, activeFrame, trackA, trackB, cinemaTrackVisible, buildPreviewFinishUrl, pumpPreviewQueue]
   );
 
-  // Reset the preview when its frame or visibility changes.
-  useEffect(() => {
-    previewEpochRef.current += 1;
-    previewPendingRef.current = null;
-    previewLastCompletedUrlRef.current = "";
-    currentBitmapsRef.current.finishPreview?.close();
-    currentBitmapsRef.current.finishPreview = null;
-    setLabBusy(false);
-    setLabError(null);
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
-    previewInFlightRef.current = false;
-    if (previewThrottleTimerRef.current !== null) {
-      window.clearTimeout(previewThrottleTimerRef.current);
-      previewThrottleTimerRef.current = null;
-    }
-    return () => {
-      previewEpochRef.current += 1;
-      previewAbortRef.current?.abort();
-      if (previewThrottleTimerRef.current !== null) {
-        window.clearTimeout(previewThrottleTimerRef.current);
-      }
-    };
-  }, [selectedSongId, activeFrame, cinemaTrackVisible]);
-
-  // Trigger throttled fast preview whenever Cinema Finish track is visible and params change
+  // Trigger throttled live slider update ONLY on same committed (songId, frame) when sliders move
   useEffect(() => {
     if (!selectedSongId || !cinemaTrackVisible) {
       setLabBusy(false);
@@ -977,6 +1115,10 @@ export function QAViewerPanel({
     labGrain,
     labHalation,
     labLutBlend,
+    labDehaze,
+    labGlowShield,
+    labSkinRecovery,
+    labDepthSculpt,
     labDebugMask,
     schedulePreviewFetch,
   ]);
@@ -987,53 +1129,205 @@ export function QAViewerPanel({
     }
   }, [cinemaTrackVisible, loupeZoom, schedulePreviewFetch]);
 
-  // Fetch Master + Premaster WebP Lossless bitmaps whenever song or frame changes
+  const [committedTracks, setCommittedTracks] = useState({ trackA, trackB });
+
+  // ATOMIC DUAL-TRACK SWAP: always fetches Track A & Track B concurrently via Promise.all
+  // and replaces both halves in a single paint cycle — canvas NEVER shows mismatched frames/songs.
   useEffect(() => {
-    currentBitmapsRef.current.master = null;
-    currentBitmapsRef.current.premaster = null;
-    redrawRef.current.renderMainCanvas();
-    redrawRef.current.renderLoupe();
-    if (!selectedSongId) return;
+    pairGenerationRef.current += 1;
+    const gen = pairGenerationRef.current;
+
+    // Cancel any in-flight slider preview from previous generation
+    previewEpochRef.current += 1;
+    previewPendingRef.current = null;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    previewInFlightRef.current = false;
+    if (previewThrottleTimerRef.current !== null) {
+      window.clearTimeout(previewThrottleTimerRef.current);
+      previewThrottleTimerRef.current = null;
+    }
+
+    if (!selectedSongId) {
+      const prev = committedPairRef.current;
+      if (prev.ownedA && prev.bmpA) prev.bmpA.close();
+      if (prev.ownedB && prev.bmpB && prev.bmpB !== prev.bmpA) prev.bmpB.close();
+      committedPairRef.current = {
+        songId: "",
+        frame: -1,
+        trackA,
+        trackB,
+        bmpA: null,
+        bmpB: null,
+        ownedA: false,
+        ownedB: false,
+      };
+      setFrameBusy(false);
+      redrawRef.current.renderMainCanvas();
+      redrawRef.current.renderLoupe();
+      return;
+    }
+
     const controller = new AbortController();
     setFrameBusy(true);
+    setLabBusy(false);
     setFrameError(null);
+    setLabError(null);
 
-    Promise.allSettled([
-      fetchBitmap(selectedSongId, "master", activeFrame, controller.signal),
-      fetchBitmap(selectedSongId, "premaster", activeFrame, controller.signal),
-    ])
-      .then(([masterRes, premasterRes]) => {
-        if (controller.signal.aborted) return;
+    const loadSingleTrack = async (
+      source: TrackSource
+    ): Promise<{ bmp: ImageBitmap | null; owned: boolean; url?: string; quality?: PreviewQuality; ms?: number }> => {
+      if (source === "master" || source === "premaster") {
+        const bmp = await fetchStaticBitmap(
+          selectedSongId,
+          source,
+          activeFrame,
+          cacheBuster,
+          controller.signal
+        );
+        return { bmp, owned: false };
+      }
+      const qual: PreviewQuality = loupeZoomRef.current > 0 ? "full" : "fast";
+      const url = buildPreviewUrlRef.current(qual, cacheBuster);
+      if (!url) return { bmp: null, owned: false };
+      const t0 = performance.now();
+      const blob = await apiFetchBlob(url, controller.signal);
+      const bmp = await createImageBitmap(blob);
+      if (controller.signal.aborted) {
+        bmp.close();
+        return { bmp: null, owned: false };
+      }
+      return { bmp, owned: true, url, quality: qual, ms: Math.round(performance.now() - t0) };
+    };
 
-        if (masterRes.status === "fulfilled" && masterRes.value) {
-          currentBitmapsRef.current.master = masterRes.value;
-        } else {
-          const reason =
-            masterRes.status === "rejected" ? masterRes.reason : "Cuadro Master vacio";
-          setFrameError(
-            reason instanceof Error ? reason.message : "Error decodificando cuadro Master."
-          );
+    const run = async () => {
+      const uniqueSources = trackA === trackB ? [trackA] : [trackA, trackB];
+      const settled = await Promise.allSettled(uniqueSources.map((src) => loadSingleTrack(src)));
+
+      const resA = settled[0];
+      const resB = trackA === trackB ? settled[0] : settled[1];
+
+      const closeIfOwned = (r: PromiseSettledResult<{ bmp: ImageBitmap | null; owned: boolean }>) => {
+        if (r.status === "fulfilled" && r.value.owned && r.value.bmp) {
+          r.value.bmp.close();
         }
+      };
 
-        if (premasterRes.status === "fulfilled" && premasterRes.value) {
-          currentBitmapsRef.current.premaster = premasterRes.value;
-          setPremasterMissing(false);
-        } else {
-          currentBitmapsRef.current.premaster = null;
-          setPremasterMissing(true);
-        }
+      if (controller.signal.aborted || pairGenerationRef.current !== gen) {
+        closeIfOwned(resA);
+        if (resB !== resA) closeIfOwned(resB);
+        return;
+      }
 
-        redrawRef.current.renderMainCanvas();
-        redrawRef.current.renderLoupe();
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setFrameBusy(false);
+      const bmpA = resA.status === "fulfilled" ? resA.value.bmp : null;
+      const ownedA = resA.status === "fulfilled" ? resA.value.owned : false;
+      const bmpB = resB.status === "fulfilled" ? resB.value.bmp : null;
+      const ownedB = resB.status === "fulfilled" ? resB.value.owned : false;
+
+      if (trackA === "premaster" || trackB === "premaster") {
+        const preRes = trackA === "premaster" ? resA : resB;
+        setPremasterMissing(preRes.status === "rejected" || !preRes.value.bmp);
+      }
+
+      const errors: string[] = [];
+      if (resA.status === "rejected" && trackA !== "premaster") {
+        errors.push(resA.reason instanceof Error ? resA.reason.message : "Error cargando Pista A.");
+      }
+      if (resB !== resA && resB.status === "rejected" && trackB !== "premaster") {
+        errors.push(resB.reason instanceof Error ? resB.reason.message : "Error cargando Pista B.");
+      }
+      if (errors.length > 0) {
+        closeIfOwned(resA);
+        if (resB !== resA) closeIfOwned(resB);
+        setFrameError(errors.join(" · "));
+        setFrameBusy(false);
+        return;
+      }
+
+      const cinemaRes =
+        trackA === "cinema_finish" ? resA : trackB === "cinema_finish" ? resB : null;
+      if (cinemaRes && cinemaRes.status === "fulfilled" && cinemaRes.value.url) {
+        previewLastCompletedUrlRef.current = cinemaRes.value.url;
+        if (cinemaRes.value.quality) setLabRenderedQuality(cinemaRes.value.quality);
+        if (typeof cinemaRes.value.ms === "number") setLabRenderMs(cinemaRes.value.ms);
+      }
+
+      // Atomic commit of BOTH halves at once, then close replaced owned bitmaps safely
+      const prev = committedPairRef.current;
+      committedPairRef.current = {
+        songId: selectedSongId,
+        frame: activeFrame,
+        trackA,
+        trackB,
+        bmpA,
+        bmpB,
+        ownedA,
+        ownedB,
+      };
+      setCommittedTracks({ trackA, trackB });
+      if (prev.ownedA && prev.bmpA && prev.bmpA !== bmpA && prev.bmpA !== bmpB) {
+        prev.bmpA.close();
+      }
+      if (
+        prev.ownedB &&
+        prev.bmpB &&
+        prev.bmpB !== prev.bmpA &&
+        prev.bmpB !== bmpA &&
+        prev.bmpB !== bmpB
+      ) {
+        prev.bmpB.close();
+      }
+
+      redrawRef.current.renderMainCanvas();
+      redrawRef.current.renderLoupe();
+      setFrameBusy(false);
+      setLabBusy(false);
+
+      if (cinemaRes?.status === "fulfilled" && cinemaRes.value.quality) {
+        const quality = cinemaRes.value.quality;
+        const latestUrl = buildPreviewUrlRef.current(quality, cacheBuster);
+        if (latestUrl && latestUrl !== cinemaRes.value.url) {
+          previewPendingRef.current = {
+            url: latestUrl, quality, songId: selectedSongId, frame: activeFrame, pairGen: gen,
+          };
+          pumpPreviewQueue();
         }
+      }
+    };
+
+    void run();
+
+    return () => {
+      controller.abort();
+    };
+  }, [selectedSongId, activeFrame, trackA, trackB, cacheBuster, fetchStaticBitmap, pumpPreviewQueue]);
+
+  const handleRefreshViewerFull = useCallback(async () => {
+    if (!selectedSongId) return;
+    setRefreshingViewer(true);
+    try {
+      await apiRequest(`/api/viewer/cache/clear?song_id=${encodeURIComponent(selectedSongId)}`, {
+        method: "POST",
       });
-
-    return () => controller.abort();
-  }, [selectedSongId, activeFrame, fetchBitmap]);
+      if (selectedSongRef.current !== selectedSongId) return;
+      // Keep displayed buffers alive until the replacement pair is ready.
+      const cache = bitmapCacheRef.current;
+      const { bmpA, bmpB } = committedPairRef.current;
+      for (const [k, bmp] of Array.from(cache.entries())) {
+        if (bmp !== bmpA && bmp !== bmpB) {
+          bmp.close();
+          cache.delete(k);
+        }
+      }
+      previewLastCompletedUrlRef.current = "";
+      setCacheBuster((prev) => prev + 1);
+      await loadQaReport(selectedSongId, true);
+    } catch (err) {
+      setFrameError(err instanceof Error ? err.message : "No se pudo actualizar el visor.");
+    } finally {
+      setRefreshingViewer(false);
+    }
+  }, [selectedSongId, loadQaReport]);
 
   useEffect(() => {
     renderMainCanvas();
@@ -1116,23 +1410,18 @@ export function QAViewerPanel({
 
   return (
     <div className="section-enter space-y-5">
-      {/* Header & Completed Song Selector */}
+      {/* Compact Single-Line QA Cockpit Header */}
       <div className="glass-panel exec-stagger-1 rounded-3xl">
         <div className="top-accent-bar" />
-        <div className="flex flex-wrap items-center justify-between gap-4 p-5">
-          <div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1
-                className="font-display text-2xl font-bold tracking-tight"
-                style={{ color: "var(--text-strong)" }}
-              >
-                Laboratorio QA y Visor A/B
-              </h1>
-              <span className="gemini-gradient-badge">EXP-06 · 10-BIT</span>
-            </div>
-            <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-              Inspeccion cuadro a cuadro WebP Lossless con zscale BT.601/BT.709, lupa sincronizada y semaforo forense.
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <h1
+              className="font-display text-lg font-bold tracking-tight"
+              style={{ color: "var(--text-strong)" }}
+            >
+              Laboratorio QA y Visor A/B
+            </h1>
+            <span className="gemini-gradient-badge">EXP-06 · ADR-09</span>
           </div>
 
           {completedSongs.length > 0 && (
@@ -1140,8 +1429,11 @@ export function QAViewerPanel({
               <select
                 aria-label="Seleccionar cancion completada para QA"
                 value={selectedSongId}
-                onChange={(e) => setSelectedSongId(e.target.value)}
-                className="studio-input min-w-[260px] max-w-[380px] text-xs font-medium"
+                onChange={(e) => {
+                  setConfirmRemoveQA(false);
+                  setSelectedSongId(e.target.value);
+                }}
+                className="studio-input h-9 min-w-[220px] max-w-[340px] py-1 text-xs font-medium"
               >
                 {completedSongs.map((item) => (
                   <option key={item.song.id} value={item.song.id}>
@@ -1151,6 +1443,16 @@ export function QAViewerPanel({
                   </option>
                 ))}
               </select>
+
+              <button
+                type="button"
+                disabled={refreshingViewer || !selectedSongId}
+                onClick={() => void handleRefreshViewerFull()}
+                className="btn-gemini-shimmer h-9 px-3 text-xs"
+                title="Purga cache RAM del servidor y recarga A + B atomicamente junto con el semaforo QA"
+              >
+                {refreshingViewer ? "Actualizando..." : "Actualizar Visor (A+B)"}
+              </button>
 
               <button
                 type="button"
@@ -1169,6 +1471,50 @@ export function QAViewerPanel({
                 >
                   Abrir carpeta
                 </button>
+              )}
+
+              {!confirmRemoveQA ? (
+                <button
+                  type="button"
+                  disabled={!selectedSongId}
+                  onClick={() => setConfirmRemoveQA(true)}
+                  className="btn-expressive h-9 px-3 text-xs"
+                  title="Despeja esta entrega del selector QA sin borrar los videos de disco"
+                >
+                  Quitar de QA
+                </button>
+              ) : (
+                <div
+                  className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1"
+                  style={{
+                    background: "var(--accent-indigo-soft-bg)",
+                    border: "1px solid var(--border-accent)",
+                  }}
+                >
+                  <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
+                    Quitar?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const target = selectedSongId;
+                      setConfirmRemoveQA(false);
+                      if (target) {
+                        await onDeleteQAEntry(target);
+                      }
+                    }}
+                    className="btn-gemini-shimmer h-7 px-2.5 text-[11px]"
+                  >
+                    Si
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRemoveQA(false)}
+                    className="btn-expressive h-7 px-2 text-[11px]"
+                  >
+                    No
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -1486,7 +1832,7 @@ export function QAViewerPanel({
                   >
                     {viewMode === "diff_x4"
                       ? `RESIDUAL |B - A| x4`
-                      : formatTrackBadge("A", trackA)}
+                      : formatTrackBadge("A", committedTracks.trackA)}
                   </span>
 
                   <span
@@ -1497,7 +1843,7 @@ export function QAViewerPanel({
                       border: "1px solid rgba(56, 189, 248, 0.48)",
                     }}
                   >
-                    {formatTrackBadge("B", trackB)}
+                    {formatTrackBadge("B", committedTracks.trackB)}
                   </span>
                 </div>
 
@@ -1563,16 +1909,21 @@ export function QAViewerPanel({
                   </div>
                 )}
 
-                {(frameBusy || labBusy) && (
+                {(frameBusy || labBusy || refreshingViewer) && (
                   <div
-                    className="pointer-events-none absolute bottom-3 left-3 rounded-full px-3 py-1 font-mono-tabular text-[10px]"
+                    className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-full px-3 py-1 font-mono-tabular text-[10px] backdrop-blur-md"
                     style={{
-                      background: "rgba(7, 9, 15, 0.82)",
+                      background: "rgba(7, 9, 15, 0.84)",
                       color: "#7dd3fc",
-                      border: "1px solid rgba(56, 189, 248, 0.35)",
+                      border: "1px solid rgba(56, 189, 248, 0.42)",
                     }}
                   >
-                    {labBusy ? "Renderizando Acabado Cine ($0.00)..." : "Decodificando WebP Lossless..."}
+                    <span className="pulse-dot" />
+                    <span>
+                      {refreshingViewer || frameBusy
+                        ? "Sincronizando par A+B (swap atomico)..."
+                        : "Renderizando Acabado Cine ($0.00)..."}
+                    </span>
                   </div>
                 )}
               </div>
@@ -1934,92 +2285,47 @@ export function QAViewerPanel({
                 </button>
               </div>
 
-              {/* 6 Live Calibration Sliders — Compact 3x2 Grid */}
-              <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-3">
+              {/* 3 Clean Category Tabs + Ver Todos */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="segmented-track">
+                  {(
+                    [
+                      { id: "inteligencia_3d" as LabTab, label: "Inteligencia 3D" },
+                      { id: "color_cine" as LabTab, label: "Color y Cine" },
+                      { id: "detalle_grano" as LabTab, label: "Detalle y Grano" },
+                      { id: "todos" as LabTab, label: "Ver todos" },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setLabTab(tab.id)}
+                      className={`segmented-item px-3 py-1 text-[11px] ${
+                        labTab === tab.id ? "segmented-item-active" : ""
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  {labTab === "inteligencia_3d"
+                    ? "ADR-09 Nivel 1 · Dehaze / Glow Shield / Piel / 3D"
+                    : labTab === "color_cine"
+                    ? "Etalonaje FP32 · AgX / CAT16 / LUT 2383"
+                    : labTab === "detalle_grano"
+                    ? "CAS + Grano 35mm Philox"
+                    : "Todos los controles ADR-08 + ADR-09"}
+                </span>
+              </div>
+
+              {/* Compact Tabbed Calibration Sliders */}
+              <div className="mt-2.5 grid grid-cols-2 gap-2.5 lg:grid-cols-3">
                 {[
                   {
-                    id: "lab-cas",
-                    label: "Micro-Detalle CAS",
-                    value: labCas,
-                    min: 0,
-                    max: 0.85,
-                    step: 0.01,
-                    fmt: (v: number) => v.toFixed(2),
-                    onChange: setLabCas,
-                  },
-                  {
-                    id: "lab-soft-toe",
-                    label: "Limpieza Humo",
-                    value: labSoftToe,
-                    min: 0,
-                    max: 0.008,
-                    step: 0.0005,
-                    fmt: (v: number) => v.toFixed(4),
-                    onChange: setLabSoftToe,
-                  },
-                  {
-                    id: "lab-contrast",
-                    label: "Contraste",
-                    value: labContrast,
-                    min: 0.9,
-                    max: 1.25,
-                    step: 0.01,
-                    fmt: (v: number) => `${v.toFixed(2)}x`,
-                    onChange: setLabContrast,
-                  },
-                  {
-                    id: "lab-temp",
-                    label: "Temperatura",
-                    value: labTemperature,
-                    min: -0.5,
-                    max: 0.5,
-                    step: 0.02,
-                    fmt: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
-                    onChange: setLabTemperature,
-                  },
-                  {
-                    id: "lab-vibrance",
-                    label: "Vibrance",
-                    value: labVibrance,
-                    min: -0.25,
-                    max: 0.35,
-                    step: 0.01,
-                    fmt: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
-                    onChange: setLabVibrance,
-                  },
-                  {
-                    id: "lab-grain",
-                    label: "Grano 35mm",
-                    value: labGrain,
-                    min: 0,
-                    max: 0.03,
-                    step: 0.001,
-                    fmt: (v: number) => v.toFixed(3),
-                    onChange: setLabGrain,
-                  },
-                  {
-                    id: "lab-halation",
-                    label: "Halación",
-                    value: labHalation,
-                    min: 0,
-                    max: 0.5,
-                    step: 0.01,
-                    fmt: (v: number) => v.toFixed(2),
-                    onChange: setLabHalation,
-                  },
-                  {
-                    id: "lab-lut",
-                    label: "Mezcla LUT 2383",
-                    value: labLutBlend,
-                    min: 0,
-                    max: 1,
-                    step: 0.01,
-                    fmt: (v: number) => v.toFixed(2),
-                    onChange: setLabLutBlend,
-                  },
-                  {
                     id: "lab-dehaze",
-                    label: "Desempañado Humo (Dehaze Inteligente)",
+                    group: "inteligencia_3d" as LabTab,
+                    label: "Desempanado Humo (Dehaze Inteligente)",
                     value: labDehaze,
                     min: 0,
                     max: 0.85,
@@ -2028,8 +2334,20 @@ export function QAViewerPanel({
                     onChange: setLabDehaze,
                   },
                   {
+                    id: "lab-glow-shield",
+                    group: "inteligencia_3d" as LabTab,
+                    label: "Escudo Focos (Glow Shield)",
+                    value: labGlowShield,
+                    min: 0,
+                    max: 1.0,
+                    step: 0.02,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabGlowShield,
+                  },
+                  {
                     id: "lab-skin",
-                    label: "Recuperación Piel (CAT16)",
+                    group: "inteligencia_3d" as LabTab,
+                    label: "Recuperacion Piel (CAT16)",
                     value: labSkinRecovery,
                     min: 0,
                     max: 0.75,
@@ -2039,6 +2357,7 @@ export function QAViewerPanel({
                   },
                   {
                     id: "lab-sculpt",
+                    group: "inteligencia_3d" as LabTab,
                     label: "Escultura 3D (Sujeto/Fondo)",
                     value: labDepthSculpt,
                     min: 0,
@@ -2047,7 +2366,97 @@ export function QAViewerPanel({
                     fmt: (v: number) => v.toFixed(2),
                     onChange: setLabDepthSculpt,
                   },
-                ].map((slider) => (
+                  {
+                    id: "lab-contrast",
+                    group: "color_cine" as LabTab,
+                    label: "Contraste Filmico",
+                    value: labContrast,
+                    min: 0.9,
+                    max: 1.25,
+                    step: 0.01,
+                    fmt: (v: number) => `${v.toFixed(2)}x`,
+                    onChange: setLabContrast,
+                  },
+                  {
+                    id: "lab-temp",
+                    group: "color_cine" as LabTab,
+                    label: "Temperatura (CAT16)",
+                    value: labTemperature,
+                    min: -0.5,
+                    max: 0.5,
+                    step: 0.02,
+                    fmt: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
+                    onChange: setLabTemperature,
+                  },
+                  {
+                    id: "lab-vibrance",
+                    group: "color_cine" as LabTab,
+                    label: "Vibrance (OkLCh)",
+                    value: labVibrance,
+                    min: -0.25,
+                    max: 0.35,
+                    step: 0.01,
+                    fmt: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
+                    onChange: setLabVibrance,
+                  },
+                  {
+                    id: "lab-soft-toe",
+                    group: "color_cine" as LabTab,
+                    label: "Limpieza Humo (Soft-Toe)",
+                    value: labSoftToe,
+                    min: 0,
+                    max: 0.008,
+                    step: 0.0005,
+                    fmt: (v: number) => v.toFixed(4),
+                    onChange: setLabSoftToe,
+                  },
+                  {
+                    id: "lab-halation",
+                    group: "color_cine" as LabTab,
+                    label: "Halacion Lineal",
+                    value: labHalation,
+                    min: 0,
+                    max: 0.5,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabHalation,
+                  },
+                  {
+                    id: "lab-lut",
+                    group: "color_cine" as LabTab,
+                    label: "Mezcla LUT 2383",
+                    value: labLutBlend,
+                    min: 0,
+                    max: 1,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabLutBlend,
+                  },
+                  {
+                    id: "lab-cas",
+                    group: "detalle_grano" as LabTab,
+                    label: "Micro-Detalle CAS",
+                    value: labCas,
+                    min: 0,
+                    max: 0.85,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabCas,
+                  },
+                  {
+                    id: "lab-grain",
+                    group: "detalle_grano" as LabTab,
+                    label: "Grano 35mm",
+                    value: labGrain,
+                    min: 0,
+                    max: 0.03,
+                    step: 0.001,
+                    fmt: (v: number) => v.toFixed(3),
+                    onChange: setLabGrain,
+                  },
+                ]
+                  .filter((slider) => labTab === "todos" || slider.group === labTab)
+                  .map((slider) => (
                   <div key={slider.id} className="glass-card rounded-2xl px-3 py-2">
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <label

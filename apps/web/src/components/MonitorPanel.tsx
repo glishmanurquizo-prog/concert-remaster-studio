@@ -13,6 +13,11 @@ interface MonitorPanelProps {
   killSwitchFrozen: boolean;
   onResumeBatch: (batchId: string) => Promise<void>;
   onRetryBatch: (batchId: string) => Promise<void>;
+  onDeleteBatch: (batchId: string) => Promise<void>;
+  onClearBatchHistory: () => Promise<void>;
+  onClearLogs: () => Promise<void>;
+  onClearViewerCache: () => Promise<void>;
+  onRefreshCloudStatus: () => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
   onOpenQA?: (songId: string) => void;
 }
@@ -38,11 +43,18 @@ export function MonitorPanel({
   killSwitchFrozen,
   onResumeBatch,
   onRetryBatch,
+  onDeleteBatch,
+  onClearBatchHistory,
+  onClearLogs,
+  onClearViewerCache,
+  onRefreshCloudStatus,
   onRevealPath,
   onOpenQA,
 }: MonitorPanelProps) {
   const [activeTag, setActiveTag] = useState<LogTag>("TODOS");
   const [resumingId, setResumingId] = useState<string | null>(null);
+  const [opBusy, setOpBusy] = useState<string | null>(null);
+  const [confirmClearFinished, setConfirmClearFinished] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const consoleEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -50,6 +62,7 @@ export function MonitorPanel({
     (s) => s.status === "running" || s.status === "sealing"
   ).length;
   const activeBatch = batches[0] ?? null;
+  const hasActiveBatch = batches.some((b) => ["running", "queued", "resuming"].includes(b.status.toLowerCase()));
   const isRunning = activeSlotsCount > 0 || activeBatch?.status === "running";
 
   // 1-second live chronometer tick while jobs are running
@@ -258,6 +271,114 @@ export function MonitorPanel({
         </div>
       </div>
 
+      {/* Cockpit Operational Toolbar */}
+      <div className="glass-panel exec-stagger-2 flex flex-wrap items-center justify-between gap-2.5 rounded-3xl px-5 py-3.5">
+        <span
+          className="font-display text-xs font-semibold uppercase tracking-wider"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          Herramientas Operativas de Cabina
+        </span>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={opBusy !== null}
+            onClick={async () => {
+              setOpBusy("cloud");
+              try {
+                await onRefreshCloudStatus();
+              } finally {
+                setOpBusy(null);
+              }
+            }}
+            className="btn-expressive h-8 px-3 text-xs"
+          >
+            {opBusy === "cloud" ? "Consultando..." : "Refrescar estado Cloud"}
+          </button>
+
+          <button
+            type="button"
+            disabled={opBusy !== null || logs.length === 0}
+            onClick={async () => {
+              setOpBusy("logs");
+              try {
+                await onClearLogs();
+              } finally {
+                setOpBusy(null);
+              }
+            }}
+            className="btn-expressive h-8 px-3 text-xs"
+          >
+            Limpiar consola
+          </button>
+
+          <button
+            type="button"
+            disabled={opBusy !== null}
+            onClick={async () => {
+              setOpBusy("cache");
+              try {
+                await onClearViewerCache();
+              } finally {
+                setOpBusy(null);
+              }
+            }}
+            className="btn-expressive h-8 px-3 text-xs"
+          >
+            Limpiar cache A/B
+          </button>
+
+          {!confirmClearFinished ? (
+            <button
+              type="button"
+              disabled={
+                opBusy !== null || hasActiveBatch || batches.length === 0
+              }
+              onClick={() => setConfirmClearFinished(true)}
+              className="btn-expressive h-8 px-3 text-xs"
+            >
+              Limpiar lotes terminados
+            </button>
+          ) : (
+            <div
+              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1"
+              style={{
+                background: "var(--accent-indigo-soft-bg)",
+                border: "1px solid var(--border-accent)",
+              }}
+            >
+              <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
+                Purgar historial?
+              </span>
+              <button
+                type="button"
+                disabled={opBusy !== null || hasActiveBatch}
+                onClick={async () => {
+                  setConfirmClearFinished(false);
+                  setOpBusy("batches");
+                  try {
+                    await onClearBatchHistory();
+                  } finally {
+                    setOpBusy(null);
+                  }
+                }}
+                className="btn-gemini-shimmer h-6 px-2.5 text-[10px]"
+              >
+                Confirmar
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmClearFinished(false)}
+                className="btn-expressive h-6 px-2 text-[10px]"
+              >
+                Cancelar
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* 10 GPU Slots Compact Grid (S01-S09 VSR + S10 Hot Seal) */}
       <div className="glass-panel exec-stagger-2 rounded-3xl p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -406,6 +527,19 @@ export function MonitorPanel({
                             ? "Reintentar"
                             : "Reanudar"}
                         </button>
+                        {!["running", "queued", "resuming"].includes(
+                          batch.status.toLowerCase()
+                        ) && (
+                          <button
+                            type="button"
+                            disabled={resumingId === batch.id}
+                            onClick={() => void onDeleteBatch(batch.id)}
+                            className="btn-expressive h-7 px-2 text-[11px]"
+                            title="Eliminar lote del historial SQLite"
+                          >
+                            Eliminar
+                          </button>
+                        )}
                       </div>
                     </div>
 

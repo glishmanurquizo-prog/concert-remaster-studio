@@ -166,6 +166,50 @@ _SMART_ALIASES: dict[str, str] = {
 
 _BASE_FIELD_NAMES: tuple[str, ...] = tuple(f.name for f in fields(CinemaFinishConfig))
 
+# Calibrated ADR-09 factory defaults layered cleanly over ADR-08 STUDIO_PRESETS
+SMART_STUDIO_PRESET_DEFAULTS: dict[str, dict[str, Any]] = {
+    "Archival Puro (Bypass 100%)": {
+        "intelligence_level": "off",
+        "dehaze_strength": 0.0,
+        "glow_shield": 0.0,
+        "skin_recovery": 0.0,
+        "depth_sculpt": 0.0,
+    },
+    "Archival Anti-Banding": {
+        "intelligence_level": "off",
+        "dehaze_strength": 0.0,
+        "glow_shield": 0.0,
+        "skin_recovery": 0.0,
+        "depth_sculpt": 0.0,
+    },
+    "Micro-Detalle CAS + Cine": {
+        "intelligence_level": "analytic_v1",
+        "dehaze_strength": 0.26,
+        "glow_shield": 0.75,
+        "skin_recovery": 0.28,
+        "depth_sculpt": 0.30,
+    },
+    "Cine Orgánico + Grano 35mm": {
+        "intelligence_level": "analytic_v1",
+        "dehaze_strength": 0.36,
+        "glow_shield": 0.80,
+        "skin_recovery": 0.35,
+        "depth_sculpt": 0.42,
+    },
+    "Remate IA SPAN + Cine": {
+        "intelligence_level": "span_ultra",
+        "dehaze_strength": 0.32,
+        "glow_shield": 0.78,
+        "skin_recovery": 0.35,
+        "depth_sculpt": 0.40,
+    },
+}
+
+
+def list_smart_studio_presets() -> list[dict[str, Any]]:
+    """Return ordered metadata for all 5 factory presets including calibrated ADR-09 fields."""
+    return [resolve_smart_cinema_config(name).to_dict() for name in STUDIO_PRESETS]
+
 
 def resolve_smart_cinema_config(
     preset_name: str = DEFAULT_CINEMA_FINISH_PRESET,
@@ -175,7 +219,8 @@ def resolve_smart_cinema_config(
     base_cfg = resolve_cinema_finish_config(preset_name, overrides)
     base_kwargs = {name: getattr(base_cfg, name) for name in _BASE_FIELD_NAMES}
 
-    smart_updates: dict[str, Any] = {}
+    smart_updates: dict[str, Any] = dict(SMART_STUDIO_PRESET_DEFAULTS.get(base_cfg.preset_name, {}))
+    explicit_level = False
     if overrides:
         for raw_key, raw_val in overrides.items():
             if raw_val is None:
@@ -183,6 +228,8 @@ def resolve_smart_cinema_config(
             key = _SMART_ALIASES.get(str(raw_key), str(raw_key))
             if key in _SMART_ONLY_FIELDS:
                 smart_updates[key] = raw_val
+                if key == "intelligence_level":
+                    explicit_level = True
 
     has_level1 = (
         float(smart_updates.get("dehaze_strength", 0.0)) > 0.0
@@ -190,7 +237,7 @@ def resolve_smart_cinema_config(
         or float(smart_updates.get("depth_sculpt", 0.0)) > 0.0
     )
 
-    if "intelligence_level" not in smart_updates:
+    if not explicit_level:
         if base_cfg.enable_neural_detail:
             smart_updates["intelligence_level"] = "span_ultra"
         elif has_level1:
@@ -1273,6 +1320,7 @@ __all__ = [
     "IntelligenceLevel",
     "SPAN_REPO_ID",
     "SPAN_WEIGHTS_FILENAME",
+    "SMART_STUDIO_PRESET_DEFAULTS",
     "SmartCinemaConfig",
     "SmartCinemaPipeline",
     "Span2xDetailRefiner",
@@ -1280,6 +1328,7 @@ __all__ = [
     "apply_depth_sculpt_3d",
     "apply_level1_scene_intelligence",
     "apply_skin_recovery_cat16",
+    "list_smart_studio_presets",
     "preview_smart_single_frame",
     "resolve_smart_cinema_config",
     "scale_smart_config_for_resolution",

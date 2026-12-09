@@ -47,6 +47,7 @@ export function App() {
   const [assets, setAssets] = useState<MediaAsset[]>([]);
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
   const [presets, setPresets] = useState<PresetRecord[]>([]);
+  const [factoryFinishPresets, setFactoryFinishPresets] = useState<CinemaFinishApiPreset[]>([]);
   const [customFinishPresets, setCustomFinishPresets] = useState<CustomCinemaFinishPreset[]>([]);
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -110,6 +111,7 @@ export function App() {
       setPresets(p);
       setBatches(b);
       setVaultStatus(v);
+      setFactoryFinishPresets(fp.filter((item) => !item.is_custom));
       setCustomFinishPresets(
         fp.filter((item): item is CustomCinemaFinishPreset => Boolean(item.is_custom && item.preset_id))
       );
@@ -241,6 +243,8 @@ export function App() {
             );
           } else if (msg.type === "drive.stage.progress") {
             setDriveStageProgress(msg.payload as unknown as DriveStageProgress);
+          } else if (msg.type === "console.cleared") {
+            setLogs([]);
           } else if (msg.type === "killswitch.status") {
             const report = msg.payload as unknown as KillSwitchReport;
             setLastKillReport(report);
@@ -365,11 +369,169 @@ export function App() {
   };
 
   const handleDeleteAsset = async (id: string) => {
-    await apiRequest(`/api/library/assets/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-    setAssets((prev) => prev.filter((a) => a.id !== id));
-    setSelectedAssetIds((prev) => prev.filter((x) => x !== id));
+    try {
+      await apiRequest(`/api/library/songs/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      setAssets((prev) => prev.filter((a) => a.id !== id));
+      setSelectedAssetIds((prev) => prev.filter((x) => x !== id));
+      pushToast("Registro quitado", "Cancion removida de la biblioteca (archivo intacto en disco).");
+    } catch (error) {
+      pushToast(
+        "No se pudo quitar",
+        error instanceof ApiError ? error.message : "Activo protegido por lote activo."
+      );
+    }
+  };
+
+  const handleRescanLibrary = async () => {
+    const paths = Array.from(
+      new Set(
+        assets
+          .map((a) => a.staged_local_path || a.file_path)
+          .filter((p): p is string => Boolean(p && p.trim()))
+      )
+    );
+    if (paths.length === 0) {
+      await refreshAll();
+      pushToast("Biblioteca sincronizada", "Sin rutas locales para re-escanear.");
+      return;
+    }
+    setLibraryBusy(true);
+    try {
+      const scanned = await apiRequest<MediaAsset[]>("/api/library/scan", {
+        method: "POST",
+        body: JSON.stringify({ paths }),
+      });
+      setAssets(scanned);
+      pushToast("Biblioteca re-escaneada", `${scanned.length} activos verificados con ffprobe.`);
+    } finally {
+      setLibraryBusy(false);
+    }
+  };
+
+  const handleClearLibrary = async () => {
+    setLibraryBusy(true);
+    try {
+      const res = await apiRequest<{
+        cleared: boolean;
+        deleted_assets: number;
+      }>("/api/library/clear", { method: "POST" });
+      await refreshAll();
+      setSelectedAssetIds([]);
+      pushToast(
+        "Biblioteca depurada",
+        `${res.deleted_assets} registro(s) removidos de SQLite.`
+      );
+    } catch (error) {
+      pushToast(
+        "Error limpiando biblioteca",
+        error instanceof ApiError ? error.message : "Operacion interrumpida."
+      );
+    } finally {
+      setLibraryBusy(false);
+    }
+  };
+
+  const handleDeleteBatch = async (batchId: string) => {
+    try {
+      await apiRequest(`/api/batches/${encodeURIComponent(batchId)}`, {
+        method: "DELETE",
+      });
+      await refreshAll();
+      pushToast("Lote eliminado", `Lote ${batchId} removido del historial local.`);
+    } catch (error) {
+      pushToast(
+        "Lote protegido",
+        error instanceof ApiError ? error.message : "No se pudo eliminar el lote."
+      );
+    }
+  };
+
+  const handleClearBatchHistory = async () => {
+    try {
+      const res = await apiRequest<{
+        cleared: boolean;
+        deleted_batches: number;
+      }>("/api/batches/clear-history", { method: "POST" });
+      await refreshAll();
+      pushToast(
+        "Historial de cola purgado",
+        `${res.deleted_batches} lote(s) eliminados.`
+      );
+    } catch (error) {
+      pushToast(
+        "Error limpiando historial",
+        error instanceof ApiError ? error.message : "No se pudo purgar el historial."
+      );
+    }
+  };
+
+  const handleClearMonitorLogs = async () => {
+    try {
+      const res = await apiRequest<{ cleared: boolean; deleted_events: number }>(
+        "/api/monitor/logs/clear",
+        { method: "POST" }
+      );
+      setLogs([]);
+      pushToast("Consola limpiada", `${res.deleted_events} evento(s) historicos purgados.`);
+    } catch (error) {
+      pushToast(
+        "Error limpiando consola",
+        error instanceof ApiError ? error.message : "No se pudieron limpiar los logs."
+      );
+    }
+  };
+
+  const handleClearViewerCache = async (songId?: string) => {
+    try {
+      const qs = songId ? `?song_id=${encodeURIComponent(songId)}` : "";
+      const res = await apiRequest<{
+        cleared: boolean;
+        removed_entries?: { total?: number };
+      }>(`/api/viewer/cache/clear${qs}`, { method: "POST" });
+      pushToast(
+        "Cache A/B purgada",
+        `${res.removed_entries?.total ?? 0} entrada(s) WebP/RGB removidas de RAM.`
+      );
+    } catch (error) {
+      pushToast(
+        "Error purgando cache A/B",
+        error instanceof ApiError ? error.message : "No se pudo purgar la cache."
+      );
+    }
+  };
+
+  const handleRefreshCloudStatus = async () => {
+    try {
+      const status = await apiRequest<CloudStatusSnapshot>("/api/cloud/status?live=true");
+      setCloud(status);
+      pushToast(
+        "Estado Cloud sincronizado",
+        `Contenedores vivos: ${status.live_containers ?? "N/A"} · ${status.app_name}`
+      );
+    } catch (error) {
+      pushToast(
+        "Error refrescando Cloud",
+        error instanceof ApiError ? error.message : "No se pudo consultar Modal."
+      );
+    }
+  };
+
+  const handleDeleteQAEntry = async (songId: string) => {
+    try {
+      await apiRequest(`/api/qa/${encodeURIComponent(songId)}`, { method: "DELETE" });
+      await refreshAll();
+      if (qaSongId === songId) {
+        setQaSongId(null);
+      }
+      pushToast("Entrada QA despejada", "Registro QA removido sin borrar archivos de video.");
+    } catch (error) {
+      pushToast(
+        "No se pudo quitar de QA",
+        error instanceof ApiError ? error.message : "Operacion bloqueada."
+      );
+    }
   };
 
   const handleEstimate = useCallback(
@@ -529,6 +691,8 @@ export function App() {
                 }
                 onSelectAll={setSelectedAssetIds}
                 onDeleteAsset={handleDeleteAsset}
+                onRescanLibrary={handleRescanLibrary}
+                onClearLibrary={handleClearLibrary}
                 onContinueToMastering={() => setActiveSection("mastering")}
               />
             )}
@@ -539,10 +703,13 @@ export function App() {
                 presets={presets}
                 customFinishPresets={customFinishPresets}
                 assets={assets}
+                batches={batches}
                 selectedAssetIds={selectedAssetIds}
                 killSwitchFrozen={isFrozen}
                 onEstimate={handleEstimate}
                 onLaunchBatch={handleLaunchBatch}
+                onDeleteBatch={handleDeleteBatch}
+                onClearBatchHistory={handleClearBatchHistory}
                 onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}
                 onGoToLibrary={() => setActiveSection("library")}
               />
@@ -557,6 +724,11 @@ export function App() {
                 killSwitchFrozen={isFrozen}
                 onResumeBatch={handleResumeBatch}
                 onRetryBatch={handleRetryBatch}
+                onDeleteBatch={handleDeleteBatch}
+                onClearBatchHistory={handleClearBatchHistory}
+                onClearLogs={handleClearMonitorLogs}
+                onClearViewerCache={() => handleClearViewerCache()}
+                onRefreshCloudStatus={handleRefreshCloudStatus}
                 onRevealPath={handleRevealPath}
                 onOpenQA={(songId) => {
                   setQaSongId(songId);
@@ -570,9 +742,11 @@ export function App() {
                 key="section-qa"
                 batches={batches}
                 initialSongId={qaSongId}
+                factoryFinishPresets={factoryFinishPresets}
                 customFinishPresets={customFinishPresets}
                 onSaveCustomFinishPreset={handleSaveCustomFinishPreset}
                 onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}
+                onDeleteQAEntry={handleDeleteQAEntry}
                 onRevealPath={handleRevealPath}
                 onGoToMonitor={() => setActiveSection("monitor")}
               />

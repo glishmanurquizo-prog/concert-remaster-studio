@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiError } from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
+  type BatchDetail,
   type BatchEstimateResponse,
   type CinemaFinishOverrides,
   type CustomCinemaFinishPreset,
@@ -14,6 +15,7 @@ interface RecipePanelProps {
   presets: PresetRecord[];
   customFinishPresets: CustomCinemaFinishPreset[];
   assets: MediaAsset[];
+  batches: BatchDetail[];
   selectedAssetIds: string[];
   killSwitchFrozen: boolean;
   onEstimate: (payload: {
@@ -38,6 +40,8 @@ interface RecipePanelProps {
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
   }) => Promise<void>;
+  onDeleteBatch: (batchId: string) => Promise<void>;
+  onClearBatchHistory: () => Promise<void>;
   onDeleteCustomFinishPreset: (presetId: string) => Promise<void>;
   onGoToLibrary: () => void;
 }
@@ -109,10 +113,13 @@ export function RecipePanel({
   presets,
   customFinishPresets,
   assets,
+  batches,
   selectedAssetIds,
   killSwitchFrozen,
   onEstimate,
   onLaunchBatch,
+  onDeleteBatch,
+  onClearBatchHistory,
   onDeleteCustomFinishPreset,
   onGoToLibrary,
 }: RecipePanelProps) {
@@ -124,6 +131,8 @@ export function RecipePanel({
     CinemaFinishOverrides | undefined
   >(undefined);
   const [deletingCustomId, setDeletingCustomId] = useState<string | null>(null);
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
   const [enableRife, setEnableRife] = useState(false);
@@ -447,13 +456,13 @@ export function RecipePanel({
                   className="font-display text-sm font-semibold"
                   style={{ color: "var(--text-strong)" }}
                 >
-                  Acabado Cinematografico (ADR-08)
+                  Acabado Cinematografico (ADR-08 / ADR-09)
                 </h2>
                 <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  Streaming GPU FP32 (lotes &le; 8f, &lt; 1.8 GB VRAM) entre Oklab Anti-Deriva y P010LE.
+                  Streaming GPU FP32 (lotes &le; 8f, &lt; 1.8 GB VRAM) con inteligencia 3D y SPAN 2x calibrados.
                 </p>
               </div>
-              <span className="gemini-gradient-badge">5 PERFILES · 10-BIT</span>
+              <span className="gemini-gradient-badge">5 PERFILES · ADR-09</span>
             </div>
 
             <div className="grid gap-2.5 sm:grid-cols-2">
@@ -496,6 +505,29 @@ export function RecipePanel({
                         {profile.badge}
                       </span>
                     </div>
+                    {profile.adr09Badges && profile.adr09Badges.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {profile.adr09Badges.map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold"
+                            style={{
+                              background:
+                                tag === "SPAN 2x"
+                                  ? "var(--accent-indigo-soft-bg)"
+                                  : "var(--accent-cyan-soft-bg)",
+                              color:
+                                tag === "SPAN 2x"
+                                  ? "var(--accent-indigo)"
+                                  : "var(--accent-cyan)",
+                              border: "1px solid var(--border-accent)",
+                            }}
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <p
                       className="mt-1.5 text-[11px] leading-relaxed"
                       style={{ color: "var(--text-secondary)" }}
@@ -825,8 +857,8 @@ export function RecipePanel({
           </div>
         </div>
 
-        {/* Right Column (5/12): Sticky Highlighted Glass Card with Real-Time FinOps Projection */}
-        <div className="exec-stagger-3 lg:sticky lg:top-20 lg:col-span-5">
+        {/* Right Column (5/12): Sticky FinOps Projection + Batch Queue with History Controls */}
+        <div className="exec-stagger-3 space-y-5 lg:sticky lg:top-6 lg:col-span-5">
           <div className="glass-panel rounded-3xl">
             <div className="top-accent-bar" />
             <div className="space-y-5 p-6">
@@ -1015,6 +1047,141 @@ export function RecipePanel({
                   : "Iniciar Masterizacion"}
               </button>
             </div>
+          </div>
+
+          {/* Right Column Lower Card: Batch Queue & History Cleanup */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2
+                  className="font-display text-sm font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Cola de Lotes ({batches.length})
+                </h2>
+                <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Elimina lotes finalizados o fallidos sin borrar videos originales.
+                </p>
+              </div>
+
+              {batches.some(
+                (b) => !["running", "queued", "resuming"].includes(b.status.toLowerCase())
+              ) && (
+                !confirmClearHistory ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearHistory(true)}
+                    className="btn-expressive h-8 px-2.5 text-[11px]"
+                  >
+                    Limpiar historial de cola
+                  </button>
+                ) : (
+                  <div
+                    className="inline-flex items-center gap-1.5 rounded-xl px-2 py-1"
+                    style={{
+                      background: "var(--accent-indigo-soft-bg)",
+                      border: "1px solid var(--border-accent)",
+                    }}
+                  >
+                    <span className="text-[10px] font-medium" style={{ color: "var(--text-strong)" }}>
+                      Purgar inactivos?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setConfirmClearHistory(false);
+                        await onClearBatchHistory();
+                      }}
+                      className="btn-gemini-shimmer h-6 px-2 text-[10px]"
+                    >
+                      Confirmar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearHistory(false)}
+                      className="btn-expressive h-6 px-2 text-[10px]"
+                    >
+                      No
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
+
+            {batches.length === 0 ? (
+              <div
+                className="rounded-2xl p-4 text-center text-xs"
+                style={{
+                  background: "var(--glass-card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-muted)",
+                }}
+              >
+                Sin lotes en cola ni historial todavia.
+              </div>
+            ) : (
+              <div className="max-h-[260px] space-y-2 overflow-y-auto pr-1">
+                {batches.slice(0, 12).map((b) => {
+                  const isActive = ["running", "queued", "resuming"].includes(
+                    b.status.toLowerCase()
+                  );
+                  return (
+                    <div
+                      key={b.id}
+                      className="glass-card flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="truncate font-display text-xs font-semibold"
+                            style={{ color: "var(--text-strong)" }}
+                          >
+                            {b.name}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold uppercase"
+                            style={{
+                              background: isActive
+                                ? "var(--accent-cyan-soft-bg)"
+                                : "var(--glass-track-bg)",
+                              color: isActive ? "var(--accent-cyan)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {b.status}
+                          </span>
+                        </div>
+                        <div
+                          className="mt-0.5 truncate font-mono-tabular text-[10px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {b.id} · ${b.actual_usd.toFixed(4)} USD · {b.songs.length} pista(s)
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isActive || deletingBatchId === b.id}
+                        title={
+                          isActive
+                            ? "Lote activo: usa Kill-Switch antes de eliminar"
+                            : "Eliminar lote del historial SQLite"
+                        }
+                        onClick={async () => {
+                          setDeletingBatchId(b.id);
+                          try {
+                            await onDeleteBatch(b.id);
+                          } finally {
+                            setDeletingBatchId(null);
+                          }
+                        }}
+                        className="btn-expressive h-7 shrink-0 px-2.5 text-[10px]"
+                      >
+                        {deletingBatchId === b.id ? "..." : "Eliminar lote"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </div>

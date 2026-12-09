@@ -802,3 +802,34 @@ def test_sar_dar_pass_for_rescaled_canvas_and_undeclared_source_sar(tmp_path: Pa
         expected_dar="4:3",
     )
     assert {c.name: c for c in rep_mismatch.checks}["sar_dar"].status == "WARN"
+
+
+def test_clear_cache_during_decode_does_not_restore_stale_webp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    path = tmp_path / "source.mp4"
+    extractor = FrameExtractor(prefetch_radius=0)
+    started = Event()
+    release = Event()
+
+    def decode(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return b"old frame"
+
+    monkeypatch.setattr(extractor, "get_source_meta", lambda _: SimpleNamespace(fps=NTSC_2997))
+    monkeypatch.setattr(extractor, "_decode_single_webp", decode)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(extractor.extract_frame, path, 0)
+        try:
+            assert started.wait(timeout=5)
+            extractor.clear_cache([path])
+        finally:
+            release.set()
+        assert pending.result(timeout=5) == b"old frame"
+    assert extractor.cache_size() == 0
+    extractor.close()

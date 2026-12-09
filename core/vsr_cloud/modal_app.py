@@ -1365,18 +1365,116 @@ class SeedVR2InferenceBackend(Protocol):
     ) -> Tensor: ...
 
 
-def _invoke_comfy_node(node_cls: Any, *args: Any, **kwargs: Any) -> Any:
-    """Invoke a ComfyUI node supporting both v3 ``execute()`` and legacy ``FUNCTION`` APIs."""
-    if hasattr(node_cls, "execute") and callable(node_cls.execute):
-        res = node_cls.execute(*args, **kwargs)
-    else:
+_MISSING = object()
+
+
+def _resolve_comfy_node_callable(node_cls: Any) -> Any:
+    """Resolve executable callable for ComfyUI V3 (``execute``) or legacy (``FUNCTION``) nodes."""
+    if inspect.isclass(node_cls):
+        raw_exec = inspect.getattr_static(node_cls, "execute", _MISSING)
+        if raw_exec is not _MISSING:
+            if isinstance(raw_exec, (classmethod, staticmethod)):
+                return node_cls.execute
+            inst = node_cls()
+            return inst.execute
         inst = node_cls()
         fn_name = getattr(node_cls, "FUNCTION", None) or inst.FUNCTION
-        res = getattr(inst, fn_name)(*args, **kwargs)
-    # ComfyUI NodeOutput exposes .result tuple
-    if hasattr(res, "result"):
+        return getattr(inst, fn_name)
+
+    if hasattr(node_cls, "execute") and callable(node_cls.execute):
+        return node_cls.execute
+    fn_name = node_cls.FUNCTION
+    return getattr(node_cls, fn_name)
+
+
+def _extract_comfy_node_defaults(node_cls: Any) -> dict[str, Any] | None:
+    """Return declared inputs, using _MISSING for inputs without a default."""
+    defaults: dict[str, Any] = {}
+    define_schema = getattr(node_cls, "define_schema", None)
+    if callable(define_schema):
+        for inp in define_schema().inputs:
+            name = getattr(inp, "id", None) or getattr(inp, "name", None)
+            if not name:
+                continue
+            value = getattr(inp, "default", _MISSING)
+            if value is None and not getattr(inp, "optional", False):
+                value = _MISSING
+            options = getattr(inp, "options", None)
+            if value is _MISSING and isinstance(options, (tuple, list)) and options:
+                value = options[0]
+            defaults[name] = value
+        return defaults
+
+    input_types = getattr(node_cls, "INPUT_TYPES", None)
+    if not callable(input_types):
+        return None
+    sections = input_types()
+    for section in ("required", "optional", "hidden"):
+        for name, spec in sections.get(section, {}).items():
+            value = _MISSING
+            if isinstance(spec, (tuple, list)) and spec:
+                if len(spec) > 1 and isinstance(spec[1], dict):
+                    value = spec[1].get("default", _MISSING)
+                if value is _MISSING and isinstance(spec[0], (list, tuple)) and spec[0]:
+                    value = spec[0][0]
+            defaults[name] = value
+    return defaults
+
+
+def _bind_comfy_node_call(
+    node_cls: Any, *args: Any, **kwargs: Any,
+) -> tuple[Any, inspect.BoundArguments]:
+    """Bind explicit parameters and restrict variadic keywords to declared node inputs."""
+    target_fn = _resolve_comfy_node_callable(node_cls)
+    sig = inspect.signature(target_fn)
+    schema = _extract_comfy_node_defaults(node_cls)
+    supplied = sig.bind_partial(*args).arguments
+    variadic = any(p.kind == p.VAR_KEYWORD for p in sig.parameters.values())
+    call_kwargs = {}
+    for name, value in kwargs.items():
+        param = sig.parameters.get(name)
+        explicit = param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+        if name not in supplied and (explicit or (variadic and (schema is None or name in schema))):
+            call_kwargs[name] = value
+
+    pos_args = list(args)
+    for name, param in sig.parameters.items():
+        if param.kind == param.POSITIONAL_ONLY and name not in supplied:
+            value = kwargs.get(name, (schema or {}).get(name, _MISSING))
+            if value is _MISSING:
+                if param.default is param.empty:
+                    break
+                value = param.default
+            pos_args.append(value)
+            call_kwargs.pop(name, None)
+    for name, value in (schema or {}).items():
+        if value is _MISSING or name in supplied or name in call_kwargs:
+            continue
+        param = sig.parameters.get(name)
+        if (param is None and variadic) or (
+            param is not None and param.default is param.empty
+            and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+        ):
+            call_kwargs[name] = value
+    return target_fn, sig.bind(*pos_args, **call_kwargs)
+
+
+def _unpack_comfy_node_output(res: Any) -> Any:
+    """Unpack ComfyUI V3 ``NodeOutput.args`` / ``.result`` or legacy tuple returns."""
+    if hasattr(res, "args") and isinstance(res.args, tuple) and not isinstance(res, BaseException):
+        res = res.args
+    elif hasattr(res, "result"):
         res = res.result
-    return res[0] if isinstance(res, tuple) else res
+    if isinstance(res, tuple):
+        return res[0] if len(res) == 1 else res
+    return res
+
+
+def _invoke_comfy_node(node_cls: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke a ComfyUI node with real signature introspection, schema defaults, and output unpacking."""
+    target_fn, bound = _bind_comfy_node_call(node_cls, *args, **kwargs)
+    res = target_fn(*bound.args, **bound.kwargs)
+    return _unpack_comfy_node_output(res)
 
 
 class ComfySeedVR2Session:
@@ -1479,10 +1577,22 @@ class ComfySeedVR2Session:
                 return fn()
 
     def preprocess(self, resized_padded_fp16: Tensor) -> Tensor:
+        import torch
+
         node = self.node_mappings.get("SeedVR2Preprocess")
+        tensor_fp32 = resized_padded_fp16.to(dtype=torch.float32)
         if node is None:
-            return resized_padded_fp16
-        return _invoke_comfy_node(node, images=resized_padded_fp16)
+            return tensor_fp32
+        out = _invoke_comfy_node(
+            node,
+            resized_images=tensor_fp32,
+            images=tensor_fp32,
+            image=tensor_fp32,
+        )
+        del tensor_fp32
+        if isinstance(out, tuple):
+            out = out[0]
+        return out
 
     def vae_encode_tiled(
         self,
@@ -1494,8 +1604,8 @@ class ComfySeedVR2Session:
     ) -> Tensor:
         tile_h = tiles[0].height
         tile_w = tiles[0].width
-        ov_h = max(16, (tile_h * 2 - int(preprocessed.shape[1])) if len(tiles) == 4 else 80)
-        ov_w = max(16, (tile_w * 2 - int(preprocessed.shape[2])) if len(tiles) == 4 else 112)
+        ov_h = max(16, (tile_h * 2 - int(preprocessed.shape[-3])) if len(tiles) == 4 else 80)
+        ov_w = max(16, (tile_w * 2 - int(preprocessed.shape[-2])) if len(tiles) == 4 else 112)
         node = self.node_mappings["VAEEncodeTiled"]
 
         def _call() -> Tensor:
@@ -1508,6 +1618,8 @@ class ComfySeedVR2Session:
                 temporal_size=64,
                 temporal_overlap=8,
             )
+            if isinstance(out, tuple):
+                out = out[0]
             return out["samples"] if isinstance(out, dict) else out
 
         return self._run_vae_with_oom_fallback(_call, fp16_conv=fp16_conv, max_slice=max_slice)
@@ -1515,9 +1627,20 @@ class ComfySeedVR2Session:
     def dit_sample_window(self, latent_window: Tensor, *, seed: int) -> Tensor:
         cond_node = self.node_mappings["SeedVR2Conditioning"]
         sampler_node = self.node_mappings["KSampler"]
-        cond = _invoke_comfy_node(cond_node, latent={"samples": latent_window})
-        positive = cond[0] if isinstance(cond, (list, tuple)) else cond
-        negative = cond[1] if isinstance(cond, (list, tuple)) and len(cond) > 1 else positive
+        lat_dict = {"samples": latent_window}
+        cond = _invoke_comfy_node(
+            cond_node,
+            model=self.dit,
+            vae_conditioning=lat_dict,
+            latent=lat_dict,
+            samples=lat_dict,
+        )
+        if isinstance(cond, tuple) and len(cond) >= 2:
+            positive, negative = cond[0], cond[1]
+        elif isinstance(cond, tuple) and len(cond) == 1:
+            positive = negative = cond[0]
+        else:
+            positive = negative = cond
         sampled = _invoke_comfy_node(
             sampler_node,
             model=self.dit,
@@ -1528,9 +1651,11 @@ class ComfySeedVR2Session:
             scheduler="simple",
             positive=positive,
             negative=negative,
-            latent_image={"samples": latent_window},
+            latent_image=lat_dict,
             denoise=1.0,
         )
+        if isinstance(sampled, tuple):
+            sampled = sampled[0]
         return sampled["samples"] if isinstance(sampled, dict) else sampled
 
     def vae_decode_tiled(
@@ -1546,7 +1671,7 @@ class ComfySeedVR2Session:
         node = self.node_mappings["VAEDecodeTiled"]
 
         def _call() -> Tensor:
-            return _invoke_comfy_node(
+            out = _invoke_comfy_node(
                 node,
                 samples={"samples": latents},
                 vae=self.vae,
@@ -1555,6 +1680,9 @@ class ComfySeedVR2Session:
                 temporal_size=64,
                 temporal_overlap=8,
             )
+            if isinstance(out, tuple):
+                out = out[0]
+            return out
 
         return self._run_vae_with_oom_fallback(_call, fp16_conv=fp16_conv, max_slice=max_slice)
 
@@ -1838,11 +1966,32 @@ def filter_comfy_requirements(
 
 
 def build_comfy_import_smoke_script(comfy_dir: str = COMFYUI_DIR) -> str:
-    """Build real Python import verification script executed during ``gpu_image`` build."""
-    return f"comfy_dir = {comfy_dir!r}\n" + dedent("""
+    """Build real Python import + 7-node signature + CPU SeedVR2Preprocess verification script."""
+    embedded_helpers = "\n\n".join(
+        inspect.getsource(fn)
+        for fn in (
+            _resolve_comfy_node_callable,
+            _extract_comfy_node_defaults,
+            _bind_comfy_node_call,
+            _unpack_comfy_node_output,
+            _invoke_comfy_node,
+        )
+    )
+    return (
+        "from __future__ import annotations\n"
+        f"comfy_dir = {comfy_dir!r}\n"
+        + dedent("""
+        import inspect
         import shutil
         import sys
+        from typing import Any
 
+        _MISSING = object()
+        """)
+        + "\n"
+        + embedded_helpers
+        + "\n"
+        + dedent("""
         sys.path.insert(0, comfy_dir)
         sys.argv = ['main.py', '--cpu']
         import comfy.options
@@ -1867,8 +2016,62 @@ def build_comfy_import_smoke_script(comfy_dir: str = COMFYUI_DIR) -> str:
             assert hasattr(seedvr_nodes, sym), f'Missing comfy_extras.nodes_seedvr.{sym}'
         assert shutil.which('ffmpeg'), 'Missing ffmpeg in PATH'
         assert shutil.which('ffprobe'), 'Missing ffprobe in PATH'
+
+        # Print real signatures for SeedVR2 V3 nodes in build log
+        pre_fn = _resolve_comfy_node_callable(seedvr_nodes.SeedVR2Preprocess)
+        cond_fn = _resolve_comfy_node_callable(seedvr_nodes.SeedVR2Conditioning)
+        print('BUILD_SIG SeedVR2Preprocess.execute:', inspect.signature(pre_fn))
+        print('BUILD_SIG SeedVR2Conditioning.execute:', inspect.signature(cond_fn))
+
+        # Bind-verify all 7 nodes with exact ComfySeedVR2Session parameter names ($0.00 GPU gate)
+        dummy_img = torch.zeros((5, 64, 64, 3), dtype=torch.float32)
+        dummy_lat = {'samples': torch.zeros((1, 16, 2, 8, 8), dtype=torch.float32)}
+        node_bind_checks = [
+            ('VAELoader', nodes.VAELoader, {'vae_name': 'seedvr2_ema_vae_fp16.safetensors'}),
+            ('UNETLoader', nodes.UNETLoader, {'unet_name': 'seedvr2_3b_mxfp8.safetensors', 'weight_dtype': 'default'}),
+            ('SeedVR2Preprocess', seedvr_nodes.SeedVR2Preprocess, {
+                'resized_images': dummy_img, 'images': dummy_img, 'image': dummy_img,
+            }),
+            ('VAEEncodeTiled', nodes.VAEEncodeTiled, {
+                'pixels': dummy_img, 'vae': object(), 'tile_size': 960, 'overlap': 112,
+                'temporal_size': 64, 'temporal_overlap': 8,
+            }),
+            ('SeedVR2Conditioning', seedvr_nodes.SeedVR2Conditioning, {
+                'model': object(), 'vae_conditioning': dummy_lat, 'latent': dummy_lat, 'samples': dummy_lat,
+            }),
+            ('KSampler', nodes.KSampler, {
+                'model': object(), 'seed': 42, 'steps': 1, 'cfg': 1.0,
+                'sampler_name': 'euler', 'scheduler': 'simple',
+                'positive': [], 'negative': [], 'latent_image': dummy_lat, 'denoise': 1.0,
+            }),
+            ('VAEDecodeTiled', nodes.VAEDecodeTiled, {
+                'samples': dummy_lat, 'vae': object(), 'tile_size': 960, 'overlap': 112,
+                'temporal_size': 64, 'temporal_overlap': 8,
+            }),
+        ]
+        for label, node_cls, call_kwargs in node_bind_checks:
+            fn, bound = _bind_comfy_node_call(node_cls, **call_kwargs)
+            inspect.signature(fn).bind(*bound.args, **bound.kwargs)
+            print(f'BUILD_BIND_OK {label}: {sorted(bound.arguments.keys())}')
+
+        # Real CPU execution check on SeedVR2Preprocess with (5, 64, 64, 3) FP32 tensor
+        pre_out = _invoke_comfy_node(
+            seedvr_nodes.SeedVR2Preprocess,
+            resized_images=dummy_img,
+            images=dummy_img,
+            image=dummy_img,
+        )
+        if isinstance(pre_out, tuple):
+            pre_out = pre_out[0]
+        assert isinstance(pre_out, torch.Tensor), f'Expected Tensor from SeedVR2Preprocess, got {type(pre_out)}'
+        assert pre_out.device.type == "cpu" and pre_out.dtype == torch.float32
+        assert tuple(pre_out.shape) == (1, 5, 64, 64, 3), (
+            f'Unexpected SeedVR2Preprocess output shape: {tuple(pre_out.shape)}'
+        )
+        print('BUILD_CPU_PREPROCESS_OK', tuple(pre_out.shape), pre_out.dtype)
         print('BUILD_IMPORT_SMOKE_OK', torch.__version__, torch.version.cuda)
         """)
+    )
 
 
 def _build_blackwell_image(lock: VersionsLock) -> modal.Image:

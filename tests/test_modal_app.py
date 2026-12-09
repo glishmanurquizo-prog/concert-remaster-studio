@@ -590,6 +590,11 @@ einops>=0.8.0
         "KSampler",
         "SeedVR2Preprocess",
         "SeedVR2Conditioning",
+        "BUILD_SIG SeedVR2Preprocess.execute:",
+        "BUILD_SIG SeedVR2Conditioning.execute:",
+        "inspect.signature(fn).bind(*bound.args, **bound.kwargs)",
+        "torch.zeros((5, 64, 64, 3), dtype=torch.float32)",
+        "BUILD_CPU_PREPROCESS_OK",
         "ffmpeg",
         "ffprobe",
     ):
@@ -601,3 +606,147 @@ einops>=0.8.0
     assert builder_src.index("build_comfy_import_smoke_script") < builder_src.index(
         "_attach_core_and_lockfile"
     )
+
+
+def test_invoke_comfy_node_introspects_signatures_defaults_and_node_output() -> None:
+    """_invoke_comfy_node must bind V3 classmethod/staticmethod & legacy FUNCTION nodes without TypeError."""
+
+    class FakeNodeOutput:
+        def __init__(self, *args: object) -> None:
+            self.args = args
+
+    class FakeSeedVR2PreprocessV3:
+        seen_dtype: torch.dtype | None = None
+        seen_pad: int | None = None
+
+        @classmethod
+        def define_schema(cls) -> SimpleNamespace:
+            return SimpleNamespace(
+                inputs=[
+                    SimpleNamespace(id="image", default=None, optional=False),
+                    SimpleNamespace(id="pad_mult", default=16, optional=False),
+                ]
+            )
+
+        @classmethod
+        def execute(cls, image: torch.Tensor, pad_mult: int) -> FakeNodeOutput:
+            # Strictly rejects images= or resized_images= via signature
+            cls.seen_dtype = image.dtype
+            cls.seen_pad = pad_mult
+            return FakeNodeOutput(image.clamp(0.0, 1.0))
+
+    class FakeSeedVR2ConditioningV3:
+        seen_model: object = None
+        seen_lat: dict[str, torch.Tensor] | None = None
+
+        @classmethod
+        def execute(
+            cls, model: object, vae_conditioning: dict[str, torch.Tensor]
+        ) -> FakeNodeOutput:
+            cls.seen_model = model
+            cls.seen_lat = vae_conditioning
+            return FakeNodeOutput([["pos", vae_conditioning]], [["neg", vae_conditioning]])
+
+    class FakeLegacyKSampler:
+        FUNCTION = "sample"
+
+        @classmethod
+        def INPUT_TYPES(cls) -> dict[str, dict[str, tuple[object, ...]]]:
+            return {
+                "required": {
+                    "model": ("MODEL",),
+                    "seed": ("INT", {"default": 0}),
+                    "steps": ("INT", {"default": 1}),
+                    "cfg": ("FLOAT", {"default": 1.0}),
+                    "sampler_name": (["euler", "dpmpp_2m"],),
+                    "scheduler": (["simple", "normal"],),
+                    "positive": ("CONDITIONING",),
+                    "negative": ("CONDITIONING",),
+                    "latent_image": ("LATENT",),
+                    "denoise": ("FLOAT", {"default": 1.0}),
+                }
+            }
+
+        def sample(
+            self,
+            model: object,
+            seed: int,
+            steps: int,
+            cfg: float,
+            sampler_name: str,
+            scheduler: str,
+            positive: list[object],
+            negative: list[object],
+            latent_image: dict[str, torch.Tensor],
+            denoise: float,
+        ) -> tuple[dict[str, torch.Tensor]]:
+            assert positive[0][0] == "pos"
+            assert negative[0][0] == "neg"
+            assert steps == 1 and cfg == 1.0 and sampler_name == "euler"
+            return ({"samples": latent_image["samples"] + 1.0},)
+
+    class FakeStaticNode:
+        @staticmethod
+        def execute(resized_images: torch.Tensor) -> FakeNodeOutput:
+            return FakeNodeOutput(resized_images * 2.0)
+
+    class FakeKwargsNode:
+        @classmethod
+        def execute(cls, **kwargs: object) -> FakeNodeOutput:
+            return FakeNodeOutput(kwargs)
+
+    # 1. Direct _invoke_comfy_node against V3 classmethod rejecting 'images='
+    t_fp32 = torch.full((5, 64, 64, 3), 0.5, dtype=torch.float32)
+    pre_res = modal_app._invoke_comfy_node(
+        FakeSeedVR2PreprocessV3,
+        resized_images=t_fp32,
+        images=t_fp32,
+        image=t_fp32,
+    )
+    assert isinstance(pre_res, torch.Tensor)
+    assert FakeSeedVR2PreprocessV3.seen_pad == 16
+    assert torch.allclose(pre_res, t_fp32)
+
+    # 2. Staticmethod & **kwargs nodes
+    st_res = modal_app._invoke_comfy_node(
+        FakeStaticNode, resized_images=t_fp32, images=t_fp32, image=t_fp32
+    )
+    assert torch.allclose(st_res, t_fp32 * 2.0)
+    kw_res = modal_app._invoke_comfy_node(FakeKwargsNode, custom_a=1, custom_b=2)
+    assert kw_res == {"custom_a": 1, "custom_b": 2}
+
+    class SchemaKwargsNode(FakeKwargsNode):
+        @classmethod
+        def define_schema(cls) -> SimpleNamespace:
+            return SimpleNamespace(inputs=[SimpleNamespace(id="resized_images")])
+
+    class LegacyKwargsNode(FakeKwargsNode):
+        @classmethod
+        def INPUT_TYPES(cls) -> dict:
+            return {"required": {"resized_images": ("IMAGE",)}}
+
+    for node in (SchemaKwargsNode, LegacyKwargsNode):
+        assert modal_app._invoke_comfy_node(node, resized_images=1, images=2) == {"resized_images": 1}
+
+    # 3. End-to-end ComfySeedVR2Session.preprocess (FP16 -> FP32) and dit_sample_window
+    session = modal_app.ComfySeedVR2Session()
+    fake_dit = object()
+    session.dit = fake_dit
+    session.node_mappings = {
+        "SeedVR2Preprocess": FakeSeedVR2PreprocessV3,
+        "SeedVR2Conditioning": FakeSeedVR2ConditioningV3,
+        "KSampler": FakeLegacyKSampler,
+    }
+
+    t_fp16 = torch.full((5, 64, 64, 3), 0.25, dtype=torch.float16)
+    out_pre = session.preprocess(t_fp16)
+    assert isinstance(out_pre, torch.Tensor)
+    assert FakeSeedVR2PreprocessV3.seen_dtype == torch.float32
+    assert out_pre.dtype == torch.float32
+
+    lat = torch.zeros((1, 16, 2, 8, 8), dtype=torch.float32)
+    out_lat = session.dit_sample_window(lat, seed=42)
+    assert FakeSeedVR2ConditioningV3.seen_model is fake_dit
+    assert FakeSeedVR2ConditioningV3.seen_lat is not None
+    assert torch.equal(FakeSeedVR2ConditioningV3.seen_lat["samples"], lat)
+    assert torch.allclose(out_lat, lat + 1.0)

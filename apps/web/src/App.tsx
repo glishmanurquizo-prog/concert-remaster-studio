@@ -373,6 +373,17 @@ export function App() {
     pushToast("Reconciliacion completada", `Lote ${batchId} sincronizado con Modal.`);
   };
 
+  const handleRetryBatch = async (batchId: string) => {
+    await apiRequest(`/api/batches/${encodeURIComponent(batchId)}/retry`, {
+      method: "POST",
+    });
+    await refreshAll();
+    pushToast(
+      "Lote relanzado",
+      `Reintentando ${batchId} reutilizando SSD local y Volume v2.`
+    );
+  };
+
   const handleRevealPath = async (localPath: string) => {
     try {
       await apiRequest("/api/fs/reveal", {
@@ -491,6 +502,7 @@ export function App() {
                 logs={logs}
                 killSwitchFrozen={isFrozen}
                 onResumeBatch={handleResumeBatch}
+                onRetryBatch={handleRetryBatch}
                 onRevealPath={handleRevealPath}
               />
             )}

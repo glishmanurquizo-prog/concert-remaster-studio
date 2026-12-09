@@ -231,7 +231,8 @@ class StudioDatabase:
                     for row in conn.execute(
                         """
                         SELECT DISTINCT modal_call_id FROM segments
-                        WHERE modal_call_id IS NOT NULL AND status IN ('queued', 'running', 'cancelled')
+                        WHERE modal_call_id IS NOT NULL
+                          AND status IN ('queued', 'running', 'cancelled', 'cancel_pending')
                         """
                     )
                 ]

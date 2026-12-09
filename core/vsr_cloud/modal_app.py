@@ -39,6 +39,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from textwrap import dedent
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import modal
@@ -1408,12 +1409,14 @@ class ComfySeedVR2Session:
         sys.argv = list(COMFYUI_CLI_ARGS)
         Path("/tmp/comfy_temp").mkdir(parents=True, exist_ok=True)
 
-        import comfy.ldm.seedvr.vae as seedvr_vae_mod  # type: ignore[import-not-found]
-        import comfy.model_management as mm  # type: ignore[import-not-found]
         import comfy.options as comfy_options  # type: ignore[import-not-found]
-        import nodes  # type: ignore[import-not-found]
 
         comfy_options.enable_args_parsing()
+
+        import comfy.ldm.seedvr.vae as seedvr_vae_mod  # type: ignore[import-not-found]
+        import comfy.model_management as mm  # type: ignore[import-not-found]
+        import comfy_extras.nodes_seedvr as nodes_seedvr  # type: ignore[import-not-found]
+        import nodes  # type: ignore[import-not-found]
         init_extra = getattr(nodes, "init_builtin_extra_nodes", None)
         if callable(init_extra):
             res = init_extra()
@@ -1423,6 +1426,9 @@ class ComfySeedVR2Session:
         self.mm = mm
         self.vae_mod = seedvr_vae_mod
         self.node_mappings = dict(nodes.NODE_CLASS_MAPPINGS)
+        for node_name in ("SeedVR2Preprocess", "SeedVR2Conditioning"):
+            if node_name not in self.node_mappings and hasattr(nodes_seedvr, node_name):
+                self.node_mappings[node_name] = getattr(nodes_seedvr, node_name)
 
         vae_filename = str(self.lock.models["vae"]["filename"])
         dit_filename = str(self.lock.models["dit"]["filename"])
@@ -1745,7 +1751,7 @@ _LOCK = load_versions_lock()
 
 app = modal.App(APP_NAME)
 cache_vol = modal.Volume.from_name(CACHE_VOL_NAME, create_if_missing=True)
-work_vol = modal.Volume.from_name(WORK_VOL_NAME, create_if_missing=True)
+work_vol = modal.Volume.from_name(WORK_VOL_NAME, create_if_missing=True, version=2)
 
 
 def _attach_core_and_lockfile(image: modal.Image, lock_source: Path) -> modal.Image:
@@ -1789,8 +1795,84 @@ def _build_nvenc_fallback_image(lock: VersionsLock) -> modal.Image:
     return _attach_core_and_lockfile(base, lock_source)
 
 
+COMFY_EXCLUDED_REQUIREMENTS: frozenset[str] = frozenset(
+    {"torch", "torchvision", "torchaudio", "xformers", "sageattention"}
+)
+
+
+def filter_comfy_requirements(
+    req_text: str,
+    comfy_kitchen_spec: str = "comfy-kitchen[cublas]>=0.2.42",
+) -> list[str]:
+    """Filter ``/opt/comfy/requirements.txt`` preserving cu130 torch and enforcing cublas extras."""
+    import re
+
+    filtered: list[str] = []
+    has_comfy_kitchen = False
+    for raw_line in req_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        pkg_match = re.match(r"^([A-Za-z0-9_.-]+)", line)
+        if not pkg_match:
+            filtered.append(line)
+            continue
+        pkg_norm = pkg_match.group(1).lower().replace("_", "-")
+        if pkg_norm in COMFY_EXCLUDED_REQUIREMENTS:
+            continue
+        if pkg_norm == "comfy-kitchen":
+            has_comfy_kitchen = True
+            if "[" not in line.split("=", 1)[0].split(">", 1)[0].split("<", 1)[0]:
+                line = re.sub(
+                    r"^comfy[-_]kitchen",
+                    "comfy-kitchen[cublas]",
+                    line,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+        filtered.append(line)
+
+    if not has_comfy_kitchen:
+        filtered.append(comfy_kitchen_spec)
+    return filtered
+
+
+def build_comfy_import_smoke_script(comfy_dir: str = COMFYUI_DIR) -> str:
+    """Build real Python import verification script executed during ``gpu_image`` build."""
+    return f"comfy_dir = {comfy_dir!r}\n" + dedent("""
+        import shutil
+        import sys
+
+        sys.path.insert(0, comfy_dir)
+        sys.argv = ['main.py', '--cpu']
+        import comfy.options
+        comfy.options.enable_args_parsing()
+
+        import torch, comfy_kitchen, comfy_aimdo.host_buffer, psutil, numpy, einops, scipy, safetensors
+        assert torch.version.cuda and torch.version.cuda.startswith('13.'), (
+            f'Expected CUDA 13.x torch, got {torch.version.cuda}'
+        )
+        import comfy.cli_args, comfy.model_management, comfy.ldm.seedvr.constants
+        import comfy.ldm.seedvr.vae as vae_mod
+        import nodes
+        import comfy_extras.nodes_seedvr as seedvr_nodes
+
+        assert comfy.cli_args.args.cpu
+        for sym in ('_fp16_accumulate_wanted', '_offload_caches_for',
+                    'SEEDVR2_MAX_SLICE_LATENTS', 'SEEDVR2_VAE_CACHE_QUANT_BYTES', 'tiled_vae'):
+            assert hasattr(vae_mod, sym), f'Missing comfy.ldm.seedvr.vae.{sym}'
+        for sym in ('VAELoader', 'UNETLoader', 'VAEEncodeTiled', 'VAEDecodeTiled', 'KSampler'):
+            assert hasattr(nodes, sym), f'Missing nodes.{sym}'
+        for sym in ('SeedVR2Preprocess', 'SeedVR2Conditioning'):
+            assert hasattr(seedvr_nodes, sym), f'Missing comfy_extras.nodes_seedvr.{sym}'
+        assert shutil.which('ffmpeg'), 'Missing ffmpeg in PATH'
+        assert shutil.which('ffprobe'), 'Missing ffprobe in PATH'
+        print('BUILD_IMPORT_SMOKE_OK', torch.__version__, torch.version.cuda)
+        """)
+
+
 def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
-    """Build Modal GPU container image pinned to exact ComfyUI SHA + PyTorch cu130 + AST check."""
+    """Build Modal GPU container image pinned to exact ComfyUI SHA + filtered reqs + import gate."""
     lock_source = resolve_versions_lock_path()
     sha = lock.comfyui.commit_sha
     vae_rel = lock.comfyui.vae_module_relpath
@@ -1806,6 +1888,16 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
         f"assert not missing, f\"Missing VAE AST symbols: {{missing}}\"; "
         f"print(\"AST_SMOKE_OK\", req)"
     )
+    upstream_requirements = f"{COMFYUI_DIR}/requirements.txt"
+    filter_reqs_script = (
+        "from pathlib import Path\n"
+        f"COMFY_EXCLUDED_REQUIREMENTS = {tuple(sorted(COMFY_EXCLUDED_REQUIREMENTS))!r}\n"
+        + inspect.getsource(filter_comfy_requirements)
+        + f"src = Path({upstream_requirements!r}).read_text(encoding='utf-8')\n"
+        f"out = filter_comfy_requirements(src, {lock.runtime.comfy_kitchen_spec!r})\n"
+        "Path('/tmp/comfy_reqs.txt').write_text('\\n'.join(out) + '\\n', encoding='utf-8')\n"
+    )
+    import_smoke_script = build_comfy_import_smoke_script(COMFYUI_DIR)
 
     base = (
         modal.Image.debian_slim(python_version=lock.runtime.python_version)
@@ -1814,38 +1906,18 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
         .pip_install(
             "torch",
             "torchvision",
-            extra_index_url=lock.runtime.pytorch_index_url,
-        )
-        .pip_install(
-            lock.runtime.comfy_kitchen_spec,
-            "psutil>=6.0.0",
-            "pydantic>=2.10.0",
-            "numpy>=2.1.0",
-            "safetensors>=0.5.0",
-            "huggingface_hub>=0.29.0",
-            "einops>=0.8.0",
-            "transformers>=4.49.0",
-            "tokenizers>=0.21.0",
-            "sentencepiece>=0.2.0",
-            "scipy>=1.14.0",
-            "tqdm>=4.66.0",
-            "kornia>=0.7.3",
-            "spandrel>=0.4.0",
-            "soundfile>=0.12.1",
-            "av>=14.0.0",
-            "pyyaml>=6.0.2",
-            "aiohttp>=3.11.0",
-            "yarl>=1.18.0",
-            "pillow>=11.0.0",
-            "alembic>=1.14.0",
-            "sqlalchemy>=2.0.36",
+            index_url=lock.runtime.pytorch_index_url,
         )
         .run_commands(
             f"git init {COMFYUI_DIR}",
             f"cd {COMFYUI_DIR} && git remote add origin {shlex.quote(lock.comfyui.repo)}",
             f"cd {COMFYUI_DIR} && git fetch --depth 1 origin {shlex.quote(sha)} && git checkout FETCH_HEAD",
             f"cd {COMFYUI_DIR} && test \"$(git rev-parse HEAD)\" = \"{sha}\"",
+            f"python3 -c {shlex.quote(f'exec({filter_reqs_script!r})')}",
+            "pip install --no-cache-dir -r /tmp/comfy_reqs.txt",
+            "pip install --no-cache-dir huggingface_hub safetensors einops scipy psutil pydantic numpy",
             f"python3 -c {shlex.quote(ast_check_script)}",
+            f"python3 -c {shlex.quote(f'exec({import_smoke_script!r})')}",
         )
     )
     return _attach_core_and_lockfile(base, lock_source)

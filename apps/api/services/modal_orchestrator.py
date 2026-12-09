@@ -17,10 +17,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import modal
@@ -104,6 +105,7 @@ class ModalOrchestrator:
         call_result_cb: Callable[[str], dict[str, Any]] | None = None,
         log_stream_cb: Callable[[str], AsyncIterator[str]] | None = None,
         verify_mp4_cb: Callable[[Path], int] | None = None,
+        volume_listdir_cb: Callable[[str], list[tuple[str, int]]] | None = None,
         watch_poll_interval_s: float = 3.0,
         auto_watch: bool = True,
     ) -> None:
@@ -122,6 +124,8 @@ class ModalOrchestrator:
         self._call_result_cb = call_result_cb
         self._log_stream_cb = log_stream_cb
         self._verify_mp4_cb = verify_mp4_cb
+        self._volume_listdir_cb = volume_listdir_cb
+        self._volume_upload_lock = threading.Lock()
         self._watch_poll_interval_s = max(0.01, float(watch_poll_interval_s))
         self._auto_watch = auto_watch
         self._batch_watchers: dict[str, asyncio.Task[None]] = {}
@@ -474,7 +478,7 @@ class ModalOrchestrator:
                 )
             except Exception as exc:
                 safe_err = redact_secrets(f"El despacho Modal no pudo completarse: {exc}")
-                self._mark_batch_failed(batch_id, safe_err)
+                await self._fail_batch(batch_id, safe_err)
                 await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
                 return 502, {
                     "detail": "El despacho Modal no pudo completarse.",
@@ -517,6 +521,38 @@ class ModalOrchestrator:
             return Path(str(asset["staged_local_path"]))
         return Path(str(asset["file_path"]))
 
+    def _volume_has_identical_file(
+        self,
+        remote_relpath: str,
+        expected_size: int,
+        *,
+        client: modal.Client | None = None,
+    ) -> bool:
+        """Check via ``vol.listdir`` whether ``remote_relpath`` already exists with exact byte size."""
+        norm_rel = remote_relpath.strip("/")
+        parent = PurePosixPath(norm_rel).parent.as_posix()
+        target_name = PurePosixPath(norm_rel).name
+        if parent in (".", ""):
+            parent = "/"
+
+        try:
+            if self._volume_listdir_cb is not None:
+                return any(
+                    size == expected_size and path.strip("/") in {norm_rel, target_name}
+                    for path, size in self._volume_listdir_cb(parent)
+                )
+            if client is not None or self._upload_file_cb is None:
+                vol = modal.Volume.from_name(WORK_VOL_NAME, client=client, version=2)
+                return any(
+                    item.type == modal.volume.FileEntryType.FILE
+                    and item.size == expected_size
+                    and item.path.strip("/") in {norm_rel, target_name}
+                    for item in vol.listdir(norm_rel)
+                )
+        except (FileNotFoundError, modal.exception.NotFoundError):
+            return False
+        return False
+
     def _upload_local_video_to_volume(
         self,
         local_path: Path,
@@ -524,16 +560,30 @@ class ModalOrchestrator:
         *,
         client: modal.Client | None = None,
     ) -> str:
-        """Upload a real local video file into Modal Volume v2 (zero ``.pt`` intermediates)."""
+        """Upload a real local video into Modal Volume v2, skipping if identical file exists."""
         if not local_path.is_file():
             raise FileNotFoundError(f"Video local no encontrado para subir a Modal: {local_path}")
-        if self._upload_file_cb is not None:
-            self._upload_file_cb(local_path, remote_relpath)
-            return remote_relpath
 
-        vol = modal.Volume.from_name(WORK_VOL_NAME, client=client)
-        with vol.batch_upload(force=True) as batch:
-            batch.put_file(str(local_path), remote_relpath)
+        with self._volume_upload_lock:
+            local_size = local_path.stat().st_size
+            if not self._volume_has_identical_file(remote_relpath, local_size, client=client):
+                if self._upload_file_cb is not None:
+                    self._upload_file_cb(local_path, remote_relpath)
+                else:
+                    vol = modal.Volume.from_name(WORK_VOL_NAME, client=client, version=2)
+                    with vol.batch_upload(force=True) as batch:
+                        batch.put_file(str(local_path), remote_relpath)
+                return remote_relpath
+
+        self.db.append_event(
+            "log.line",
+            {
+                "tag": "STAGE-1",
+                "level": "INFO",
+                "message": f"[STAGE-1] Video ya presente en Volume v2, omitiendo subida ({remote_relpath}).",
+            },
+            tag="STAGE-1",
+        )
         return remote_relpath
 
     def download_remote_file_atomic(
@@ -600,9 +650,7 @@ class ModalOrchestrator:
         now = utc_now_iso()
         canary = preset_mode == "canary_129f"
         injected = self._spawn_canary_cb if canary else self._spawn_segment_cb
-        need_client = (injected is None) or (
-            bool(assets) and self._upload_file_cb is None and injected is None
-        )
+        need_client = injected is None
         client_context = self.vault.modal_client() if need_client else contextlib.nullcontext()
 
         with client_context as client:
@@ -612,9 +660,11 @@ class ModalOrchestrator:
                 src_path = self._resolve_asset_local_path(src)
                 stem = src_path.stem or "canary_129f"
                 safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in stem)
-                remote_input = f"canary/{safe_stem}/input/{src_path.name}"
+                remote_input = f"canary/{safe_stem}/input/{src['id']}/{src_path.name}"
                 if src_path.is_file():
                     self._upload_local_video_to_volume(src_path, remote_input, client=client)
+                elif injected is None:
+                    raise FileNotFoundError("No se encontro el video local del canario.")
                 canary_kwargs = {
                     "input_relpath": remote_input,
                     "stem": safe_stem,
@@ -626,12 +676,14 @@ class ModalOrchestrator:
                     "dar": str(src.get("dar") or ""),
                 }
             elif (not canary) and assets:
-                # Upload real video file(s) using staged_local_path when GDRIVE_RCLONE
+                # Preserve each asset's identity even if two source filenames are identical.
                 for src in assets:
                     src_path = self._resolve_asset_local_path(src)
                     if not src_path.is_file():
+                        if injected is None:
+                            raise FileNotFoundError("No se encontro el video local del lote.")
                         continue
-                    remote_input = f"{batch_id}/inputs/{src_path.name}"
+                    remote_input = f"inputs/{src['id']}/{src_path.name}"
                     self._upload_local_video_to_volume(src_path, remote_input, client=client)
                     total_frames = max(1, int(src.get("total_frames") or 600))
                     fps_num = int(src.get("fps_num") or 30000)
@@ -656,6 +708,16 @@ class ModalOrchestrator:
                 # Commit each ID before a subsequent spawn can fail or the queue can freeze.
                 with self.db.write_tx() as conn:
                     if self.db.is_kill_switch_frozen(conn):
+                        return spawned
+                    eligible = conn.execute(
+                        """
+                        SELECT 1 FROM segments s JOIN batches b ON b.id = s.batch_id
+                        WHERE s.id = ? AND s.batch_id = ? AND s.status = 'queued'
+                          AND s.modal_call_id IS NULL AND b.status IN ('queued', 'running')
+                        """,
+                        (seg_id, batch_id),
+                    ).fetchone()
+                    if eligible is None:
                         return spawned
                     if canary:
                         call_id = self._invoke_canary_spawn(
@@ -696,19 +758,28 @@ class ModalOrchestrator:
                     spawned.append(call_id)
         return spawned
 
-    def _mark_batch_failed(self, batch_id: str, error_message: str) -> None:
+    async def _fail_batch(
+        self, batch_id: str, error_message: str, *, terminal_call_id: str | None = None
+    ) -> None:
         safe_err = redact_secrets(error_message)
         self._batch_phases[batch_id] = "FAILED"
         self._batch_errors[batch_id] = safe_err
         now = utc_now_iso()
         with self.db.write_tx() as conn:
+            if self.db.is_kill_switch_frozen(conn):
+                return
             conn.execute(
                 """
                 UPDATE segments
-                SET status = 'failed', finished_at = ?, error_message = ?
+                SET status = CASE
+                        WHEN modal_call_id = ? THEN 'failed'
+                        WHEN modal_call_id IS NOT NULL THEN 'cancel_pending'
+                        ELSE 'cancelled'
+                    END,
+                    finished_at = ?, error_message = ?
                 WHERE batch_id = ? AND status IN ('queued', 'running')
                 """,
-                (now, safe_err, batch_id),
+                (terminal_call_id, now, safe_err, batch_id),
             )
             conn.execute(
                 """
@@ -726,6 +797,7 @@ class ModalOrchestrator:
                 """,
                 (now, batch_id),
             )
+        await self._settle_batch_cancellations(batch_id)
 
     def _poll_call_result_nonblocking(self, call_id: str) -> dict[str, Any]:
         """Poll a single ``modal_call_id`` with ``timeout=0``, always closing ``modal.Client``."""
@@ -875,7 +947,9 @@ class ModalOrchestrator:
                         raise
                     except Exception as exc:
                         safe_err = redact_secrets(f"Fallo remoto en Modal ({cid}): {exc}")
-                        self._mark_batch_failed(batch_id, safe_err)
+                        # An SDK/transport error may leave the polled call live on Modal.
+                        terminal = None if isinstance(exc, modal.exception.Error) else cid
+                        await self._fail_batch(batch_id, safe_err, terminal_call_id=terminal)
                         await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
                         await self.ws_hub.emit(
                             "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
@@ -884,7 +958,6 @@ class ModalOrchestrator:
                             "gpu.slots",
                             {
                                 "slots": [s.model_dump() for s in self.get_gpu_slots()],
-                                "live_containers": 0,
                             },
                             tag="GPU",
                         )
@@ -904,7 +977,7 @@ class ModalOrchestrator:
                             await self.collect_canary_output(batch_id, preloaded_result=result)
                         except Exception as exc:
                             safe_err = redact_secrets(f"Error descargando/verificando canario: {exc}")
-                            self._mark_batch_failed(batch_id, safe_err)
+                            await self._fail_batch(batch_id, safe_err, terminal_call_id=cid)
                             await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
                             await self.ws_hub.emit(
                                 "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
@@ -1113,8 +1186,201 @@ class ModalOrchestrator:
             "telemetry": result,
         }
 
+    def _cancel_call_ids_best_effort(self, call_ids: list[str]) -> list[str]:
+        """Return the call IDs whose cancellations Modal acknowledged."""
+        cancelled: list[str] = []
+        client_context = (
+            contextlib.nullcontext() if self._cancel_call_cb is not None
+            else self.vault.modal_client()
+        )
+        try:
+            with client_context as client:
+                for cid in call_ids:
+                    try:
+                        if self._cancel_call_cb is not None:
+                            self._cancel_call_cb(cid)
+                        else:
+                            modal.FunctionCall.from_id(cid, client=client).cancel(
+                                terminate_containers=True
+                            )
+                        cancelled.append(cid)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return cancelled
+
+    async def _settle_batch_cancellations(self, batch_id: str) -> None:
+        with self.db.read_conn() as conn:
+            calls = [
+                row["modal_call_id"]
+                for row in conn.execute(
+                    "SELECT DISTINCT modal_call_id FROM segments "
+                    "WHERE batch_id = ? AND status = 'cancel_pending' AND modal_call_id IS NOT NULL",
+                    (batch_id,),
+                )
+            ]
+        if not calls:
+            return
+        cancelled = await asyncio.to_thread(self._cancel_call_ids_best_effort, calls)
+        with self.db.write_tx() as conn:
+            conn.executemany(
+                "UPDATE segments SET status = 'cancelled' "
+                "WHERE batch_id = ? AND modal_call_id = ? AND status = 'cancel_pending'",
+                [(batch_id, cid) for cid in cancelled],
+            )
+
+    async def retry_batch(self, batch_id: str) -> dict[str, Any]:
+        """Relaunch a failed batch after all earlier calls are terminal or cancelled."""
+        if self.db.is_kill_switch_frozen():
+            raise PermissionError(
+                "No se puede reintentar mientras Kill-Switch mantiene la cola congelada."
+            )
+
+        with self.db.read_conn() as conn:
+            batch_row = conn.execute(
+                "SELECT id, name, preset_id, status FROM batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if not batch_row:
+                raise KeyError(f"Lote no encontrado: {batch_id}")
+            if batch_row["status"] != "failed":
+                raise PermissionError("Solo se puede reintentar un lote fallido.")
+            preset_id = str(batch_row["preset_id"] or "archival-45m-oklab-10bit")
+            preset_mode = (
+                "canary_129f"
+                if preset_id == "canary-129f"
+                else str(self._get_preset(preset_id)["config"].get("mode", "production"))
+            )
+
+            asset_rows = conn.execute(
+                """
+                SELECT DISTINCT a.id, a.file_path, a.filename, a.duration_s, a.width, a.height,
+                                a.fps_num, a.fps_den, a.sar, a.dar, a.total_frames,
+                                a.segment_count_600f, a.source_type, a.staged_local_path
+                FROM songs s
+                JOIN media_assets a ON a.id = s.asset_id
+                WHERE s.batch_id = ?
+                """,
+                (batch_id,),
+            ).fetchall()
+            assets = [dict(r) for r in asset_rows]
+
+            pending_segs = conn.execute(
+                """
+                SELECT seg.id, seg.segment_index, COALESCE(a.width, 1808) AS width,
+                       COALESCE(a.height, 1200) AS height
+                FROM segments seg
+                JOIN songs s ON s.id = seg.song_id
+                LEFT JOIN media_assets a ON a.id = s.asset_id
+                WHERE seg.batch_id = ? AND seg.status != 'done'
+                ORDER BY seg.segment_index ASC
+                """,
+                (batch_id,),
+            ).fetchall()
+
+        if not pending_segs:
+            return self.get_batch_detail(batch_id)
+
+        watcher = self._batch_watchers.get(batch_id)
+        if watcher is not None and not watcher.done():
+            await asyncio.wait({watcher})
+        await self._settle_batch_cancellations(batch_id)
+
+        now = utc_now_iso()
+        with self.db.write_tx() as conn:
+            if self.db.is_kill_switch_frozen(conn):
+                raise PermissionError("No se puede reintentar con la cola global congelada.")
+            if conn.execute(
+                "SELECT 1 FROM segments WHERE batch_id = ? AND status = 'cancel_pending'",
+                (batch_id,),
+            ).fetchone():
+                raise PermissionError("Aun quedan llamadas anteriores sin cancelacion confirmada.")
+            claimed = conn.execute(
+                """
+                UPDATE batches SET status = 'queued', kill_switch_frozen = 0, updated_at = ?
+                WHERE id = ? AND status = 'failed'
+                """,
+                (now, batch_id),
+            )
+            if claimed.rowcount != 1:
+                raise PermissionError("El lote ya no esta disponible para reintentar.")
+            conn.execute(
+                """
+                UPDATE segments
+                SET status = 'queued', modal_call_id = NULL, error_message = NULL,
+                    started_at = NULL, finished_at = NULL
+                WHERE batch_id = ? AND status != 'done'
+                """,
+                (batch_id,),
+            )
+            conn.execute(
+                """
+                UPDATE songs
+                SET status = 'queued', error_message = NULL, updated_at = ?
+                WHERE batch_id = ? AND status != 'done'
+                """,
+                (now, batch_id),
+            )
+
+        self._batch_errors.pop(batch_id, None)
+        self._batch_phases[batch_id] = "SUBIENDO_VOLUME"
+        self._batch_started_mono[batch_id] = time.monotonic()
+
+        seg_tuples = [
+            (str(r["id"]), int(r["segment_index"]), int(r["width"]), int(r["height"]))
+            for r in pending_segs
+        ]
+        try:
+            spawned_ids = await asyncio.to_thread(
+                self._spawn_segments_durable,
+                batch_id=batch_id,
+                preset_mode=preset_mode,
+                segments=seg_tuples,
+                assets=assets,
+            )
+        except Exception as exc:
+            await self._fail_batch(batch_id, redact_secrets(f"Fallo de reintento Modal: {exc}"))
+            raise RuntimeError("El reintento Modal no pudo completarse.") from None
+        if len(spawned_ids) != len(seg_tuples):
+            raise PermissionError("La cola se detuvo antes de completar el reintento.")
+
+        self._batch_phases[batch_id] = "DESPACHADO_MODAL"
+        await self.ws_hub.emit_log(
+            "GPU",
+            f"[DESPACHADO_MODAL] Reintento de lote '{batch_id}' lanzado ({len(spawned_ids)} calls).",
+        )
+        detail = self.get_batch_detail(batch_id)
+        await self.ws_hub.emit("batch.progress", detail, tag="GPU")
+        await self.ws_hub.emit(
+            "gpu.slots",
+            {
+                "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                "live_containers": len(spawned_ids),
+            },
+            tag="GPU",
+        )
+        if self._auto_watch and spawned_ids:
+            self.start_batch_watcher(batch_id)
+        return detail
+
     async def resume_batch(self, batch_id: str) -> ReconciliationReport:
-        """Reconcile persisted segments against Modal, collect finished canary MP4, and emit progress."""
+        """Reconcile persisted segments against Modal, or retry cleanly if batch is ``failed``."""
+        detail_before = self.get_batch_detail(batch_id)
+        if detail_before.get("status") == "failed":
+            await self.retry_batch(batch_id)
+            return ReconciliationReport(
+                batch_id=batch_id,
+                still_running=len(
+                    [
+                        seg
+                        for song in self.get_batch_detail(batch_id).get("songs", [])
+                        for seg in song.get("segments", [])
+                        if seg.get("status") == "running"
+                    ]
+                ),
+                notes=["Lote fallido relanzado reutilizando SSD local y Volume v2."],
+            )
         canary_download = await self.collect_canary_output(batch_id)
         report = await asyncio.to_thread(reconcile_batch_state, self.db, self.vault, batch_id)
         if canary_download is not None:

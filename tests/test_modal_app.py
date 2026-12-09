@@ -24,6 +24,7 @@ from core.vsr_cloud.modal_app import (
     apply_blackwell_silicon_guards,
     atomic_write_bytes,
     blend_latent_windows_fp32,
+    build_comfy_import_smoke_script,
     build_dual_delivery_cmds,
     build_stage1_10bit_decode_cmd,
     build_stage1_audio_extract_cmd,
@@ -31,6 +32,7 @@ from core.vsr_cloud.modal_app import (
     build_stage3_master_nvenc_cmd,
     compute_static_2x2_tile_grid,
     configure_vae_phase,
+    filter_comfy_requirements,
     link_cache_models,
     load_versions_lock,
     plan_dit_passes,
@@ -539,3 +541,63 @@ def test_load_versions_lock_from_modal_root_entrypoint_simulation(tmp_path: Path
     assert modal_app.nvenc_fallback_image is not None
     assert STAGE3_FALLBACK_GPUS == ["L4", "A10", "T4", "L40S"]
     assert "A10G" not in STAGE3_FALLBACK_GPUS
+
+
+def test_gpu_image_filters_comfy_requirements_and_runs_cpu_import_gate() -> None:
+    """Verify filtered ComfyUI requirements.txt installation and real --cpu build-time import gate."""
+    sample_reqs = """
+# ComfyUI requirements
+torch>=2.5
+torchvision
+torchaudio
+xformers
+sageattention
+comfy-aimdo>=0.1.0
+comfy-kitchen>=0.2.42
+einops>=0.8.0
+"""
+    filtered = filter_comfy_requirements(sample_reqs)
+    assert "comfy-aimdo>=0.1.0" in filtered
+    assert "comfy-kitchen[cublas]>=0.2.42" in filtered
+    assert "einops>=0.8.0" in filtered
+    for banned in ("torch", "torchvision", "torchaudio", "xformers", "sageattention"):
+        assert all(not line.lower().startswith(banned) for line in filtered)
+
+    # Also appends comfy-kitchen[cublas] if absent from requirements.txt
+    filtered_no_ck = filter_comfy_requirements("comfy-aimdo>=0.1.0\n")
+    assert any(line.startswith("comfy-kitchen[cublas]") for line in filtered_no_ck)
+
+    smoke_script = build_comfy_import_smoke_script()
+    compile(smoke_script, "<comfy-import-smoke>", "exec")
+    for required in (
+        "sys.argv = ['main.py', '--cpu']",
+        "torch.version.cuda.startswith('13.')",
+        "comfy_aimdo.host_buffer",
+        "comfy.cli_args",
+        "comfy.model_management",
+        "comfy.ldm.seedvr.constants",
+        "comfy.ldm.seedvr.vae",
+        "comfy_extras.nodes_seedvr",
+        "_fp16_accumulate_wanted",
+        "_offload_caches_for",
+        "SEEDVR2_MAX_SLICE_LATENTS",
+        "SEEDVR2_VAE_CACHE_QUANT_BYTES",
+        "tiled_vae",
+        "VAELoader",
+        "UNETLoader",
+        "VAEEncodeTiled",
+        "VAEDecodeTiled",
+        "KSampler",
+        "SeedVR2Preprocess",
+        "SeedVR2Conditioning",
+        "ffmpeg",
+        "ffprobe",
+    ):
+        assert required in smoke_script
+    assert "import core" not in smoke_script
+
+    builder_src = inspect.getsource(modal_app._build_blackwell_image)
+    assert "pip install --no-cache-dir -r /tmp/comfy_reqs.txt" in builder_src
+    assert builder_src.index("build_comfy_import_smoke_script") < builder_src.index(
+        "_attach_core_and_lockfile"
+    )

@@ -8,6 +8,7 @@ import logging
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -550,8 +551,9 @@ def test_canary_129f_uploads_real_video_and_downloads_mp4_atomically(tmp_path: P
     batch = launched.json()
     assert len(uploaded) == 1
     assert uploaded[0][0] == clip.resolve()
-    assert uploaded[0][1] == "canary/queen_live_dvd/input/queen_live_dvd.mkv"
-    assert spawn_payloads[0]["input_relpath"] == "canary/queen_live_dvd/input/queen_live_dvd.mkv"
+    expected_input = f"canary/queen_live_dvd/input/{asset_id}/queen_live_dvd.mkv"
+    assert uploaded[0][1] == expected_input
+    assert spawn_payloads[0]["input_relpath"] == expected_input
     assert spawn_payloads[0]["stem"] == "queen_live_dvd"
 
     # 3. Collect finished canary via resume endpoint -> atomic download to local outputs/canary/
@@ -765,3 +767,187 @@ def test_watcher_detects_success_auto_downloads_and_uses_staged_local_path(
         )
         assert allowed.status_code == 200
         assert allowed.json()["revealed"] is True
+
+
+def test_volume_dedup_skips_reupload_and_retry_on_failed_batch(tmp_path: Path) -> None:
+    """Skip re-upload when identical file exists in Volume v2 and retry FAILED batch in 1 click."""
+    clip = tmp_path / "queen_premaster.mkv"
+    clip.write_bytes(b"real-video-payload-bytes-1234567890" * 10)
+    clip_size = clip.stat().st_size
+
+    uploaded_calls: list[tuple[Path, str]] = []
+    remote_files: dict[str, list[tuple[str, int]]] = {}
+    spawn_seq = {"n": 0}
+
+    def fake_upload(local_p: Path, remote_p: str) -> None:
+        uploaded_calls.append((local_p, remote_p))
+        parent = remote_p.rsplit("/", 1)[0]
+        remote_files.setdefault(parent, []).append((remote_p, local_p.stat().st_size))
+
+    def fake_spawn(**kwargs) -> str:
+        spawn_seq["n"] += 1
+        return f"fc-retry-{spawn_seq['n']}"
+
+    def fake_call_result(call_id: str) -> dict:
+        if call_id == "fc-retry-1":
+            raise RuntimeError("ModuleNotFoundError: simulated first failure")
+        return {
+            "status": "PASS",
+            "verified_frames": 129,
+            "remote_output_relpath": "canary/queen_premaster/queen_premaster_canary_129f.mp4",
+            "peak_host_ram_gib": 3.1,
+            "peak_vram_gb": 10.2,
+        }
+
+    client, settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": fake_upload,
+            "volume_listdir_cb": lambda parent: remote_files.get(parent, []),
+            "spawn_canary_cb": fake_spawn,
+            "call_result_cb": fake_call_result,
+            "download_stream_cb": lambda _rel: [b"mp4-sealed-content-ok"],
+            "verify_mp4_cb": lambda p: 129 if p.is_file() else 0,
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+
+    db: StudioDatabase = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json,
+                source_type, remote_path, staged_local_path, scanned_at
+            ) VALUES (
+                'ast_dedup_01', ?, 'queen_premaster.mkv', 4.3, 720, 480,
+                30000, 1001, '8:9', '4:3', 'yuv420p', 'ffv1',
+                'none', 0, 129, 1, 'VERDE', 'Staged', '{}',
+                'GDRIVE_RCLONE', 'REMASTERS/queen_premaster.mkv', ?, '2026-12-08T00:00:00+00:00'
+            )
+            """,
+            (str(clip), str(clip)),
+        )
+
+    with client:
+        # 1st attempt uploads once and fails remotely
+        created = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Dedup Retry",
+                "asset_ids": ["ast_dedup_01"],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert created.status_code == 201
+        batch_id = created.json()["id"]
+        assert len(uploaded_calls) == 1
+        assert remote_files["canary/queen_premaster/input/ast_dedup_01"][0][1] == clip_size
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/batches/{batch_id}", headers=headers).json()["status"] == "failed":
+                break
+            time.sleep(0.02)
+        assert client.get(f"/api/batches/{batch_id}", headers=headers).json()["status"] == "failed"
+
+        # 1-click Retry MUST skip re-upload because identical size already exists in Volume v2
+        retried = client.post(f"/api/batches/{batch_id}/retry", headers=headers)
+        assert retried.status_code == 200
+        assert len(uploaded_calls) == 1  # ZERO second upload!
+        assert client.post(f"/api/batches/{batch_id}/retry", headers=headers).status_code == 409
+        assert spawn_seq["n"] == 2
+
+        deadline = time.monotonic() + 3.0
+        final_detail = {}
+        while time.monotonic() < deadline:
+            final_detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if final_detail["status"] == "done":
+                break
+            time.sleep(0.02)
+
+        assert final_detail["status"] == "done"
+        expected_mp4 = (
+            settings.resolved_outputs_dir / "canary" / "queen_premaster_canary_129f.mp4"
+        )
+        assert expected_mp4.is_file()
+        events = db.fetch_events_since(0, limit=200)
+        assert any(
+            "Video ya presente en Volume v2, omitiendo subida" in str(e["payload"].get("message", ""))
+            for e in events
+        )
+
+
+def test_partial_dispatch_blocks_retry_until_previous_calls_cancel(tmp_path: Path) -> None:
+    clip = tmp_path / "input.mkv"
+    clip.write_bytes(b"staged input")
+    launches: list[int] = []
+    cancelled: list[str] = []
+    uploads: dict[str, int] = {}
+    allow_cancel = False
+    retry_spawning = threading.Event()
+    release_retry = threading.Event()
+
+    def spawn(_batch_id: str, segment: int, _width: int, _height: int) -> str:
+        launches.append(segment)
+        if len(launches) == 2:
+            raise RuntimeError("simulated dispatcher failure")
+        if len(launches) == 3:
+            retry_spawning.set()
+            assert release_retry.wait(timeout=5)
+        return f"fc-{len(launches)}"
+
+    def cancel(call_id: str) -> None:
+        if not allow_cancel:
+            raise RuntimeError("simulated cancellation failure")
+        cancelled.append(call_id)
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_segment_cb": spawn,
+            "cancel_call_cb": cancel,
+            "upload_file_cb": lambda path, remote: uploads.update({remote: path.stat().st_size}),
+            "volume_listdir_cb": lambda _: list(uploads.items()),
+            "auto_watch": False,
+        },
+    )
+    db: StudioDatabase = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (id, file_path, filename, total_frames, duration_s, scanned_at)
+            VALUES ('ast-partial', ?, 'input.mkv', 601, 21, '2026-12-08')
+            """,
+            (str(clip),),
+        )
+
+    failed = client.post("/api/batches", headers=headers, json={
+        "name": "Partial", "asset_ids": ["ast-partial"], "dispatch_cloud": True,
+    })
+    assert failed.status_code == 502
+    batch_id = failed.json()["batch_id"]
+    retry_url = f"/api/batches/{batch_id}/retry"
+    assert client.post(retry_url, headers=headers).status_code == 409
+    detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+    assert detail["songs"][0]["segments"][0]["modal_call_id"] == "fc-1"
+    assert launches == [0, 1]
+
+    allow_cancel = True
+    with client, concurrent.futures.ThreadPoolExecutor() as pool:
+        retry = pool.submit(client.post, retry_url, headers=headers)
+        try:
+            assert retry_spawning.wait(timeout=5)
+            assert client.post(retry_url, headers=headers).status_code == 409
+        finally:
+            release_retry.set()
+        assert retry.result(timeout=5).status_code == 200
+    assert cancelled == ["fc-1"]
+    assert launches == [0, 1, 0, 1]

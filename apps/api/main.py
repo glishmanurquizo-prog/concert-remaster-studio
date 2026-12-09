@@ -410,6 +410,26 @@ def create_app(
         try:
             report = await orchestrator.resume_batch(batch_id)
             return report.model_dump()
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RuntimeError:
+            raise HTTPException(status_code=502, detail="No se pudo reanudar el lote en Modal.") from None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/batches/{batch_id}/retry")
+    async def post_batch_retry(batch_id: str) -> dict[str, Any]:
+        if db.is_kill_switch_frozen():
+            raise HTTPException(
+                status_code=409,
+                detail="No se puede reintentar mientras Kill-Switch mantiene la cola congelada.",
+            )
+        try:
+            return await orchestrator.retry_batch(batch_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RuntimeError:
+            raise HTTPException(status_code=502, detail="El reintento Modal no pudo completarse.") from None
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

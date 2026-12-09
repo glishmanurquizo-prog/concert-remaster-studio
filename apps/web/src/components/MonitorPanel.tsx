@@ -12,6 +12,7 @@ interface MonitorPanelProps {
   logs: LogEntry[];
   killSwitchFrozen: boolean;
   onResumeBatch: (batchId: string) => Promise<void>;
+  onRetryBatch: (batchId: string) => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
 }
 
@@ -35,6 +36,7 @@ export function MonitorPanel({
   logs,
   killSwitchFrozen,
   onResumeBatch,
+  onRetryBatch,
   onRevealPath,
 }: MonitorPanelProps) {
   const [activeTag, setActiveTag] = useState<LogTag>("TODOS");
@@ -82,6 +84,15 @@ export function MonitorPanel({
     setResumingId(batchId);
     try {
       await onResumeBatch(batchId);
+    } finally {
+      setResumingId(null);
+    }
+  };
+
+  const handleRetry = async (batchId: string) => {
+    setResumingId(batchId);
+    try {
+      await onRetryBatch(batchId);
     } finally {
       setResumingId(null);
     }
@@ -221,14 +232,26 @@ export function MonitorPanel({
           </div>
 
           {activeBatch && (
-            <button
-              type="button"
-              disabled={killSwitchFrozen || resumingId === activeBatch.id}
-              onClick={() => handleResume(activeBatch.id)}
-              className="btn-expressive h-10 px-4 text-xs"
-            >
-              {resumingId === activeBatch.id ? "Reconciliando..." : "Reanudar y Sincronizar"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeBatch.status === "failed" && (
+                <button
+                  type="button"
+                  disabled={killSwitchFrozen || resumingId === activeBatch.id}
+                  onClick={() => handleRetry(activeBatch.id)}
+                  className="btn-gemini-shimmer h-10 px-4 text-xs"
+                >
+                  {resumingId === activeBatch.id ? "Relanzando..." : "Reintentar Lote"}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={killSwitchFrozen || resumingId === activeBatch.id}
+                onClick={() => handleResume(activeBatch.id)}
+                className="btn-expressive h-10 px-4 text-xs"
+              >
+                {resumingId === activeBatch.id ? "Reconciliando..." : "Reanudar y Sincronizar"}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -366,10 +389,20 @@ export function MonitorPanel({
                         <button
                           type="button"
                           disabled={killSwitchFrozen || resumingId === batch.id}
-                          onClick={() => handleResume(batch.id)}
-                          className="btn-expressive h-7 px-2.5 text-[11px]"
+                          onClick={() =>
+                            batchFailed ? handleRetry(batch.id) : handleResume(batch.id)
+                          }
+                          className={
+                            batchFailed
+                              ? "btn-gemini-shimmer h-7 px-3 text-[11px]"
+                              : "btn-expressive h-7 px-2.5 text-[11px]"
+                          }
                         >
-                          {resumingId === batch.id ? "..." : "Reanudar"}
+                          {resumingId === batch.id
+                            ? "..."
+                            : batchFailed
+                            ? "Reintentar"
+                            : "Reanudar"}
                         </button>
                       </div>
                     </div>

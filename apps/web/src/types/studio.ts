@@ -154,6 +154,8 @@ export interface SongRecord {
   actual_usd: number;
   output_mkv_path?: string | null;
   output_mp4_path?: string | null;
+  canary_start_sec?: number;
+  qa_report_path?: string | null;
   error_message?: string | null;
   segments: SegmentRecord[];
 }
@@ -246,4 +248,134 @@ export interface LogEntry {
   level: string;
   message: string;
   created_at: string;
+}
+
+export type QAVerdict = "PASS" | "WARN" | "FAIL";
+
+export interface QAAtomCheck {
+  name: string;
+  status: QAVerdict;
+  expected: string;
+  actual: string;
+  detail: string;
+}
+
+export interface QAIsoBmffLayout {
+  is_mp4: boolean;
+  top_level_boxes: string[];
+  moov_offset: number | null;
+  mdat_offset: number | null;
+  moov_before_mdat: boolean | null;
+}
+
+export interface Mp4AtomsReport {
+  file_path: string;
+  container_format: string;
+  file_size_bytes: number;
+  status: QAVerdict;
+  width: number;
+  height: number;
+  codec_name: string;
+  profile: string;
+  pix_fmt: string;
+  color_primaries: string;
+  color_trc: string;
+  color_space: string;
+  color_range: string;
+  sar: string;
+  dar: string;
+  r_frame_rate: string;
+  avg_frame_rate: string;
+  fps_float: number;
+  is_cfr: boolean;
+  nb_read_packets: number;
+  expected_frames: number | null;
+  duration_s: number;
+  corrupt_packets: number;
+  zero_size_packets: number;
+  iso_bmff: QAIsoBmffLayout;
+  checks: QAAtomCheck[];
+}
+
+export interface SeamAlert {
+  frame: number;
+  pair_label: string;
+  timestamp_sec: number;
+  delta_luma: number;
+  delta_chroma: number;
+  z_score: number;
+  status: QAVerdict;
+  message: string;
+}
+
+export interface SeamAuditReport {
+  status: QAVerdict;
+  segment_size: number;
+  seams_checked: number;
+  max_delta_luma: number;
+  max_delta_chroma: number;
+  alerts: SeamAlert[];
+}
+
+export interface VisualAlert {
+  frame: number;
+  timestamp_sec: number;
+  category: string;
+  status: QAVerdict;
+  metric_value: number;
+  message: string;
+}
+
+export interface VisualMetricsReport {
+  status: QAVerdict;
+  sampled_frames: number;
+  black_frames_detected: number;
+  frozen_pairs_detected: number;
+  mean_luma: number;
+  std_luma: number;
+  black_floor_p05: number;
+  fft_hpr_nyq_diag_db_2nd_max: number;
+  fft_hpr_per_frame: Array<{ frame: number; hpr_nyq_diag_db: number }>;
+  alerts: VisualAlert[];
+}
+
+export interface QAClickableAlert {
+  id: string;
+  frame: number;
+  timestamp_sec: number;
+  category: string;
+  status: QAVerdict;
+  title: string;
+  detail: string;
+  delta_luma?: number | null;
+  delta_chroma?: number | null;
+  metric_value?: number | null;
+}
+
+export interface QAReport {
+  schema_version: string;
+  generated_at: string;
+  song_id: string | null;
+  batch_id: string | null;
+  video_path: string;
+  premaster_path: string | null;
+  report_path: string;
+  canary_start_sec: number;
+  verdict: QAVerdict;
+  exit_code: number;
+  elapsed_s: number;
+  atoms: Mp4AtomsReport;
+  seams: SeamAuditReport;
+  visual: VisualMetricsReport;
+  telemetry: Record<string, unknown>;
+  alerts: QAClickableAlert[];
+}
+
+export interface MpvActionResult {
+  mpv_available: boolean;
+  ok: boolean;
+  action: "open" | "seek" | "pause" | "status";
+  pipe_name: string;
+  mpv_path?: string | null;
+  detail: string;
 }

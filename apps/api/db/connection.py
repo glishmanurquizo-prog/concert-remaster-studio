@@ -120,8 +120,33 @@ class StudioDatabase:
                 script = sql_file.read_text(encoding="utf-8")
                 conn.executescript(f"BEGIN IMMEDIATE;\n{script}\nCOMMIT;")
             self._ensure_media_asset_columns(conn)
+            self._ensure_song_columns(conn)
         finally:
             conn.close()
+
+    def _ensure_song_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add Phase 2 QA / canary offset columns for pre-existing SQLite DBs."""
+        existing = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(songs);").fetchall()
+        }
+        additions = (
+            ("canary_start_sec", "REAL NOT NULL DEFAULT 0.0"),
+            ("qa_report_path", "TEXT"),
+            ("telemetry_json", "TEXT NOT NULL DEFAULT '{}'"),
+        )
+        missing = [(col, ddl) for col, ddl in additions if col not in existing]
+        if not missing:
+            return
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for col, ddl in missing:
+                conn.execute(f"ALTER TABLE songs ADD COLUMN {col} {ddl};")
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     def _ensure_media_asset_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add GDRIVE_RCLONE columns for pre-existing Milestone 1.2 SQLite DBs."""
@@ -156,6 +181,7 @@ class StudioDatabase:
                 ("rclone_path", ""),
                 ("rclone_remote", "gdrive"),
                 ("rclone_base_folder", "REMASTERS"),
+                ("mpv_path", ""),
             ):
                 conn.execute(
                     """
@@ -368,3 +394,60 @@ class StudioDatabase:
                     "UPDATE songs SET actual_usd = actual_usd + ?, updated_at = ? WHERE id = ?",
                     (usd_amount, now, song_id),
                 )
+
+    def record_cost_entry_once(
+        self,
+        *,
+        provider: str,
+        stage: str,
+        usd_amount: float,
+        duration_s: float = 0.0,
+        batch_id: str | None = None,
+        song_id: str | None = None,
+        segment_id: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> bool:
+        """Idempotently record a ``cost_ledger`` entry once per ``segment_id`` and update totals."""
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            if segment_id is not None:
+                existing = conn.execute(
+                    "SELECT 1 FROM cost_ledger WHERE segment_id = ? AND stage = ? LIMIT 1",
+                    (segment_id, stage),
+                ).fetchone()
+                if existing is not None:
+                    return False
+            conn.execute(
+                """
+                INSERT INTO cost_ledger
+                    (batch_id, song_id, segment_id, provider, stage, usd_amount, duration_s, meta_json, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    song_id,
+                    segment_id,
+                    provider,
+                    stage,
+                    usd_amount,
+                    duration_s,
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            if batch_id:
+                conn.execute(
+                    "UPDATE batches SET actual_usd = actual_usd + ?, updated_at = ? WHERE id = ?",
+                    (usd_amount, now, batch_id),
+                )
+            if song_id:
+                conn.execute(
+                    "UPDATE songs SET actual_usd = actual_usd + ?, updated_at = ? WHERE id = ?",
+                    (usd_amount, now, song_id),
+                )
+            if segment_id and duration_s > 0:
+                conn.execute(
+                    "UPDATE segments SET elapsed_s = ? WHERE id = ?",
+                    (round(duration_s, 3), segment_id),
+                )
+        return True

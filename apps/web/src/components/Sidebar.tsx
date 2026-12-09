@@ -1,10 +1,11 @@
-export type StudioSection = "library" | "mastering" | "monitor";
+export type StudioSection = "library" | "mastering" | "monitor" | "qa";
 
 interface SidebarProps {
   activeSection: StudioSection;
   assetCount: number;
   selectedCount: number;
   hasActiveBatch: boolean;
+  qaReadyCount: number;
   mobileOpen: boolean;
   onSelectSection: (section: StudioSection) => void;
   onCloseMobile: () => void;
@@ -15,6 +16,7 @@ export function Sidebar({
   assetCount,
   selectedCount,
   hasActiveBatch,
+  qaReadyCount,
   mobileOpen,
   onSelectSection,
   onCloseMobile,
@@ -189,34 +191,37 @@ export function Sidebar({
               {hasActiveBatch && <span className="pulse-dot" title="Lote activo" />}
             </button>
 
-            <div className="pt-2">
-              <button type="button" disabled className="nav-item">
-                <span className="flex items-center gap-2.5 text-[13px] font-medium">
-                  <svg
-                    viewBox="0 0 24 24"
-                    className="h-4 w-4 shrink-0"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M12 3v18M4 7h6v10H4zM14 7h6v10h-6z" />
-                  </svg>
-                  QA y Visor A/B
-                </span>
+            <button
+              type="button"
+              onClick={() => handleNav("qa")}
+              className={`nav-item ${activeSection === "qa" ? "nav-active-glow" : ""}`}
+            >
+              <span className="flex items-center gap-2.5 text-[13px] font-medium">
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-4 w-4 shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M12 3v18M4 7h6v10H4zM14 7h6v10h-6z" />
+                </svg>
+                QA y Visor A/B
+              </span>
+              {qaReadyCount > 0 && (
                 <span
-                  className="rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold uppercase tracking-wider"
+                  className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
                   style={{
-                    background: "var(--glass-track-bg)",
-                    color: "var(--text-muted)",
-                    border: "1px solid var(--border-subtle)",
+                    background: "var(--accent-cyan-soft-bg)",
+                    color: "var(--accent-cyan)",
                   }}
                 >
-                  FASE 2
+                  {qaReadyCount}
                 </span>
-              </button>
-            </div>
+              )}
+            </button>
           </nav>
         </div>
 

@@ -59,6 +59,27 @@ export async function apiRequest<T>(
   return data as T;
 }
 
+export async function apiFetchBlob(
+  path: string,
+  signal?: AbortSignal
+): Promise<Blob> {
+  const token = initSessionToken();
+  const headers = new Headers();
+  headers.set("X-Studio-Session", token);
+
+  const response = await fetch(path, {
+    method: "GET",
+    headers,
+    signal,
+  });
+
+  if (!response.ok) {
+    const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new ApiError(response.status, body);
+  }
+  return response.blob();
+}
+
 export function buildWebSocketUrl(lastSeq: number): string {
   const token = initSessionToken();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";

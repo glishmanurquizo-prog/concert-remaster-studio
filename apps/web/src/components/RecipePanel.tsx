@@ -28,8 +28,66 @@ interface RecipePanelProps {
     max_usd_cap: number;
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
+    canary_start_sec: number;
   }) => Promise<void>;
   onGoToLibrary: () => void;
+}
+
+const CANARY_START_PRESETS: { label: string; seconds: number }[] = [
+  { label: "00:00", seconds: 0 },
+  { label: "00:45", seconds: 45 },
+  { label: "01:30", seconds: 90 },
+  { label: "02:30", seconds: 150 },
+];
+
+function formatMmSs(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function parseTimecodeToSeconds(input: string): number | null {
+  const trimmed = input.trim();
+  if (!trimmed) return 0;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  const parts = trimmed.split(":");
+  if (parts.length === 2) {
+    const mins = Number(parts[0]);
+    const secs = Number(parts[1]);
+    if (
+      Number.isFinite(mins) &&
+      Number.isFinite(secs) &&
+      mins >= 0 &&
+      secs >= 0 &&
+      secs < 60
+    ) {
+      return mins * 60 + secs;
+    }
+    return null;
+  }
+  if (parts.length === 3) {
+    const hrs = Number(parts[0]);
+    const mins = Number(parts[1]);
+    const secs = Number(parts[2]);
+    if (
+      Number.isFinite(hrs) &&
+      Number.isFinite(mins) &&
+      Number.isFinite(secs) &&
+      hrs >= 0 &&
+      mins >= 0 &&
+      mins < 60 &&
+      secs >= 0 &&
+      secs < 60
+    ) {
+      return hrs * 3600 + mins * 60 + secs;
+    }
+    return null;
+  }
+  return null;
 }
 
 const TEMPORAL_OPTIONS: { value: TemporalPolicy; label: string; hint: string }[] = [
@@ -54,6 +112,8 @@ export function RecipePanel({
   const [maxUsdCap, setMaxUsdCap] = useState(10.0);
   const [dispatchCloud, setDispatchCloud] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [canaryStartInput, setCanaryStartInput] = useState("00:00");
+  const [canaryStartSec, setCanaryStartSec] = useState(0);
 
   const [estimate, setEstimate] = useState<BatchEstimateResponse | null>(null);
   const [estError, setEstError] = useState<string | null>(null);
@@ -68,6 +128,14 @@ export function RecipePanel({
   const selectedPreset = presets.find((p) => p.id === presetId);
   const isCanary = selectedPreset?.config?.mode === "canary_129f";
   const selectedAssets = assets.filter((a) => selectedAssetIds.includes(a.id));
+  const primaryCanaryAsset = selectedAssets[0] ?? null;
+  const parsedCanarySec = parseTimecodeToSeconds(canaryStartInput);
+  const canaryStartInvalid =
+    isCanary &&
+    (parsedCanarySec === null ||
+      (primaryCanaryAsset !== null &&
+        primaryCanaryAsset.duration_s > 0 &&
+        parsedCanarySec >= primaryCanaryAsset.duration_s));
   const totalSegments = isCanary
     ? 1
     : selectedAssets.reduce((sum, a) => sum + Math.max(1, a.segment_count_600f), 0);
@@ -123,6 +191,7 @@ export function RecipePanel({
         max_usd_cap: maxUsdCap,
         budget_override_ack: budgetOverrideAck,
         dispatch_cloud: dispatchCloud,
+        canary_start_sec: isCanary ? canaryStartSec : 0,
       });
       setOverrideModal(null);
     } catch (err) {
@@ -234,6 +303,98 @@ export function RecipePanel({
                 );
               })}
             </div>
+
+            {isCanary && (
+              <div
+                className="mt-4 rounded-2xl p-4"
+                style={{
+                  background: "var(--glass-card-active-bg)",
+                  border: "1px solid var(--glass-card-active-border)",
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label
+                      htmlFor="canary-start-mmss"
+                      className="font-display text-xs font-semibold"
+                      style={{ color: "var(--text-strong)" }}
+                    >
+                      Inicio del Canario (MM:SS)
+                    </label>
+                    <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      Extrae 129 cuadros CFR exactos (4.30 s) a partir de este instante del origen.
+                    </p>
+                  </div>
+                  <span
+                    className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[11px] font-semibold"
+                    style={{
+                      background: "var(--accent-cyan-soft-bg)",
+                      color: "var(--accent-cyan)",
+                    }}
+                  >
+                    {parsedCanarySec !== null ? `${parsedCanarySec.toFixed(1)} s` : "Formato invalido"}
+                    {primaryCanaryAsset && primaryCanaryAsset.duration_s > 0
+                      ? ` / ${formatMmSs(primaryCanaryAsset.duration_s)}`
+                      : ""}
+                  </span>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                  <input
+                    id="canary-start-mmss"
+                    type="text"
+                    value={canaryStartInput}
+                    placeholder="01:30"
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setCanaryStartInput(raw);
+                      const parsed = parseTimecodeToSeconds(raw);
+                      if (parsed !== null) {
+                        setCanaryStartSec(parsed);
+                      }
+                    }}
+                    className="studio-input w-28 font-mono-tabular text-xs font-semibold"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {CANARY_START_PRESETS.map((preset) => {
+                      const activePreset = parsedCanarySec === preset.seconds;
+                      const exceeds =
+                        primaryCanaryAsset !== null &&
+                        primaryCanaryAsset.duration_s > 0 &&
+                        preset.seconds >= primaryCanaryAsset.duration_s;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          disabled={exceeds}
+                          onClick={() => {
+                            setCanaryStartInput(preset.label);
+                            setCanaryStartSec(preset.seconds);
+                          }}
+                          className={`rounded-xl px-2.5 py-1.5 font-mono-tabular text-[11px] font-semibold transition-all ${
+                            activePreset ? "btn-gemini-shimmer" : "btn-expressive"
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {canaryStartInvalid && (
+                  <p
+                    className="mt-2 font-mono-tabular text-[11px]"
+                    style={{ color: "var(--accent-indigo)" }}
+                  >
+                    {parsedCanarySec === null
+                      ? "Ingresa un tiempo valido en formato MM:SS (ej. 01:30)."
+                      : "El instante elegido excede la duracion total del video seleccionado."}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Temporal Policy & RIFE Switch */}
@@ -598,6 +759,7 @@ export function RecipePanel({
                 disabled={
                   launching ||
                   killSwitchFrozen ||
+                  canaryStartInvalid ||
                   (!isCanary && selectedAssetIds.length === 0)
                 }
                 onClick={() => submitBatch(false)}

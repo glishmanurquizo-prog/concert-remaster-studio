@@ -295,8 +295,11 @@ class ModalOrchestrator:
         current_volume_gib: float = 0.0,
         budget_override_ack: bool = False,
         dispatch_cloud: bool = False,
+        canary_start_sec: float = 0.0,
     ) -> tuple[int, dict[str, Any]]:
         """Validate Kill-Switch & FinOps budget guard (409 on block) and persist batch atomically."""
+        if canary_start_sec < 0.0:
+            raise ValueError("canary_start_sec debe ser mayor o igual a 0.0.")
         frozen_response = {
             "detail": "Cola local congelada por Kill-Switch activo.",
             "code": "KILL_SWITCH_FROZEN",
@@ -332,6 +335,12 @@ class ModalOrchestrator:
             enable_rife_vfi=enable_rife_vfi,
             preset_mode=preset_mode,
         )
+        if preset_mode == "canary_129f" and assets and canary_start_sec > 0.0:
+            asset_dur = float(assets[0].get("duration_s") or 0.0)
+            if asset_dur > 0.0 and canary_start_sec >= asset_dur:
+                raise ValueError(
+                    f"El inicio del canario ({canary_start_sec:.2f}s) excede la duracion del video ({asset_dur:.2f}s)."
+                )
 
         batch_id = f"bat_{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
@@ -375,7 +384,7 @@ class ModalOrchestrator:
                             fps_num, fps_den, sar, dar, pix_fmt, codec_name,
                             audio_codec, audio_channels, total_frames, segment_count_600f,
                             ai_traffic_light, ai_notes, ffprobe_json, scanned_at
-                        ) VALUES (?, ?, ?, 4.304, 1808, 1200, 30000, 1001, '1:1', '3:2',
+                        ) VALUES (?, ?, ?, 4.304, 1800, 1200, 30000, 1001, '1:1', '3:2',
                                   'yuv420p10le', 'synthetic', 'none', 0, 129, 1, 'VERDE',
                                   'Canario sintetico 129f (4n+1)', '{}', ?)
                         """,
@@ -386,8 +395,9 @@ class ModalOrchestrator:
                     """
                     INSERT INTO songs (
                         id, batch_id, asset_id, status, temporal_policy, enable_rife_vfi,
-                        total_segments, completed_segments, estimated_usd, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, '29.97p', 0, 1, 0, ?, ?, ?)
+                        total_segments, completed_segments, estimated_usd, canary_start_sec,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, '29.97p', 0, 1, 0, ?, ?, ?, ?)
                     """,
                     (
                         song_id,
@@ -395,6 +405,7 @@ class ModalOrchestrator:
                         canary_asset_id,
                         "queued",
                         est["estimated_usd"],
+                        float(canary_start_sec),
                         now,
                         now,
                     ),
@@ -409,7 +420,7 @@ class ModalOrchestrator:
                     """,
                     (seg_id, song_id, batch_id, "queued"),
                 )
-                created_segments.append((seg_id, 0, 1808, 1200))
+                created_segments.append((seg_id, 0, 1800, 1200))
             else:
                 per_song_est = est["estimated_usd"] / max(1, len(assets))
                 slot_cursor = 0
@@ -475,6 +486,7 @@ class ModalOrchestrator:
                     preset_mode=preset_mode,
                     segments=created_segments,
                     assets=assets,
+                    canary_start_sec=canary_start_sec,
                 )
             except Exception as exc:
                 safe_err = redact_secrets(f"El despacho Modal no pudo completarse: {exc}")
@@ -644,6 +656,7 @@ class ModalOrchestrator:
         preset_mode: str,
         segments: list[tuple[str, int, int, int]],
         assets: list[dict[str, Any]] | None = None,
+        canary_start_sec: float = 0.0,
     ) -> list[str]:
         """Upload source videos to Volume v2, spawn durable Modal calls, and save ``modal_call_id``."""
         spawned: list[str] = []
@@ -669,11 +682,18 @@ class ModalOrchestrator:
                     "input_relpath": remote_input,
                     "stem": safe_stem,
                     "target_h": 1200,
-                    "target_w": 1808,
+                    "target_w": 1800,
                     "fps_num": int(src.get("fps_num") or 30000),
                     "fps_den": int(src.get("fps_den") or 1001),
                     "sar": str(src.get("sar") or "1:1"),
                     "dar": str(src.get("dar") or ""),
+                    "start_sec": float(canary_start_sec),
+                }
+            elif canary:
+                canary_kwargs = {
+                    "target_h": 1200,
+                    "target_w": 1800,
+                    "start_sec": float(canary_start_sec),
                 }
             elif (not canary) and assets:
                 # Preserve each asset's identity even if two source filenames are identical.
@@ -1008,10 +1028,11 @@ class ModalOrchestrator:
 
                     # Production Stage 2 segment completion
                     now = utc_now_iso()
+                    seg_elapsed = self._resolve_segment_elapsed_sec(batch_id, result)
                     with self.db.write_tx() as conn:
                         conn.execute(
-                            "UPDATE segments SET status = 'done', finished_at = ? WHERE id = ?",
-                            (now, seg_id),
+                            "UPDATE segments SET status = 'done', finished_at = ?, elapsed_s = ? WHERE id = ?",
+                            (now, round(seg_elapsed, 3), seg_id),
                         )
                         counts = conn.execute(
                             """
@@ -1032,13 +1053,23 @@ class ModalOrchestrator:
                             "SELECT COUNT(*) AS r FROM segments WHERE batch_id = ? AND status != 'done'",
                             (batch_id,),
                         ).fetchone()
-                        if int(rem["r"] or 0) == 0:
+                        remaining_segs = int(rem["r"] or 0)
+                        if remaining_segs == 0:
                             conn.execute(
                                 "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
                                 (now, batch_id),
                             )
                             self._batch_phases[batch_id] = "COMPLETADO"
 
+                    await self._record_segment_ledger_and_emit(
+                        batch_id=batch_id,
+                        song_id=song_id,
+                        segment_id=seg_id,
+                        stage="stage2_vsr",
+                        elapsed_sec=seg_elapsed,
+                        live_containers=remaining_segs,
+                        meta={"modal_call_id": cid, "gpu": "RTX-PRO-6000"},
+                    )
                     await self.ws_hub.emit(
                         "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
                     )
@@ -1085,6 +1116,66 @@ class ModalOrchestrator:
                 await asyncio.gather(*log_tasks.values(), return_exceptions=True)
             if self._batch_watchers.get(batch_id) is asyncio.current_task():
                 self._batch_watchers.pop(batch_id, None)
+
+    def _resolve_segment_elapsed_sec(
+        self,
+        batch_id: str,
+        result: dict[str, Any] | None = None,
+    ) -> float:
+        """Determine billable elapsed seconds from Modal telemetry or local monotonic timer."""
+        if isinstance(result, dict):
+            raw = result.get("elapsed_s")
+            if raw is None:
+                raw = result.get("elapsed_sec")
+            if isinstance(raw, (int, float)) and float(raw) > 0.0:
+                return round(float(raw), 3)
+        started = self._batch_started_mono.get(batch_id)
+        if started is not None:
+            return round(max(0.1, time.monotonic() - started), 3)
+        return 0.1
+
+    async def _record_segment_ledger_and_emit(
+        self,
+        *,
+        batch_id: str,
+        song_id: str,
+        segment_id: str,
+        stage: str,
+        elapsed_sec: float,
+        live_containers: int = 0,
+        meta: dict[str, Any] | None = None,
+        tag: str = "GPU",
+    ) -> float:
+        """Record real elapsed_sec * rate_usd_sec in ``cost_ledger`` and broadcast ``cost.tick``."""
+        rate_usd_sec = self.get_rate_card().worker_usd_per_sec()
+        usd_amount = round(max(0.0, elapsed_sec) * rate_usd_sec, 6)
+        self.db.record_cost_entry_once(
+            provider="modal",
+            stage=stage,
+            usd_amount=usd_amount,
+            duration_s=elapsed_sec,
+            batch_id=batch_id,
+            song_id=song_id,
+            segment_id=segment_id,
+            meta={**(meta or {}), "rate_usd_sec": round(rate_usd_sec, 8)},
+        )
+        spent_today = round(self.db.get_spent_today_usd(), 6)
+        await self.ws_hub.emit(
+            "cost.tick",
+            {
+                "batch_id": batch_id,
+                "song_id": song_id,
+                "segment_id": segment_id,
+                "stage": stage,
+                "phase": self._batch_phases.get(batch_id, "COMPLETADO"),
+                "elapsed_sec": round(elapsed_sec, 3),
+                "actual_usd": usd_amount,
+                "spent_today_usd": spent_today,
+                "live_containers": live_containers,
+            },
+            tag=tag,
+        )
+        return usd_amount
 
     async def collect_canary_output(
         self,
@@ -1151,18 +1242,29 @@ class ModalOrchestrator:
         result, remote_relpath, local_dest = fetched
 
         now = utc_now_iso()
+        elapsed_sec = self._resolve_segment_elapsed_sec(batch_id, result)
+        telemetry_payload = {
+            "peak_host_ram_gib": result.get("peak_host_ram_gib"),
+            "peak_vram_gb": result.get("peak_vram_gb"),
+            "elapsed_s": elapsed_sec,
+            "sm_arch": result.get("sm_arch"),
+            "verified_frames": result.get("verified_frames"),
+            "start_sec": result.get("start_sec", song.get("canary_start_sec", 0.0)),
+            "preset_mode": "canary_129f",
+        }
         with self.db.write_tx() as conn:
             conn.execute(
-                "UPDATE segments SET status = 'done', finished_at = ? WHERE id = ?",
-                (now, seg_id),
+                "UPDATE segments SET status = 'done', finished_at = ?, elapsed_s = ? WHERE id = ?",
+                (now, round(elapsed_sec, 3), seg_id),
             )
             conn.execute(
                 """
                 UPDATE songs
-                SET status = 'done', completed_segments = 1, output_mp4_path = ?, updated_at = ?
+                SET status = 'done', completed_segments = 1, output_mp4_path = ?,
+                    telemetry_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (str(local_dest), now, song_id),
+                (str(local_dest), json.dumps(telemetry_payload, ensure_ascii=False), now, song_id),
             )
             conn.execute(
                 "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
@@ -1170,19 +1272,35 @@ class ModalOrchestrator:
             )
 
         self._batch_phases[batch_id] = "COMPLETADO"
+        actual_usd = await self._record_segment_ledger_and_emit(
+            batch_id=batch_id,
+            song_id=song_id,
+            segment_id=seg_id,
+            stage="canary_129f",
+            elapsed_sec=elapsed_sec,
+            live_containers=0,
+            meta={
+                "modal_call_id": call_id,
+                "gpu": "RTX-PRO-6000",
+                "verified_frames": result.get("verified_frames"),
+            },
+            tag="STAGE-3",
+        )
         await self.ws_hub.emit_log(
             "STAGE-3",
             (
                 f"[COMPLETADO] Canario 129f descargado atomicamente en {local_dest} "
                 f"(verified_frames={result.get('verified_frames')}, "
                 f"peak_host_ram_gib={result.get('peak_host_ram_gib')}, "
-                f"peak_vram_gb={result.get('peak_vram_gb')})."
+                f"peak_vram_gb={result.get('peak_vram_gb')}, "
+                f"actual_usd=${actual_usd:.4f})."
             ),
         )
         return {
             "batch_id": batch_id,
             "local_mp4_path": str(local_dest),
             "remote_output_relpath": remote_relpath,
+            "actual_usd": actual_usd,
             "telemetry": result,
         }
 
@@ -1266,9 +1384,15 @@ class ModalOrchestrator:
             ).fetchall()
             assets = [dict(r) for r in asset_rows]
 
+            canary_start_row = conn.execute(
+                "SELECT canary_start_sec FROM songs WHERE batch_id = ? ORDER BY created_at ASC LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+            saved_canary_start_sec = float(canary_start_row["canary_start_sec"] or 0.0) if canary_start_row else 0.0
+
             pending_segs = conn.execute(
                 """
-                SELECT seg.id, seg.segment_index, COALESCE(a.width, 1808) AS width,
+                SELECT seg.id, seg.segment_index, COALESCE(a.width, 1800) AS width,
                        COALESCE(a.height, 1200) AS height
                 FROM segments seg
                 JOIN songs s ON s.id = seg.song_id
@@ -1338,6 +1462,7 @@ class ModalOrchestrator:
                 preset_mode=preset_mode,
                 segments=seg_tuples,
                 assets=assets,
+                canary_start_sec=saved_canary_start_sec,
             )
         except Exception as exc:
             await self._fail_batch(batch_id, redact_secrets(f"Fallo de reintento Modal: {exc}"))

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { KillSwitchModal } from "./components/KillSwitchModal";
 import { LibraryPanel } from "./components/LibraryPanel";
 import { MonitorPanel } from "./components/MonitorPanel";
+import { QAViewerPanel } from "./components/QAViewerPanel";
 import { RecipePanel } from "./components/RecipePanel";
 import { Sidebar, type StudioSection } from "./components/Sidebar";
 import { ToastStack, type ToastItem } from "./components/ToastStack";
@@ -34,6 +35,7 @@ export function App() {
   const [themeTransitioning, setThemeTransitioning] = useState(false);
 
   const [activeSection, setActiveSection] = useState<StudioSection>("library");
+  const [qaSongId, setQaSongId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -355,6 +357,7 @@ export function App() {
     max_usd_cap: number;
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
+    canary_start_sec: number;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
       method: "POST",
@@ -415,6 +418,10 @@ export function App() {
 
   const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
   const hasActiveBatch = batches.some((b) => b.status === "running" || b.status === "queued");
+  const qaReadyCount = batches.reduce(
+    (sum, b) => sum + b.songs.filter((s) => Boolean(s.output_mp4_path)).length,
+    0
+  );
 
   return (
     <div className="relative min-h-screen">
@@ -440,6 +447,7 @@ export function App() {
           assetCount={assets.length}
           selectedCount={selectedAssetIds.length}
           hasActiveBatch={hasActiveBatch}
+          qaReadyCount={qaReadyCount}
           mobileOpen={mobileNavOpen}
           onSelectSection={setActiveSection}
           onCloseMobile={() => setMobileNavOpen(false)}
@@ -504,6 +512,20 @@ export function App() {
                 onResumeBatch={handleResumeBatch}
                 onRetryBatch={handleRetryBatch}
                 onRevealPath={handleRevealPath}
+                onOpenQA={(songId) => {
+                  setQaSongId(songId);
+                  setActiveSection("qa");
+                }}
+              />
+            )}
+
+            {activeSection === "qa" && (
+              <QAViewerPanel
+                key="section-qa"
+                batches={batches}
+                initialSongId={qaSongId}
+                onRevealPath={handleRevealPath}
+                onGoToMonitor={() => setActiveSection("monitor")}
               />
             )}
           </main>

@@ -17,7 +17,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 
@@ -44,6 +44,9 @@ from apps.api.services.vault import (
     test_modal_credentials_live,
 )
 from apps.api.services.ws_hub import StudioWebSocketHub
+from core.qa_lab.frame_extractor import FrameExtractor
+from core.qa_lab.mpv_ipc import MpvActionResult, MpvIpcController
+from core.qa_lab.runner import QALabRunner
 from core.vsr_cloud.budget_guard import TemporalPolicy
 
 # ---------------------------------------------------------------------------
@@ -89,6 +92,7 @@ class BatchCreateRequest(BatchEstimateRequest):
     name: str = ""
     dispatch_cloud: bool = False
     dispatch_modal: bool | None = None
+    canary_start_sec: float = Field(default=0.0, ge=0.0)
 
 
 class VaultUpdateRequest(BaseModel):
@@ -101,6 +105,11 @@ class VaultUpdateRequest(BaseModel):
 class VaultTestModalRequest(BaseModel):
     token_id: str | None = None
     token_secret: str | None = None
+
+
+class MpvControlRequest(BaseModel):
+    action: Literal["open", "seek", "pause", "status"]
+    pts_s: float | None = Field(default=None, ge=0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +145,9 @@ def create_app(
         staging_dir=cfg.resolved_staging_dir,
         **(drive_service_kwargs or {}),
     )
+    qa_runner = QALabRunner()
+    frame_extractor = FrameExtractor()
+    mpv_controller = MpvIpcController(configured_mpv_path=db.get_setting("mpv_path", ""))
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -144,6 +156,8 @@ def create_app(
             yield
         finally:
             await orchestrator.stop_all_watchers()
+            frame_extractor.close()
+            mpv_controller.close()
 
     app = FastAPI(
         title="Concert Remaster Studio v2.0",
@@ -158,6 +172,9 @@ def create_app(
     app.state.ws_hub = ws_hub
     app.state.orchestrator = orchestrator
     app.state.drive_service = drive_service
+    app.state.qa_runner = qa_runner
+    app.state.frame_extractor = frame_extractor
+    app.state.mpv_controller = mpv_controller
     app.state.started_at = started_at
     session_token_bytes = cfg.session_token.encode("utf-8")
 
@@ -384,6 +401,7 @@ def create_app(
                 current_volume_gib=body.current_volume_gib,
                 budget_override_ack=body.budget_override_ack,
                 dispatch_cloud=(body.dispatch_cloud or bool(body.dispatch_modal)),
+                canary_start_sec=body.canary_start_sec,
             )
             return JSONResponse(status_code=status_code, content=payload)
         except (ValueError, KeyError) as exc:
@@ -464,6 +482,218 @@ def create_app(
             tag="KILLSWITCH",
         )
         return {"kill_switch_frozen": False}
+
+    # ------------------------------------------------------------------
+    # Automated QA Lab & Dual-Path A/B Viewer (ADR-06 / ADR-07)
+    # ------------------------------------------------------------------
+
+    def _load_song_qa_context(song_id: str) -> dict[str, Any]:
+        with db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT s.id, s.batch_id, s.asset_id, s.status, s.temporal_policy,
+                       s.enable_rife_vfi, s.estimated_usd, s.actual_usd,
+                       s.output_mkv_path, s.output_mp4_path, s.canary_start_sec,
+                       s.qa_report_path, s.telemetry_json,
+                       b.name AS batch_name, b.preset_id,
+                       a.filename, a.file_path, a.staged_local_path, a.source_type,
+                       a.sar, a.dar, a.total_frames, a.width AS src_width, a.height AS src_height
+                FROM songs s
+                JOIN batches b ON b.id = s.batch_id
+                LEFT JOIN media_assets a ON a.id = s.asset_id
+                WHERE s.id = ?
+                """,
+                (song_id,),
+            ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Cancion no encontrada: {song_id}")
+
+        rec = dict(row)
+        raw_master = rec.get("output_mp4_path") or rec.get("output_mkv_path") or ""
+        master_path = Path(str(raw_master)) if raw_master else None
+        if master_path is None or not master_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="La cancion aun no cuenta con un archivo Master en disco.",
+            )
+
+        premaster_path: Path | None = None
+        if rec.get("source_type") == "GDRIVE_RCLONE" and rec.get("staged_local_path"):
+            cand = Path(str(rec["staged_local_path"]))
+            if cand.is_file():
+                premaster_path = cand
+        if premaster_path is None and rec.get("file_path"):
+            cand = Path(str(rec["file_path"]))
+            if cand.is_file():
+                premaster_path = cand
+
+        telemetry: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            telemetry = json.loads(str(rec.get("telemetry_json") or "{}"))
+        telemetry.setdefault("actual_usd", float(rec.get("actual_usd") or 0.0))
+        telemetry.setdefault("estimated_usd", float(rec.get("estimated_usd") or 0.0))
+        telemetry.setdefault("batch_name", str(rec.get("batch_name") or ""))
+        telemetry.setdefault("preset_id", str(rec.get("preset_id") or ""))
+        telemetry.setdefault("filename", str(rec.get("filename") or master_path.name))
+
+        is_canary = str(rec.get("preset_id") or "") == "canary-129f"
+        expected_frames: int | None = 129 if is_canary else (
+            int(rec["total_frames"]) if int(rec.get("total_frames") or 0) > 0 else None
+        )
+        if not is_canary and expected_frames and int(rec.get("enable_rife_vfi") or 0) == 1:
+            expected_frames = expected_frames * 2
+
+        return {
+            "song_id": str(rec["id"]),
+            "batch_id": str(rec["batch_id"]),
+            "preset_id": str(rec.get("preset_id") or ""),
+            "is_canary": is_canary,
+            "master_path": master_path,
+            "premaster_path": premaster_path,
+            "canary_start_sec": float(rec.get("canary_start_sec") or 0.0),
+            "expected_frames": expected_frames,
+            "expected_sar": str(rec.get("sar") or "") or None,
+            "expected_dar": str(rec.get("dar") or "") or None,
+            "qa_report_path": str(rec.get("qa_report_path") or "") or None,
+            "telemetry": telemetry,
+        }
+
+    @app.get("/api/qa/{song_id}/report")
+    async def get_qa_report(song_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
+        ctx = _load_song_qa_context(song_id)
+        master_path: Path = ctx["master_path"]
+        default_report_path = master_path.with_name(f"{master_path.stem}_qa_report.json")
+        cached_path = Path(ctx["qa_report_path"]) if ctx["qa_report_path"] else default_report_path
+
+        if (
+            not force
+            and cached_path.is_file()
+            and cached_path.stat().st_mtime >= master_path.stat().st_mtime
+        ):
+            with contextlib.suppress(Exception):
+                return json.loads(cached_path.read_text(encoding="utf-8"))
+
+        try:
+            report = await asyncio.to_thread(
+                qa_runner.run,
+                master_path,
+                song_id=ctx["song_id"],
+                batch_id=ctx["batch_id"],
+                premaster_path=ctx["premaster_path"],
+                expected_width=1800,
+                expected_height=1200,
+                expected_frames=ctx["expected_frames"],
+                expected_sar=ctx["expected_sar"],
+                expected_dar=ctx["expected_dar"],
+                canary_start_sec=ctx["canary_start_sec"],
+                telemetry=ctx["telemetry"],
+                report_path=default_report_path,
+                also_write_folder_report=True,
+            )
+        except Exception as exc:
+            logger.error("Fallo ejecutando QA Lab para %s: %s", song_id, exc)
+            raise HTTPException(status_code=500, detail=f"Error en auditoria QA: {exc}") from exc
+
+        now = utc_now_iso()
+        with db.write_tx() as conn:
+            conn.execute(
+                "UPDATE songs SET qa_report_path = ?, updated_at = ? WHERE id = ?",
+                (str(default_report_path), now, song_id),
+            )
+
+        await ws_hub.emit(
+            "qa.ready",
+            {
+                "song_id": song_id,
+                "batch_id": ctx["batch_id"],
+                "verdict": report.verdict,
+                "exit_code": report.exit_code,
+                "report_path": report.report_path,
+            },
+            tag="QA",
+        )
+        await ws_hub.emit_log(
+            "QA",
+            (
+                f"Auditoria QA [{report.verdict}] completada para {master_path.name} "
+                f"({report.atoms.width}x{report.atoms.height}, {report.atoms.nb_read_packets}f, "
+                f"alertas={len(report.alerts)})."
+            ),
+        )
+        return report.model_dump()
+
+    @app.get("/api/viewer/{song_id}/frame")
+    async def get_viewer_frame(
+        song_id: str,
+        track: Literal["premaster", "master"] = Query(default="master"),
+        frame: int = Query(default=0, ge=0),
+    ) -> Response:
+        ctx = _load_song_qa_context(song_id)
+        master_path: Path = ctx["master_path"]
+        try:
+            master_meta = await asyncio.to_thread(frame_extractor.get_source_meta, master_path)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Error leyendo metadatos del Master: {exc}") from exc
+
+        target_w = master_meta.width if master_meta.width > 0 else 1800
+        target_h = master_meta.height if master_meta.height > 0 else 1200
+
+        if track == "master":
+            src_path = master_path
+            start_sec = 0.0
+        else:
+            premaster_path: Path | None = ctx["premaster_path"]
+            if premaster_path is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="El archivo Premaster original no se encuentra disponible localmente.",
+                )
+            src_path = premaster_path
+            start_sec = ctx["canary_start_sec"]
+
+        try:
+            webp_bytes = await asyncio.to_thread(
+                frame_extractor.extract_frame,
+                src_path,
+                frame,
+                target_w=target_w,
+                target_h=target_h,
+                start_sec=start_sec,
+                fps=master_meta.fps,
+                max_frame_count=master_meta.total_frames or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"No se pudo decodificar el cuadro {frame} ({track}): {exc}",
+            ) from exc
+
+        return Response(
+            content=webp_bytes,
+            media_type="image/webp",
+            headers={"Cache-Control": "max-age=3600"},
+        )
+
+    @app.post("/api/viewer/{song_id}/mpv", response_model=MpvActionResult)
+    async def post_viewer_mpv(song_id: str, body: MpvControlRequest) -> MpvActionResult:
+        ctx = _load_song_qa_context(song_id)
+        mpv_controller.configured_mpv_path = db.get_setting("mpv_path", "")
+        if body.action == "status":
+            return await asyncio.to_thread(mpv_controller.status)
+        if body.action == "open":
+            return await asyncio.to_thread(
+                mpv_controller.open_comparison,
+                ctx["master_path"],
+                premaster_path=ctx["premaster_path"],
+                pts_s=body.pts_s,
+            )
+        if body.action == "seek":
+            return await asyncio.to_thread(mpv_controller.seek, float(body.pts_s or 0.0))
+        return await asyncio.to_thread(mpv_controller.pause)
 
     # ------------------------------------------------------------------
     # DPAPI + Fernet Credential Vault

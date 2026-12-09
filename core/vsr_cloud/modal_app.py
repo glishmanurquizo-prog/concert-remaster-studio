@@ -983,7 +983,7 @@ def format_rational_fps(fps: Fraction) -> str:
 
 
 def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
-    """Probe resolution, SAR/DAR, FPS, and packet count using ``ffprobe -count_packets``."""
+    """Probe resolution, SAR/DAR, FPS, duration, and packet count using ``ffprobe -count_packets``."""
     proc = subprocess.run(
         [
             "ffprobe",
@@ -993,7 +993,7 @@ def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
             "v:0",
             "-count_packets",
             "-show_entries",
-            "stream=nb_read_packets,width,height,sample_aspect_ratio,display_aspect_ratio,r_frame_rate,pix_fmt",
+            "stream=nb_read_packets,width,height,sample_aspect_ratio,display_aspect_ratio,r_frame_rate,pix_fmt,duration:format=duration",
             "-of",
             "json",
             str(video_path),
@@ -1004,22 +1004,40 @@ def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed for {video_path}: {proc.stderr.strip()}")
-    streams = json.loads(proc.stdout or "{}").get("streams", [])
+    payload = json.loads(proc.stdout or "{}")
+    streams = payload.get("streams", [])
     if not streams:
         raise RuntimeError(f"No video stream found in {video_path}")
     s = streams[0]
+    fmt = payload.get("format", {})
     sar = str(s.get("sample_aspect_ratio") or "1:1")
     if sar in ("0:1", "N/A", ""):
         sar = "1:1"
     dar = str(s.get("display_aspect_ratio") or "")
+    r_fps_str = str(s.get("r_frame_rate") or "30000/1001")
+    nb_packets = int(s.get("nb_read_packets") or 0)
+    duration_s = 0.0
+    for candidate in (s.get("duration"), fmt.get("duration")):
+        if candidate is not None and str(candidate) not in ("", "N/A"):
+            with contextlib.suppress(ValueError, TypeError):
+                val = float(candidate)
+                if val > 0:
+                    duration_s = val
+                    break
+    if duration_s <= 0.0 and nb_packets > 0:
+        with contextlib.suppress(ValueError, ZeroDivisionError):
+            fps_f = float(Fraction(r_fps_str))
+            if fps_f > 0:
+                duration_s = nb_packets / fps_f
     return {
         "width": int(s.get("width") or 0),
         "height": int(s.get("height") or 0),
-        "nb_read_packets": int(s.get("nb_read_packets") or 0),
+        "nb_read_packets": nb_packets,
         "sar": sar,
         "dar": dar,
-        "r_frame_rate": str(s.get("r_frame_rate") or "30000/1001"),
+        "r_frame_rate": r_fps_str,
         "pix_fmt": str(s.get("pix_fmt") or "unknown"),
+        "duration_s": round(duration_s, 6),
     }
 
 
@@ -1394,6 +1412,7 @@ def decode_and_prescale_video(
     *,
     target_h: int,
     target_w: int,
+    start_sec: float = 0.0,
     max_frames: int | None = None,
     force_cfr_fps: Fraction | None = None,
     device: str = "cuda",
@@ -1407,12 +1426,23 @@ def decode_and_prescale_video(
     import torch
     import torch.nn.functional as F
 
+    if start_sec < 0.0:
+        raise ValueError(f"start_sec must be >= 0.0, got {start_sec}")
+
     meta = probe_video_stream_metadata(video_path)
     src_w, src_h = int(meta["width"]), int(meta["height"])
     if src_w <= 0 or src_h <= 0:
         raise ValueError(f"Invalid source video dimensions {src_w}x{src_h} for {video_path}")
+    duration_s = float(meta.get("duration_s") or 0.0)
+    if start_sec > 0.0 and duration_s > 0.0 and start_sec >= duration_s:
+        raise ValueError(
+            f"start_sec={start_sec:.3f}s exceeds video duration {duration_s:.3f}s for {video_path}"
+        )
 
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video_path)]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if start_sec > 0.0:
+        cmd.extend(["-ss", f"{start_sec:.6f}"])
+    cmd.extend(["-i", str(video_path)])
     vf_parts: list[str] = []
     if force_cfr_fps is not None:
         vf_parts.append(f"fps={format_rational_fps(force_cfr_fps)}")
@@ -1860,6 +1890,7 @@ def run_seedvr2_video_inference(
     target_h: int,
     target_w: int,
     fps: Fraction,
+    start_sec: float = 0.0,
     trim_left: int = 0,
     trim_right: int = 0,
     max_frames: int | None = None,
@@ -1883,6 +1914,7 @@ def run_seedvr2_video_inference(
         video_path,
         target_h=target_h,
         target_w=target_w,
+        start_sec=start_sec,
         max_frames=max_frames,
         force_cfr_fps=force_cfr_fps,
         device=device,
@@ -2814,11 +2846,15 @@ def canary_129f(
     fps_den: int = 1001,
     sar: str = "",
     dar: str = "",
+    start_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Run real 129-frame CFR 30000/1001 ComfyUI + SeedVR2-3B MXFP8 canary and seal 10-bit MP4."""
     t0 = time.monotonic()
     lock = load_versions_lock()
     ast_res = run_build_time_vae_smoke_test(COMFYUI_DIR)
+
+    if start_sec < 0.0:
+        raise ValueError(f"canary_129f start_sec must be >= 0.0, got {start_sec}")
 
     if not input_relpath:
         raise ValueError(
@@ -2829,6 +2865,11 @@ def canary_129f(
         raise FileNotFoundError(f"Uploaded canary source video not found at {source_path}")
 
     source_meta = probe_video_stream_metadata(source_path)
+    duration_s = float(source_meta.get("duration_s") or 0.0)
+    if start_sec > 0.0 and duration_s > 0.0 and start_sec >= duration_s:
+        raise ValueError(
+            f"canary_129f start_sec={start_sec:.3f}s exceeds video duration {duration_s:.3f}s."
+        )
     effective_sar = sar or str(source_meta.get("sar") or "1:1")
     effective_dar = dar or str(source_meta.get("dar") or "")
     fps = Fraction(fps_num, fps_den)
@@ -2846,6 +2887,7 @@ def canary_129f(
         target_h=target_h,
         target_w=target_w,
         fps=fps,
+        start_sec=start_sec,
         max_frames=129,
         force_cfr_fps=fps,
         expected_useful_frames=129,
@@ -2897,6 +2939,7 @@ def canary_129f(
         "vae_ast_ok": ast_res.passed,
         "sar": effective_sar,
         "dar": effective_dar,
+        "start_sec": float(start_sec),
         "nvenc_stage2_ok": True,
         "nvenc_stage3_ok": True,
         "elapsed_s": round(time.monotonic() - t0, 3),

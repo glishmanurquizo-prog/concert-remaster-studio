@@ -14,6 +14,7 @@ interface MonitorPanelProps {
   onResumeBatch: (batchId: string) => Promise<void>;
   onRetryBatch: (batchId: string) => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
+  onOpenQA?: (songId: string) => void;
 }
 
 const LOG_TAGS: LogTag[] = ["TODOS", "STAGE-1", "GPU", "STAGE-3", "QA", "KILLSWITCH"];
@@ -38,6 +39,7 @@ export function MonitorPanel({
   onResumeBatch,
   onRetryBatch,
   onRevealPath,
+  onOpenQA,
 }: MonitorPanelProps) {
   const [activeTag, setActiveTag] = useState<LogTag>("TODOS");
   const [resumingId, setResumingId] = useState<string | null>(null);
@@ -477,6 +479,15 @@ export function MonitorPanel({
                                 >
                                   {song.output_mp4_path}
                                 </span>
+                                {onOpenQA && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenQA(song.id)}
+                                    className="btn-gemini-shimmer h-7 shrink-0 px-2.5 text-[11px]"
+                                  >
+                                    QA A/B
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => void onRevealPath(song.output_mp4_path!)}

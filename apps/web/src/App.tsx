@@ -12,6 +12,8 @@ import type {
   BatchDetail,
   BatchEstimateResponse,
   CloudStatusSnapshot,
+  DriveStageProgress,
+  DriveStageResponse,
   HealthStatus,
   KillSwitchReport,
   LogEntry,
@@ -42,6 +44,7 @@ export function App() {
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
+  const [driveStageProgress, setDriveStageProgress] = useState<DriveStageProgress | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [wsConnected, setWsConnected] = useState(false);
@@ -161,6 +164,8 @@ export function App() {
           } else if (msg.type === "gpu.slots") {
             const slots = (msg.payload.slots ?? []) as CloudStatusSnapshot["slots"];
             setCloud((prev) => (prev ? { ...prev, slots } : prev));
+          } else if (msg.type === "drive.stage.progress") {
+            setDriveStageProgress(msg.payload as unknown as DriveStageProgress);
           } else if (msg.type === "killswitch.status") {
             const report = msg.payload as unknown as KillSwitchReport;
             setLastKillReport(report);
@@ -256,6 +261,29 @@ export function App() {
       });
       setAssets(scanned);
       pushToast("Escaneo completado", `${scanned.length} activos listos en biblioteca.`);
+    } finally {
+      setLibraryBusy(false);
+    }
+  };
+
+  const handleStageDriveFiles = async (remotePaths: string[]): Promise<DriveStageResponse> => {
+    setLibraryBusy(true);
+    try {
+      const result = await apiRequest<DriveStageResponse>("/api/library/drive/stage", {
+        method: "POST",
+        body: JSON.stringify({ remote_paths: remotePaths }),
+      });
+      const updatedAssets = await apiRequest<MediaAsset[]>("/api/library/assets");
+      setAssets(updatedAssets);
+      if (result.staged_assets.length > 0) {
+        const newIds = result.staged_assets.map((a) => a.id);
+        setSelectedAssetIds((prev) => Array.from(new Set([...prev, ...newIds])));
+        pushToast(
+          "Staging completado",
+          `${result.staged_assets.length} archivo(s) listos en Biblioteca local.`
+        );
+      }
+      return result;
     } finally {
       setLibraryBusy(false);
     }
@@ -380,8 +408,10 @@ export function App() {
                 assets={assets}
                 selectedIds={selectedAssetIds}
                 busy={libraryBusy}
+                driveStageProgress={driveStageProgress}
                 onPickNative={handlePickNative}
                 onScanManualPaths={handleScanManualPaths}
+                onStageDriveFiles={handleStageDriveFiles}
                 onToggleSelect={(id) =>
                   setSelectedAssetIds((prev) =>
                     prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]

@@ -34,7 +34,63 @@ export interface MediaAsset {
   segment_count_600f: number;
   ai_traffic_light: TrafficLight;
   ai_notes: string;
+  source_type?: "LOCAL" | "GDRIVE_RCLONE";
+  remote_path?: string | null;
+  staged_local_path?: string | null;
   scanned_at: string;
+}
+
+export type DriveCategory = "PREMASTER" | "MASTER_DONE" | "RAW_DVD" | "OTHER";
+
+export interface DriveStatusResponse {
+  rclone_installed: boolean;
+  rclone_path: string | null;
+  remote_name: string;
+  base_folder: string;
+  remote_reachable: boolean;
+  staging_dir: string;
+  detail: string;
+}
+
+export interface DriveFolderEntry {
+  name: string;
+  remote_path: string;
+  mod_time: string;
+}
+
+export interface DriveFileEntry {
+  name: string;
+  remote_path: string;
+  size_bytes: number;
+  mod_time: string;
+  category: DriveCategory;
+  staged_local: boolean;
+  staged_local_path: string | null;
+}
+
+export interface DriveBrowseResponse {
+  remote_name: string;
+  current_path: string;
+  parent_path: string | null;
+  folders: DriveFolderEntry[];
+  files: DriveFileEntry[];
+}
+
+export interface DriveStageResponse {
+  staged_assets: MediaAsset[];
+  failed: Array<{ remote_path: string; error: string }>;
+}
+
+export interface DriveStageProgress {
+  remote_path: string;
+  filename: string;
+  percent: number;
+  speed: string;
+  eta: string;
+  status: "downloading" | "scanning" | "done" | "error";
+  local_path?: string;
+  asset_id?: string;
+  error?: string;
 }
 
 export interface PresetRecord {

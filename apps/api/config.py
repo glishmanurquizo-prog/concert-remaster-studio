@@ -31,6 +31,7 @@ class StudioSettings(BaseModel):
     vault_path: Path | None = None
     edge_profile_dir: Path | None = None
     outputs_dir: Path | None = None
+    staging_dir: Path | None = None
     web_dist_dir: Path = DEFAULT_WEB_DIST_DIR
     modal_app_name: str = "concert-remaster-studio-v2"
 
@@ -49,3 +50,7 @@ class StudioSettings(BaseModel):
     @property
     def resolved_outputs_dir(self) -> Path:
         return self.outputs_dir or (self.app_data_dir / "outputs")
+
+    @property
+    def resolved_staging_dir(self) -> Path:
+        return self.staging_dir or (self.app_data_dir / "staging")

@@ -119,26 +119,51 @@ class StudioDatabase:
             for sql_file in sql_files:
                 script = sql_file.read_text(encoding="utf-8")
                 conn.executescript(f"BEGIN IMMEDIATE;\n{script}\nCOMMIT;")
+            self._ensure_media_asset_columns(conn)
         finally:
             conn.close()
+
+    def _ensure_media_asset_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add GDRIVE_RCLONE columns for pre-existing Milestone 1.2 SQLite DBs."""
+        existing = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(media_assets);").fetchall()
+        }
+        additions = (
+            ("source_type", "TEXT NOT NULL DEFAULT 'LOCAL'"),
+            ("remote_path", "TEXT"),
+            ("staged_local_path", "TEXT"),
+        )
+        missing = [(col, ddl) for col, ddl in additions if col not in existing]
+        if not missing:
+            return
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for col, ddl in missing:
+                conn.execute(f"ALTER TABLE media_assets ADD COLUMN {col} {ddl};")
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     def _seed_defaults(self) -> None:
         now = utc_now_iso()
         with self.write_tx() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO app_settings (key, value, updated_at)
-                VALUES ('kill_switch_frozen', '0', ?)
-                """,
-                (now,),
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO app_settings (key, value, updated_at)
-                VALUES ('max_daily_usd', '25.0', ?)
-                """,
-                (now,),
-            )
+            for key, val in (
+                ("kill_switch_frozen", "0"),
+                ("max_daily_usd", "25.0"),
+                ("rclone_path", ""),
+                ("rclone_remote", "gdrive"),
+                ("rclone_base_folder", "REMASTERS"),
+            ):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (key, val, now),
+                )
             for preset in BUILTIN_PRESETS:
                 conn.execute(
                     """

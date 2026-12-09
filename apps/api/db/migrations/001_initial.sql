@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS media_assets (
     ai_traffic_light TEXT NOT NULL DEFAULT 'AMARILLO',
     ai_notes TEXT NOT NULL DEFAULT '',
     ffprobe_json TEXT NOT NULL DEFAULT '{}',
+    source_type TEXT NOT NULL DEFAULT 'LOCAL',
+    remote_path TEXT,
+    staged_local_path TEXT,
     scanned_at TEXT NOT NULL
 );
 

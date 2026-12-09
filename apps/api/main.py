@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import time
@@ -20,6 +21,12 @@ from apps.api.config import StudioSettings
 from apps.api.db.connection import StudioDatabase, utc_now_iso
 from apps.api.logging_utils import configure_studio_logging
 from apps.api.services.fs_picker_helper import PickerResult, pick_local_paths
+from apps.api.services.gdrive_rclone import (
+    DriveBrowseResponse,
+    DriveStageResponse,
+    DriveStatusResponse,
+    GDriveRcloneService,
+)
 from apps.api.services.media_scanner import (
     MediaAssetRecord,
     list_persisted_assets,
@@ -47,6 +54,10 @@ class PickRequest(BaseModel):
 
 class LibraryScanRequest(BaseModel):
     paths: list[str] = Field(default_factory=list)
+
+
+class DriveStageRequest(BaseModel):
+    remote_paths: list[str] = Field(default_factory=list)
 
 
 class PresetCreateRequest(BaseModel):
@@ -92,6 +103,7 @@ def create_app(
     settings: StudioSettings | None = None,
     *,
     orchestrator_kwargs: dict[str, Any] | None = None,
+    drive_service_kwargs: dict[str, Any] | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app bound to local SQLite WAL, DPAPI Vault, and WS Hub."""
     cfg = settings or StudioSettings()
@@ -109,6 +121,12 @@ def create_app(
         output_dir=cfg.resolved_outputs_dir,
         **(orchestrator_kwargs or {}),
     )
+    drive_service = GDriveRcloneService(
+        db=db,
+        ws_hub=ws_hub,
+        staging_dir=cfg.resolved_staging_dir,
+        **(drive_service_kwargs or {}),
+    )
 
     app = FastAPI(
         title="Concert Remaster Studio v2.0",
@@ -121,6 +139,7 @@ def create_app(
     app.state.vault = vault
     app.state.ws_hub = ws_hub
     app.state.orchestrator = orchestrator
+    app.state.drive_service = drive_service
     app.state.started_at = started_at
     session_token_bytes = cfg.session_token.encode("utf-8")
 
@@ -199,6 +218,40 @@ def create_app(
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Activo no encontrado.")
         return {"deleted": True, "asset_id": asset_id}
+
+    # ------------------------------------------------------------------
+    # Google Drive Real-Time Connector (rclone)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/drive/status", response_model=DriveStatusResponse)
+    async def get_drive_status() -> DriveStatusResponse:
+        return await asyncio.to_thread(drive_service.get_status)
+
+    @app.get("/api/drive/browse", response_model=DriveBrowseResponse)
+    async def get_drive_browse(path: str = Query(default="REMASTERS")) -> DriveBrowseResponse:
+        try:
+            return await asyncio.to_thread(drive_service.list_remote_files, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/library/drive/stage", response_model=DriveStageResponse)
+    async def post_library_drive_stage(body: DriveStageRequest) -> DriveStageResponse:
+        if not body.remote_paths:
+            raise HTTPException(
+                status_code=400,
+                detail="Debe seleccionar al menos un archivo de Google Drive.",
+            )
+        staged: list[MediaAssetRecord] = []
+        failed: list[dict[str, str]] = []
+        for remote_path in body.remote_paths:
+            try:
+                asset = await drive_service.stage_remote_file(remote_path)
+                staged.append(asset)
+            except Exception as exc:
+                failed.append({"remote_path": remote_path, "error": str(exc)})
+        return DriveStageResponse(staged_assets=staged, failed=failed)
 
     # ------------------------------------------------------------------
     # Presets (with Built-in Archival 45M + Canario 129f)

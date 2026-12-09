@@ -43,6 +43,9 @@ class MediaAssetRecord(BaseModel):
     segment_count_600f: int
     ai_traffic_light: Literal["VERDE", "AMARILLO", "ROJO"]
     ai_notes: str
+    source_type: Literal["LOCAL", "GDRIVE_RCLONE"] = "LOCAL"
+    remote_path: str | None = None
+    staged_local_path: str | None = None
     scanned_at: str
 
 
@@ -274,8 +277,9 @@ def scan_and_persist_assets(db: StudioDatabase, paths: Sequence[str]) -> list[Me
                     id, file_path, filename, duration_s, width, height,
                     fps_num, fps_den, sar, dar, pix_fmt, codec_name,
                     audio_codec, audio_channels, total_frames, segment_count_600f,
-                    ai_traffic_light, ai_notes, ffprobe_json, scanned_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_traffic_light, ai_notes, ffprobe_json,
+                    source_type, remote_path, staged_local_path, scanned_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_path) DO UPDATE SET
                     duration_s = excluded.duration_s,
                     width = excluded.width,
@@ -292,6 +296,9 @@ def scan_and_persist_assets(db: StudioDatabase, paths: Sequence[str]) -> list[Me
                     segment_count_600f = excluded.segment_count_600f,
                     ai_traffic_light = excluded.ai_traffic_light,
                     ai_notes = excluded.ai_notes,
+                    source_type = excluded.source_type,
+                    remote_path = COALESCE(excluded.remote_path, media_assets.remote_path),
+                    staged_local_path = COALESCE(excluded.staged_local_path, media_assets.staged_local_path),
                     scanned_at = excluded.scanned_at
                 """,
                 (
@@ -314,10 +321,88 @@ def scan_and_persist_assets(db: StudioDatabase, paths: Sequence[str]) -> list[Me
                     rec.ai_traffic_light,
                     rec.ai_notes,
                     "{}",
+                    rec.source_type,
+                    rec.remote_path,
+                    rec.staged_local_path,
                     rec.scanned_at,
                 ),
             )
     return list_persisted_assets(db)
+
+
+def scan_and_persist_staged_drive_asset(
+    db: StudioDatabase,
+    local_staged_path: Path,
+    remote_path: str,
+) -> MediaAssetRecord:
+    """Probe a staged Google Drive video with ``ffprobe`` and persist as ``GDRIVE_RCLONE``."""
+    resolved = local_staged_path.resolve()
+    probed = probe_media_file(resolved)
+    rec = probed.model_copy(
+        update={
+            "source_type": "GDRIVE_RCLONE",
+            "remote_path": remote_path,
+            "staged_local_path": str(resolved),
+        }
+    )
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json,
+                source_type, remote_path, staged_local_path, scanned_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_path) DO UPDATE SET
+                duration_s = excluded.duration_s,
+                width = excluded.width,
+                height = excluded.height,
+                fps_num = excluded.fps_num,
+                fps_den = excluded.fps_den,
+                sar = excluded.sar,
+                dar = excluded.dar,
+                pix_fmt = excluded.pix_fmt,
+                codec_name = excluded.codec_name,
+                audio_codec = excluded.audio_codec,
+                audio_channels = excluded.audio_channels,
+                total_frames = excluded.total_frames,
+                segment_count_600f = excluded.segment_count_600f,
+                ai_traffic_light = excluded.ai_traffic_light,
+                ai_notes = excluded.ai_notes,
+                source_type = 'GDRIVE_RCLONE',
+                remote_path = excluded.remote_path,
+                staged_local_path = excluded.staged_local_path,
+                scanned_at = excluded.scanned_at
+            """,
+            (
+                rec.id,
+                rec.file_path,
+                rec.filename,
+                rec.duration_s,
+                rec.width,
+                rec.height,
+                rec.fps_num,
+                rec.fps_den,
+                rec.sar,
+                rec.dar,
+                rec.pix_fmt,
+                rec.codec_name,
+                rec.audio_codec,
+                rec.audio_channels,
+                rec.total_frames,
+                rec.segment_count_600f,
+                rec.ai_traffic_light,
+                rec.ai_notes,
+                "{}",
+                rec.source_type,
+                rec.remote_path,
+                rec.staged_local_path,
+                rec.scanned_at,
+            ),
+        )
+    return rec
 
 
 def list_persisted_assets(db: StudioDatabase) -> list[MediaAssetRecord]:
@@ -328,7 +413,8 @@ def list_persisted_assets(db: StudioDatabase) -> list[MediaAssetRecord]:
             SELECT id, file_path, filename, duration_s, width, height,
                    fps_num, fps_den, sar, dar, pix_fmt, codec_name,
                    audio_codec, audio_channels, total_frames, segment_count_600f,
-                   ai_traffic_light, ai_notes, scanned_at
+                   ai_traffic_light, ai_notes, source_type, remote_path,
+                   staged_local_path, scanned_at
             FROM media_assets
             ORDER BY scanned_at DESC, filename ASC
             """
@@ -354,6 +440,9 @@ def list_persisted_assets(db: StudioDatabase) -> list[MediaAssetRecord]:
             segment_count_600f=int(r["segment_count_600f"]),
             ai_traffic_light=str(r["ai_traffic_light"]),  # type: ignore[arg-type]
             ai_notes=str(r["ai_notes"]),
+            source_type=str(r["source_type"] or "LOCAL"),  # type: ignore[arg-type]
+            remote_path=str(r["remote_path"]) if r["remote_path"] else None,
+            staged_local_path=str(r["staged_local_path"]) if r["staged_local_path"] else None,
             scanned_at=str(r["scanned_at"]),
         )
         for r in rows

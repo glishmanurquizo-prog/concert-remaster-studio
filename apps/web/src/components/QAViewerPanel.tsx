@@ -13,6 +13,14 @@ import {
 
 type ViewMode = "split" | "side_by_side" | "diff_x4";
 type LoupeZoom = 0 | 2 | 4;
+type TrackSource = "premaster" | "master" | "cinema_finish";
+type PreviewQuality = "fast" | "full";
+
+const TRACK_SOURCE_OPTIONS: { value: TrackSource; label: string; shortLabel: string }[] = [
+  { value: "premaster", label: "Original Premaster", shortLabel: "Premaster" },
+  { value: "master", label: "Master SeedVR2 (Sin acabado extra)", shortLabel: "Master SeedVR2" },
+  { value: "cinema_finish", label: "Acabado Cine ($0.00)", shortLabel: "Acabado Cine ($0.00)" },
+];
 
 interface CompletedSongOption {
   song: SongRecord;
@@ -137,6 +145,8 @@ export function QAViewerPanel({
   const [qaError, setQaError] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<ViewMode>("split");
+  const [trackA, setTrackA] = useState<TrackSource>("premaster");
+  const [trackB, setTrackB] = useState<TrackSource>("master");
   const [splitRatio, setSplitRatio] = useState<number>(0.5);
   const [loupeZoom, setLoupeZoom] = useState<LoupeZoom>(2);
   const [loupePos, setLoupePos] = useState<{ x: number; y: number } | null>(null);
@@ -152,42 +162,52 @@ export function QAViewerPanel({
 
   // Live ADR-08 Cinema Finish Lab ($0.00 local preview)
   const [labPreset, setLabPreset] = useState<CinemaFinishPresetName>(
-    "Archival Puro (Bypass 100%)"
+    "Micro-Detalle CAS + Cine"
   );
-  const [labCas, setLabCas] = useState<number>(0.0);
-  const [labSoftToe, setLabSoftToe] = useState<number>(0.0);
-  const [labContrast, setLabContrast] = useState<number>(1.0);
+  const [labCas, setLabCas] = useState<number>(0.48);
+  const [labSoftToe, setLabSoftToe] = useState<number>(0.003);
+  const [labContrast, setLabContrast] = useState<number>(1.07);
   const [labTemperature, setLabTemperature] = useState<number>(0.0);
-  const [labVibrance, setLabVibrance] = useState<number>(0.0);
-  const [labGrain, setLabGrain] = useState<number>(0.0);
+  const [labVibrance, setLabVibrance] = useState<number>(0.12);
+  const [labGrain, setLabGrain] = useState<number>(0.011);
+  const [labHalation, setLabHalation] = useState<number>(0.05);
+  const [labLutBlend, setLabLutBlend] = useState<number>(0);
   const [labDebugMask, setLabDebugMask] = useState<boolean>(false);
   const [labBusy, setLabBusy] = useState<boolean>(false);
   const [labError, setLabError] = useState<string | null>(null);
+  const [labRenderedQuality, setLabRenderedQuality] = useState<PreviewQuality>("fast");
+  const [labRenderMs, setLabRenderMs] = useState<number | null>(null);
 
-  const labActive = useMemo(() => {
-    if (labDebugMask) return true;
-    if (labPreset !== "Archival Puro (Bypass 100%)") return true;
-    return (
-      labCas > 0.0001 ||
-      labSoftToe > 0.00001 ||
-      Math.abs(labContrast - 1.0) > 0.0001 ||
-      Math.abs(labTemperature) > 0.0001 ||
-      Math.abs(labVibrance) > 0.0001 ||
-      labGrain > 0.0001
-    );
-  }, [labPreset, labCas, labSoftToe, labContrast, labTemperature, labVibrance, labGrain, labDebugMask]);
+  const cinemaTrackVisible = trackA === "cinema_finish" || trackB === "cinema_finish";
 
-  const applyLabPreset = useCallback((presetName: CinemaFinishPresetName) => {
-    const spec =
-      CINEMA_FINISH_PRESETS.find((p) => p.name === presetName) ?? CINEMA_FINISH_PRESETS[0];
-    setLabPreset(spec.name);
-    setLabCas(spec.defaults.cas_sharpness);
-    setLabSoftToe(spec.defaults.soft_toe);
-    setLabContrast(spec.defaults.filmic_contrast);
-    setLabTemperature(spec.defaults.temperature);
-    setLabVibrance(spec.defaults.oklab_vibrance);
-    setLabGrain(spec.defaults.grain_strength_luma);
+  const ensureCinemaTrackVisible = useCallback(() => {
+    setTrackB((prevB) => {
+      if (prevB === "cinema_finish") return prevB;
+      return "cinema_finish";
+    });
   }, []);
+
+  const applyLabPreset = useCallback(
+    (presetName: CinemaFinishPresetName, autoShow = true) => {
+      const spec =
+        CINEMA_FINISH_PRESETS.find((p) => p.name === presetName) ?? CINEMA_FINISH_PRESETS[0];
+      setLabPreset(spec.name);
+      setLabCas(spec.defaults.cas_sharpness);
+      setLabSoftToe(spec.defaults.soft_toe);
+      setLabContrast(spec.defaults.filmic_contrast);
+      setLabTemperature(spec.defaults.temperature);
+      setLabVibrance(spec.defaults.oklab_vibrance);
+      setLabGrain(spec.defaults.grain_strength_luma);
+      const organic = spec.name === "Cine Orgánico + Grano 35mm";
+      const microDetail = spec.name === "Micro-Detalle CAS + Cine" || spec.name === "Remate IA SPAN + Cine";
+      setLabHalation(organic ? 0.10 : microDetail ? 0.05 : 0);
+      setLabLutBlend(organic ? 0.35 : 0);
+      if (autoShow) {
+        ensureCinemaTrackVisible();
+      }
+    },
+    [ensureCinemaTrackVisible]
+  );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -199,6 +219,15 @@ export function QAViewerPanel({
     premaster: ImageBitmap | null;
     finishPreview: ImageBitmap | null;
   }>({ master: null, premaster: null, finishPreview: null });
+
+  // Non-aborting throttled preview queue refs (prevents infinite abort storms on slider drag)
+  const previewInFlightRef = useRef<boolean>(false);
+  const previewPendingRef = useRef<{ url: string; quality: PreviewQuality } | null>(null);
+  const previewLastCompletedUrlRef = useRef<string>("");
+  const previewThrottleTimerRef = useRef<number | null>(null);
+  const previewLastDispatchMonoRef = useRef<number>(0);
+  const previewEpochRef = useRef<number>(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   const totalFrames = Math.max(1, qaReport?.atoms.nb_read_packets ?? 129);
   const fpsFloat = qaReport?.atoms.fps_float && qaReport.atoms.fps_float > 0
@@ -282,6 +311,10 @@ export function QAViewerPanel({
         signal
       );
       const bmp = await createImageBitmap(blob);
+      if (signal.aborted) {
+        bmp.close();
+        return null;
+      }
       cache.set(key, bmp);
       while (cache.size > 64) {
         const oldestKey = cache.keys().next().value;
@@ -303,16 +336,46 @@ export function QAViewerPanel({
     []
   );
 
+  const resolveTrackBitmap = useCallback((source: TrackSource): ImageBitmap | null => {
+    if (source === "premaster") return currentBitmapsRef.current.premaster;
+    if (source === "cinema_finish") {
+      return currentBitmapsRef.current.finishPreview || currentBitmapsRef.current.master;
+    }
+    return currentBitmapsRef.current.master;
+  }, []);
+
+  const formatTrackBadge = useCallback(
+    (side: "A" | "B", source: TrackSource): string => {
+      if (source === "premaster") {
+        return premasterMissing
+          ? `${side} · Premaster no disponible localmente`
+          : `${side} · Original Premaster (zscale)`;
+      }
+      if (source === "master") {
+        return `${side} · Master SeedVR2 (Sin acabado extra)`;
+      }
+      if (labDebugMask) {
+        return `${side} · Mascara Dual C1 ($0.00)`;
+      }
+      const qualTag = labRenderedQuality === "full" ? "1:1" : "900px";
+      return `${side} · Acabado Cine ($0.00 · ${qualTag}) · ${labPreset}`;
+    },
+    [premasterMissing, labDebugMask, labRenderedQuality, labPreset]
+  );
+
   const renderMainCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    const master =
-      (labActive && currentBitmapsRef.current.finishPreview) ||
-      currentBitmapsRef.current.master;
-    const premaster = currentBitmapsRef.current.premaster;
-    if (!canvas || !master) return;
+    const bmpA = resolveTrackBitmap(trackA);
+    const bmpB = resolveTrackBitmap(trackB);
+    const anchor = currentBitmapsRef.current.master || bmpB || bmpA;
+    if (!canvas) return;
+    if (!anchor) {
+      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
 
-    const w = master.width;
-    const h = master.height;
+    const w = anchor.width;
+    const h = anchor.height;
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -324,15 +387,19 @@ export function QAViewerPanel({
     ctx.clearRect(0, 0, w, h);
 
     if (viewMode === "split") {
-      // Right: Master SeedVR2 Oklab 10-bit
-      ctx.drawImage(master, 0, 0, w, h);
+      if (bmpB) {
+        ctx.drawImage(bmpB, 0, 0, w, h);
+      } else {
+        ctx.fillStyle = "#0b101d";
+        ctx.fillRect(0, 0, w, h);
+      }
       const splitX = Math.round(w * splitRatio);
-      if (premaster) {
+      if (bmpA) {
         ctx.save();
         ctx.beginPath();
         ctx.rect(0, 0, splitX, h);
         ctx.clip();
-        ctx.drawImage(premaster, 0, 0, w, h);
+        ctx.drawImage(bmpA, 0, 0, w, h);
         ctx.restore();
       }
       // Luminous cool cyan/blue divider hairline
@@ -348,13 +415,18 @@ export function QAViewerPanel({
       ctx.restore();
     } else if (viewMode === "side_by_side") {
       const halfW = Math.floor(w / 2);
-      if (premaster) {
-        ctx.drawImage(premaster, 0, 0, premaster.width, premaster.height, 0, 0, halfW, h);
+      if (bmpA) {
+        ctx.drawImage(bmpA, 0, 0, bmpA.width, bmpA.height, 0, 0, halfW, h);
       } else {
         ctx.fillStyle = "#0b101d";
         ctx.fillRect(0, 0, halfW, h);
       }
-      ctx.drawImage(master, 0, 0, master.width, master.height, halfW, 0, w - halfW, h);
+      if (bmpB) {
+        ctx.drawImage(bmpB, 0, 0, bmpB.width, bmpB.height, halfW, 0, w - halfW, h);
+      } else {
+        ctx.fillStyle = "#0b101d";
+        ctx.fillRect(halfW, 0, w - halfW, h);
+      }
       ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -362,8 +434,8 @@ export function QAViewerPanel({
       ctx.lineTo(halfW + 0.5, h);
       ctx.stroke();
     } else if (viewMode === "diff_x4") {
-      if (!premaster) {
-        ctx.drawImage(master, 0, 0, w, h);
+      if (!bmpA || !bmpB) {
+        if (bmpB || bmpA) ctx.drawImage((bmpB || bmpA)!, 0, 0, w, h);
       } else {
         const offA = document.createElement("canvas");
         offA.width = w;
@@ -376,8 +448,8 @@ export function QAViewerPanel({
         if (ctxA && ctxB) {
           ctxA.imageSmoothingEnabled = false;
           ctxB.imageSmoothingEnabled = false;
-          ctxA.drawImage(premaster, 0, 0, w, h);
-          ctxB.drawImage(master, 0, 0, w, h);
+          ctxA.drawImage(bmpA, 0, 0, w, h);
+          ctxB.drawImage(bmpB, 0, 0, w, h);
           const imgA = ctxA.getImageData(0, 0, w, h);
           const imgB = ctxB.getImageData(0, 0, w, h);
           const out = ctx.createImageData(w, h);
@@ -399,15 +471,18 @@ export function QAViewerPanel({
         }
       }
     }
-  }, [viewMode, splitRatio, labActive]);
+  }, [viewMode, splitRatio, trackA, trackB, resolveTrackBitmap]);
 
   const renderLoupe = useCallback(() => {
     const loupeCanvas = loupeCanvasRef.current;
-    const master =
-      (labActive && currentBitmapsRef.current.finishPreview) ||
-      currentBitmapsRef.current.master;
-    const premaster = currentBitmapsRef.current.premaster;
-    if (!loupeCanvas || !master || loupeZoom === 0 || !loupePos) return;
+    const bmpA = resolveTrackBitmap(trackA);
+    const bmpB = resolveTrackBitmap(trackB);
+    const anchor = currentBitmapsRef.current.master || bmpB || bmpA;
+    if (!loupeCanvas || loupeZoom === 0 || !loupePos) return;
+    if (!anchor) {
+      loupeCanvas.getContext("2d")?.clearRect(0, 0, loupeCanvas.width, loupeCanvas.height);
+      return;
+    }
 
     const lSize = 216;
     if (loupeCanvas.width !== lSize || loupeCanvas.height !== lSize) {
@@ -419,23 +494,35 @@ export function QAViewerPanel({
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, lSize, lSize);
 
+    const refW = anchor.width;
+    const refH = anchor.height;
     const srcW = lSize / loupeZoom;
     const srcH = lSize / loupeZoom;
-    const sx = Math.max(0, Math.min(master.width - srcW, loupePos.x * master.width - srcW / 2));
-    const sy = Math.max(0, Math.min(master.height - srcH, loupePos.y * master.height - srcH / 2));
+    const sx = Math.max(0, Math.min(refW - srcW, loupePos.x * refW - srcW / 2));
+    const sy = Math.max(0, Math.min(refH - srcH, loupePos.y * refH - srcH / 2));
+
+    const drawNormalizedCrop = (bmp: ImageBitmap) => {
+      const rx = bmp.width / refW;
+      const ry = bmp.height / refH;
+      ctx.drawImage(bmp, sx * rx, sy * ry, srcW * rx, srcH * ry, 0, 0, lSize, lSize);
+    };
 
     if (viewMode === "diff_x4" && canvasRef.current) {
       ctx.drawImage(canvasRef.current, sx, sy, srcW, srcH, 0, 0, lSize, lSize);
     } else {
-      // Draw synchronized A (left half) vs B (right half) right inside the magnifier
-      ctx.drawImage(master, sx, sy, srcW, srcH, 0, 0, lSize, lSize);
-      if (premaster) {
+      if (bmpB) {
+        drawNormalizedCrop(bmpB);
+      } else {
+        ctx.fillStyle = "#0b101d";
+        ctx.fillRect(0, 0, lSize, lSize);
+      }
+      if (bmpA) {
         const half = Math.floor(lSize / 2);
         ctx.save();
         ctx.beginPath();
         ctx.rect(0, 0, half, lSize);
         ctx.clip();
-        ctx.drawImage(premaster, sx, sy, srcW, srcH, 0, 0, lSize, lSize);
+        drawNormalizedCrop(bmpA);
         ctx.restore();
 
         ctx.strokeStyle = "#38bdf8";
@@ -457,78 +544,172 @@ export function QAViewerPanel({
     ctx.moveTo(c, c - 8);
     ctx.lineTo(c, c + 8);
     ctx.stroke();
-  }, [loupeZoom, loupePos, viewMode, labActive]);
+  }, [loupeZoom, loupePos, viewMode, trackA, trackB, resolveTrackBitmap]);
 
-  // Live Cinema Finish Preview ($0.00 local GPU/CPU) -> Side B canvas
+  const redrawRef = useRef({ renderMainCanvas, renderLoupe });
   useEffect(() => {
-    if (!selectedSongId || !labActive) {
-      if (currentBitmapsRef.current.finishPreview) {
-        currentBitmapsRef.current.finishPreview.close();
-        currentBitmapsRef.current.finishPreview = null;
-      }
-      setLabBusy(false);
-      setLabError(null);
-      renderMainCanvas();
-      renderLoupe();
-      return;
-    }
+    redrawRef.current = { renderMainCanvas, renderLoupe };
+  }, [renderMainCanvas, renderLoupe]);
 
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      setLabBusy(true);
-      setLabError(null);
+  const buildPreviewFinishUrl = useCallback(
+    (quality: PreviewQuality): string | null => {
+      if (!selectedSongId) return null;
       const params = new URLSearchParams({
         frame: String(activeFrame),
         preset: labPreset,
+        quality,
         cas_sharpness: labCas.toFixed(4),
         soft_toe: labSoftToe.toFixed(5),
-        contrast: labContrast.toFixed(4),
+        filmic_contrast: labContrast.toFixed(4),
         temperature: labTemperature.toFixed(4),
-        vibrance: labVibrance.toFixed(4),
-        grain: labGrain.toFixed(4),
+        oklab_vibrance: labVibrance.toFixed(4),
+        grain_strength_luma: labGrain.toFixed(4),
+        halation_strength: labHalation.toFixed(4),
+        lut_blend: labLutBlend.toFixed(4),
         debug_mask: labDebugMask ? "true" : "false",
       });
+      return `/api/viewer/${encodeURIComponent(selectedSongId)}/preview-finish?${params.toString()}`;
+    },
+    [
+      selectedSongId,
+      activeFrame,
+      labPreset,
+      labCas,
+      labSoftToe,
+      labContrast,
+      labTemperature,
+      labVibrance,
+      labGrain,
+      labHalation,
+      labLutBlend,
+      labDebugMask,
+    ]
+  );
 
-      apiFetchBlob(
-        `/api/viewer/${encodeURIComponent(selectedSongId)}/preview-finish?${params.toString()}`,
-        controller.signal
-      )
-        .then((blob) => createImageBitmap(blob))
-        .then((bmp) => {
-          if (controller.signal.aborted) {
-            bmp.close();
-            return;
-          }
-          if (currentBitmapsRef.current.finishPreview) {
-            currentBitmapsRef.current.finishPreview.close();
-          }
-          currentBitmapsRef.current.finishPreview = bmp;
-          renderMainCanvas();
-          renderLoupe();
-        })
-        .catch((err) => {
-          if (controller.signal.aborted) return;
-          setLabError(
-            err instanceof Error
-              ? err.message
-              : "No se pudo calcular la vista previa de Acabado Cine."
-          );
-        })
-        .finally(() => {
-          if (!controller.signal.aborted) {
-            setLabBusy(false);
-          }
-        });
-    }, 110);
+  // Non-aborting sequential preview runner: never cancels an in-flight drag preview;
+  // coalesces latest pending slider state and runs it cleanly when current request settles.
+  const pumpPreviewQueue = useCallback(() => {
+    if (previewInFlightRef.current || previewThrottleTimerRef.current !== null) return;
+    const nextReq = previewPendingRef.current;
+    if (!nextReq) return;
+    previewPendingRef.current = null;
+    if (nextReq.url === previewLastCompletedUrlRef.current && currentBitmapsRef.current.finishPreview) {
+      setLabBusy(false);
+      return;
+    }
 
+    const epoch = previewEpochRef.current;
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    previewInFlightRef.current = true;
+    previewLastDispatchMonoRef.current = performance.now();
+    setLabBusy(true);
+    setLabError(null);
+    const t0 = performance.now();
+
+    apiFetchBlob(nextReq.url, controller.signal)
+      .then((blob) => createImageBitmap(blob))
+      .then((bmp) => {
+        if (controller.signal.aborted || previewEpochRef.current !== epoch) {
+          bmp.close();
+          return;
+        }
+        if (currentBitmapsRef.current.finishPreview) {
+          currentBitmapsRef.current.finishPreview.close();
+        }
+        currentBitmapsRef.current.finishPreview = bmp;
+        previewLastCompletedUrlRef.current = nextReq.url;
+        setLabRenderedQuality(nextReq.quality);
+        setLabRenderMs(Math.round(performance.now() - t0));
+        redrawRef.current.renderMainCanvas();
+        redrawRef.current.renderLoupe();
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || previewEpochRef.current !== epoch) return;
+        setLabError(
+          err instanceof Error
+            ? err.message
+            : "No se pudo calcular la vista previa de Acabado Cine."
+        );
+      })
+      .finally(() => {
+        if (previewEpochRef.current !== epoch) return;
+        previewAbortRef.current = null;
+        previewInFlightRef.current = false;
+        if (previewPendingRef.current) {
+          pumpPreviewQueue();
+        } else {
+          setLabBusy(false);
+        }
+      });
+  }, []);
+
+  const schedulePreviewFetch = useCallback(
+    (quality: PreviewQuality, immediate = false) => {
+      const url = buildPreviewFinishUrl(quality);
+      if (!url) return;
+      previewPendingRef.current = { url, quality };
+
+      if (previewThrottleTimerRef.current !== null) {
+        window.clearTimeout(previewThrottleTimerRef.current);
+        previewThrottleTimerRef.current = null;
+      }
+
+      if (immediate) {
+        pumpPreviewQueue();
+        return;
+      }
+
+      const elapsedSinceLast = performance.now() - previewLastDispatchMonoRef.current;
+      const waitMs = Math.max(0, 180 - elapsedSinceLast);
+      if (waitMs === 0) {
+        pumpPreviewQueue();
+      } else {
+        previewThrottleTimerRef.current = window.setTimeout(() => {
+          previewThrottleTimerRef.current = null;
+          pumpPreviewQueue();
+        }, waitMs);
+      }
+    },
+    [buildPreviewFinishUrl, pumpPreviewQueue]
+  );
+
+  // Reset the preview when its frame or visibility changes.
+  useEffect(() => {
+    previewEpochRef.current += 1;
+    previewPendingRef.current = null;
+    previewLastCompletedUrlRef.current = "";
+    currentBitmapsRef.current.finishPreview?.close();
+    currentBitmapsRef.current.finishPreview = null;
+    setLabBusy(false);
+    setLabError(null);
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    previewInFlightRef.current = false;
+    if (previewThrottleTimerRef.current !== null) {
+      window.clearTimeout(previewThrottleTimerRef.current);
+      previewThrottleTimerRef.current = null;
+    }
     return () => {
-      window.clearTimeout(timer);
-      controller.abort();
+      previewEpochRef.current += 1;
+      previewAbortRef.current?.abort();
+      if (previewThrottleTimerRef.current !== null) {
+        window.clearTimeout(previewThrottleTimerRef.current);
+      }
     };
+  }, [selectedSongId, activeFrame, cinemaTrackVisible]);
+
+  // Trigger throttled fast preview whenever Cinema Finish track is visible and params change
+  useEffect(() => {
+    if (!selectedSongId || !cinemaTrackVisible) {
+      setLabBusy(false);
+      return;
+    }
+    schedulePreviewFetch("fast", false);
   }, [
     selectedSongId,
     activeFrame,
-    labActive,
+    cinemaTrackVisible,
     labPreset,
     labCas,
     labSoftToe,
@@ -536,13 +717,24 @@ export function QAViewerPanel({
     labTemperature,
     labVibrance,
     labGrain,
+    labHalation,
+    labLutBlend,
     labDebugMask,
-    renderMainCanvas,
-    renderLoupe,
+    schedulePreviewFetch,
   ]);
+
+  const handleSliderRelease = useCallback(() => {
+    if (cinemaTrackVisible && loupeZoom > 0) {
+      schedulePreviewFetch("full", true);
+    }
+  }, [cinemaTrackVisible, loupeZoom, schedulePreviewFetch]);
 
   // Fetch Master + Premaster WebP Lossless bitmaps whenever song or frame changes
   useEffect(() => {
+    currentBitmapsRef.current.master = null;
+    currentBitmapsRef.current.premaster = null;
+    redrawRef.current.renderMainCanvas();
+    redrawRef.current.renderLoupe();
     if (!selectedSongId) return;
     const controller = new AbortController();
     setFrameBusy(true);
@@ -573,8 +765,8 @@ export function QAViewerPanel({
           setPremasterMissing(true);
         }
 
-        renderMainCanvas();
-        renderLoupe();
+        redrawRef.current.renderMainCanvas();
+        redrawRef.current.renderLoupe();
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -583,7 +775,7 @@ export function QAViewerPanel({
       });
 
     return () => controller.abort();
-  }, [selectedSongId, activeFrame, fetchBitmap, renderMainCanvas, renderLoupe]);
+  }, [selectedSongId, activeFrame, fetchBitmap]);
 
   useEffect(() => {
     renderMainCanvas();
@@ -806,7 +998,12 @@ export function QAViewerPanel({
                       <button
                         key={opt.zoom}
                         type="button"
-                        onClick={() => setLoupeZoom(opt.zoom)}
+                        onClick={() => {
+                        setLoupeZoom(opt.zoom);
+                        if (opt.zoom > 0 && cinemaTrackVisible) {
+                          schedulePreviewFetch("full", true);
+                        }
+                      }}
                         className={`segmented-item px-2.5 py-1 font-mono-tabular text-[11px] ${
                           loupeZoom === opt.zoom ? "segmented-item-active" : ""
                         }`}
@@ -848,6 +1045,123 @@ export function QAViewerPanel({
                       mpv 10-bit no detectado
                     </span>
                   )}
+                </div>
+              </div>
+
+              {/* Free A vs. B Comparator Bar: 3 Quick Presets + Independent Track A / Track B Selectors */}
+              <div
+                className="mb-3 space-y-2.5 rounded-2xl p-3"
+                style={{
+                  background: "var(--glass-card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        {
+                          label: "Premaster vs. Master",
+                          a: "premaster" as TrackSource,
+                          b: "master" as TrackSource,
+                        },
+                        {
+                          label: "Master vs. Acabado Cine",
+                          a: "master" as TrackSource,
+                          b: "cinema_finish" as TrackSource,
+                        },
+                        {
+                          label: "Premaster vs. Acabado Cine",
+                          a: "premaster" as TrackSource,
+                          b: "cinema_finish" as TrackSource,
+                        },
+                      ] as const
+                    ).map((quick) => {
+                      const active = trackA === quick.a && trackB === quick.b;
+                      return (
+                        <button
+                          key={quick.label}
+                          type="button"
+                          onClick={() => {
+                            setTrackA(quick.a);
+                            setTrackB(quick.b);
+                          }}
+                          className={`cursor-pointer rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-all ${
+                            active ? "btn-gemini-shimmer" : "btn-expressive"
+                          }`}
+                        >
+                          {quick.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {cinemaTrackVisible && (
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="font-mono-tabular text-[10px]"
+                        style={{ color: "var(--accent-cyan)" }}
+                      >
+                        {labRenderedQuality === "full"
+                          ? "1:1 Lossless"
+                          : "Rapido 900px"}
+                        {labRenderMs !== null ? ` · ${labRenderMs} ms` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={labBusy}
+                        onClick={() => schedulePreviewFetch("full", true)}
+                        className="btn-expressive h-7 px-2.5 text-[11px] font-semibold"
+                        title="Renderizar vista previa a resolucion completa 1:1 en WebP Lossless"
+                      >
+                        Refinar 1:1
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="flex items-center gap-2">
+                    <span
+                      className="shrink-0 font-mono-tabular text-[10px] font-semibold uppercase tracking-wide"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      Pista A (Izquierda)
+                    </span>
+                    <select
+                      aria-label="Pista A (Izquierda)"
+                      value={trackA}
+                      onChange={(e) => setTrackA(e.target.value as TrackSource)}
+                      className="studio-input h-8 flex-1 py-1 text-[11px] font-medium"
+                    >
+                      {TRACK_SOURCE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="flex items-center gap-2">
+                    <span
+                      className="shrink-0 font-mono-tabular text-[10px] font-semibold uppercase tracking-wide"
+                      style={{ color: "var(--accent-cyan)" }}
+                    >
+                      Pista B (Derecha)
+                    </span>
+                    <select
+                      aria-label="Pista B (Derecha)"
+                      value={trackB}
+                      onChange={(e) => setTrackB(e.target.value as TrackSource)}
+                      className="studio-input h-8 flex-1 py-1 text-[11px] font-medium"
+                    >
+                      {TRACK_SOURCE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 </div>
               </div>
 
@@ -913,10 +1227,8 @@ export function QAViewerPanel({
                     }}
                   >
                     {viewMode === "diff_x4"
-                      ? "RESIDUAL |Master - Premaster| x4"
-                      : premasterMissing
-                      ? "Premaster no disponible localmente"
-                      : "A · Original Premaster (zscale bicubic)"}
+                      ? `RESIDUAL |B - A| x4`
+                      : formatTrackBadge("A", trackA)}
                   </span>
 
                   <span
@@ -927,11 +1239,7 @@ export function QAViewerPanel({
                       border: "1px solid rgba(56, 189, 248, 0.48)",
                     }}
                   >
-                    {labActive
-                      ? labDebugMask
-                        ? "B · Mascara Dual C1 (Vista Previa $0.00)"
-                        : `B · Acabado Cine ($0.00) · ${labPreset}`
-                      : "B · Master SeedVR2 Oklab 10-bit"}
+                    {formatTrackBadge("B", trackB)}
                   </span>
                 </div>
 
@@ -1158,7 +1466,13 @@ export function QAViewerPanel({
                       aria-label="Ver Mascara Dual"
                       aria-checked={labDebugMask}
                       data-checked={labDebugMask ? "true" : "false"}
-                      onClick={() => setLabDebugMask((prev) => !prev)}
+                      onClick={() => {
+                        setLabDebugMask((prev) => {
+                          const next = !prev;
+                          if (next) ensureCinemaTrackVisible();
+                          return next;
+                        });
+                      }}
                       className="studio-switch"
                     >
                       <span className="studio-switch-thumb" />
@@ -1168,26 +1482,35 @@ export function QAViewerPanel({
                   <button
                     type="button"
                     onClick={() => {
-                      applyLabPreset(labPreset);
+                      applyLabPreset(labPreset, true);
                       setLabDebugMask(false);
                     }}
                     className="btn-expressive h-8 px-3 text-[11px]"
                   >
                     Restablecer preset
                   </button>
+
+                  <button
+                    type="button"
+                    disabled={labBusy || !cinemaTrackVisible}
+                    onClick={() => schedulePreviewFetch("full", true)}
+                    className="btn-gemini-shimmer h-8 px-3 text-[11px]"
+                  >
+                    Refinar 1:1
+                  </button>
                 </div>
               </div>
 
               {/* 5 Closed Presets Selector Pills */}
-              <div className="mt-3.5 flex flex-wrap gap-1.5">
+              <div className="mt-3 flex flex-wrap gap-1.5">
                 {CINEMA_FINISH_PRESETS.map((profile) => {
                   const selected = labPreset === profile.name;
                   return (
                     <button
                       key={profile.name}
                       type="button"
-                      onClick={() => applyLabPreset(profile.name)}
-                      className={`cursor-pointer rounded-xl px-3 py-1.5 text-[11px] font-medium transition-all ${
+                      onClick={() => applyLabPreset(profile.name, true)}
+                      className={`cursor-pointer rounded-xl px-2.5 py-1 text-[11px] font-medium transition-all ${
                         selected ? "btn-gemini-shimmer" : "btn-expressive"
                       }`}
                     >
@@ -1197,12 +1520,12 @@ export function QAViewerPanel({
                 })}
               </div>
 
-              {/* 6 Live Calibration Sliders */}
-              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {/* 6 Live Calibration Sliders — Compact 3x2 Grid */}
+              <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-3">
                 {[
                   {
                     id: "lab-cas",
-                    label: "Micro-Detalle (CAS)",
+                    label: "Micro-Detalle CAS",
                     value: labCas,
                     min: 0,
                     max: 0.85,
@@ -1212,7 +1535,7 @@ export function QAViewerPanel({
                   },
                   {
                     id: "lab-soft-toe",
-                    label: "Limpieza Humo (Soft-Toe)",
+                    label: "Limpieza Humo",
                     value: labSoftToe,
                     min: 0,
                     max: 0.008,
@@ -1222,7 +1545,7 @@ export function QAViewerPanel({
                   },
                   {
                     id: "lab-contrast",
-                    label: "Contraste Filmico",
+                    label: "Contraste",
                     value: labContrast,
                     min: 0.9,
                     max: 1.25,
@@ -1260,9 +1583,29 @@ export function QAViewerPanel({
                     fmt: (v: number) => v.toFixed(3),
                     onChange: setLabGrain,
                   },
+                  {
+                    id: "lab-halation",
+                    label: "Halación",
+                    value: labHalation,
+                    min: 0,
+                    max: 0.5,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabHalation,
+                  },
+                  {
+                    id: "lab-lut",
+                    label: "Mezcla LUT 2383",
+                    value: labLutBlend,
+                    min: 0,
+                    max: 1,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabLutBlend,
+                  },
                 ].map((slider) => (
-                  <div key={slider.id} className="glass-card rounded-2xl p-3">
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div key={slider.id} className="glass-card rounded-2xl px-3 py-2">
+                    <div className="mb-1 flex items-center justify-between gap-2">
                       <label
                         htmlFor={slider.id}
                         className="text-[11px] font-medium"
@@ -1284,7 +1627,12 @@ export function QAViewerPanel({
                       max={slider.max}
                       step={slider.step}
                       value={slider.value}
-                      onChange={(e) => slider.onChange(Number(e.target.value))}
+                      onChange={(e) => {
+                        ensureCinemaTrackVisible();
+                        slider.onChange(Number(e.target.value));
+                      }}
+                      onPointerUp={handleSliderRelease}
+                      onKeyUp={handleSliderRelease}
                       className="w-full cursor-pointer accent-blue-500"
                     />
                   </div>

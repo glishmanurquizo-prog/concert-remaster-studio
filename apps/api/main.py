@@ -8,12 +8,14 @@ import json
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
 
+import torch
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -49,8 +51,9 @@ from core.color_and_vfi.cinema_finish import (
     list_studio_presets,
     preview_single_frame,
     resolve_cinema_finish_config,
+    scale_config_for_resolution,
 )
-from core.qa_lab.frame_extractor import FrameExtractor, encode_rgb_chw_to_lossless_webp
+from core.qa_lab.frame_extractor import FrameExtractor, encode_rgb_chw_to_webp
 from core.qa_lab.mpv_ipc import MpvActionResult, MpvIpcController
 from core.qa_lab.runner import QALabRunner
 from core.vsr_cloud.budget_guard import TemporalPolicy
@@ -155,6 +158,7 @@ def create_app(
     )
     qa_runner = QALabRunner()
     frame_extractor = FrameExtractor()
+    preview_compute_lock = threading.Lock()
     mpv_controller = MpvIpcController(configured_mpv_path=db.get_setting("mpv_path", ""))
 
     @contextlib.asynccontextmanager
@@ -709,73 +713,145 @@ def create_app(
         song_id: str,
         frame: int = Query(default=0, ge=0),
         preset: str = Query(default=DEFAULT_CINEMA_FINISH_PRESET),
+        quality: Literal["fast", "full"] = Query(default="fast"),
+        source_track: Literal["master", "premaster"] | None = Query(default=None),
         cas_sharpness: float | None = Query(default=None, ge=0.0, le=1.0),
-        contrast: float | None = Query(default=None, ge=0.5, le=1.6),
         soft_toe: float | None = Query(default=None, ge=0.0, le=0.02),
-        grain: float | None = Query(default=None, ge=0.0, le=0.05),
+        filmic_contrast: float | None = Query(default=None, ge=0.5, le=1.6),
+        contrast: float | None = Query(default=None, ge=0.5, le=1.6),
         temperature: float | None = Query(default=None, ge=-1.0, le=1.0),
+        oklab_vibrance: float | None = Query(default=None, ge=-0.5, le=0.6),
         vibrance: float | None = Query(default=None, ge=-0.5, le=0.6),
+        grain_strength_luma: float | None = Query(default=None, ge=0.0, le=0.05),
+        grain: float | None = Query(default=None, ge=0.0, le=0.05),
+        halation_strength: float | None = Query(default=None, ge=0.0, le=0.5),
+        lut_blend: float | None = Query(default=None, ge=0.0, le=1.0),
         debug_mask: bool = Query(default=False),
     ) -> Response:
-        """Apply ADR-08 Cinema Finish live on local GPU/CPU ($0.00 Modal) and return Lossless WebP."""
+        """Apply ADR-08 Cinema Finish live on local GPU/CPU ($0.00 Modal) and return WebP.
+
+        - ``quality="fast"`` (default): runs at max 900px width with proportionally scaled kernels
+          and fast lossy WebP (q=90, method=0) for responsive <180 ms slider interaction.
+        - ``quality="full"``: runs at native Master canvas resolution (1800x1200) and WebP lossless
+          for 1:1 and 200%/400% loupe inspection.
+        """
         ctx = _load_song_qa_context(song_id, require_master=False)
         master_path: Path | None = ctx["master_path"]
         premaster_path: Path | None = ctx["premaster_path"]
 
+        eff_contrast = filmic_contrast if filmic_contrast is not None else contrast
+        eff_vibrance = oklab_vibrance if oklab_vibrance is not None else vibrance
+        eff_grain = grain_strength_luma if grain_strength_luma is not None else grain
+
         overrides: dict[str, Any] = {}
         if cas_sharpness is not None:
             overrides["cas_sharpness"] = float(cas_sharpness)
-        if contrast is not None:
-            overrides["filmic_contrast"] = float(contrast)
+        if eff_contrast is not None:
+            overrides["filmic_contrast"] = float(eff_contrast)
         if soft_toe is not None:
             overrides["soft_toe"] = float(soft_toe)
-        if grain is not None:
-            overrides["grain_strength_luma"] = float(grain)
+        if eff_grain is not None:
+            overrides["grain_strength_luma"] = float(eff_grain)
         if temperature is not None:
             overrides["temperature"] = float(temperature)
-        if vibrance is not None:
-            overrides["oklab_vibrance"] = float(vibrance)
+        if eff_vibrance is not None:
+            overrides["oklab_vibrance"] = float(eff_vibrance)
+        if halation_strength is not None:
+            overrides["halation_strength"] = float(halation_strength)
+        if lut_blend is not None:
+            overrides["lut_blend"] = float(lut_blend)
 
         try:
             finish_cfg = resolve_cinema_finish_config(preset, overrides or None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        src_path = master_path if master_path is not None else premaster_path
-        assert src_path is not None
-        start_sec = 0.0 if master_path is not None else float(ctx["canary_start_sec"])
+        if source_track == "premaster":
+            if premaster_path is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="El archivo Premaster original no se encuentra disponible localmente.",
+                )
+            src_path = premaster_path
+            resolved_source = "premaster"
+            start_sec = float(ctx["canary_start_sec"])
+        elif source_track == "master":
+            if master_path is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="La cancion aun no cuenta con un archivo Master en disco.",
+                )
+            src_path = master_path
+            resolved_source = "master"
+            start_sec = 0.0
+        else:
+            if master_path is not None:
+                src_path = master_path
+                resolved_source = "master"
+                start_sec = 0.0
+            else:
+                assert premaster_path is not None
+                src_path = premaster_path
+                resolved_source = "premaster"
+                start_sec = float(ctx["canary_start_sec"])
 
         try:
-            src_meta = await asyncio.to_thread(frame_extractor.get_source_meta, src_path)
+            # Align canvas resolution & fps to Master when available so A/B pixels match 1:1
+            ref_meta = await asyncio.to_thread(
+                frame_extractor.get_source_meta,
+                master_path if master_path is not None else src_path,
+            )
         except Exception as exc:
             raise HTTPException(
                 status_code=500, detail=f"Error leyendo metadatos para vista previa: {exc}"
             ) from exc
 
-        target_w = src_meta.width if src_meta.width > 0 else 1800
-        target_h = src_meta.height if src_meta.height > 0 else 1200
+        target_w = ref_meta.width if ref_meta.width > 0 else 1800
+        target_h = ref_meta.height if ref_meta.height > 0 else 1200
 
-        def _render_preview_webp() -> bytes:
-            frame_chw = frame_extractor.extract_frame_rgb_fp32(
-                src_path,
-                frame,
-                target_w=target_w,
-                target_h=target_h,
-                start_sec=start_sec,
-                fps=src_meta.fps,
-            )
-            result = preview_single_frame(
-                frame_chw,
-                finish_cfg,
-                return_debug_mask=debug_mask,
-                frame_idx=frame,
-            )
-            preview_chw = result[1] if debug_mask else result
-            assert not isinstance(preview_chw, tuple)
-            return encode_rgb_chw_to_lossless_webp(preview_chw)
+        def _render_preview_webp() -> tuple[bytes, float]:
+            t_start = time.monotonic()
+            with preview_compute_lock:
+                frame_chw = frame_extractor.extract_frame_rgb_fp32(
+                    src_path,
+                    frame,
+                    target_w=target_w,
+                    target_h=target_h,
+                    start_sec=start_sec,
+                    fps=ref_meta.fps,
+                    quality=quality,
+                    max_fast_width=900,
+                )
+                eff_cfg = finish_cfg
+                if quality == "fast" and target_w > 0:
+                    scale_factor = float(frame_chw.shape[2]) / float(target_w)
+                    eff_cfg = scale_config_for_resolution(finish_cfg, scale_factor)
+
+                compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                frame_dev = (
+                    frame_chw.to(device=compute_device, non_blocking=True)
+                    if compute_device.type == "cuda"
+                    else frame_chw
+                )
+                result = preview_single_frame(
+                    frame_dev,
+                    eff_cfg,
+                    return_debug_mask=debug_mask,
+                    frame_idx=frame,
+                )
+                preview_chw = result[1] if debug_mask else result
+                assert not isinstance(preview_chw, tuple)
+                webp = encode_rgb_chw_to_webp(
+                    preview_chw,
+                    lossless=(quality == "full"),
+                    quality=90,
+                    method=0,
+                )
+            elapsed_ms = (time.monotonic() - t_start) * 1000.0
+            return webp, elapsed_ms
 
         try:
-            webp_bytes = await asyncio.to_thread(_render_preview_webp)
+            webp_bytes, elapsed_ms = await asyncio.to_thread(_render_preview_webp)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -794,7 +870,9 @@ def create_app(
                 "X-Cinema-Finish-Preset": finish_cfg.preset_name.encode("ascii", "ignore").decode(
                     "ascii"
                 ),
-                "X-Cinema-Finish-Source": "master" if master_path is not None else "premaster",
+                "X-Cinema-Finish-Source": resolved_source,
+                "X-Cinema-Finish-Quality": quality,
+                "X-Cinema-Finish-Ms": f"{elapsed_ms:.1f}",
             },
         )
 

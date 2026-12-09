@@ -645,3 +645,50 @@ def test_qa_lab_runner_writes_default_qa_report_json_beside_video(tmp_path: Path
     assert mpv_status.action == "status"
     assert isinstance(mpv_status.mpv_available, bool)
     assert isinstance(Fraction(30000, 1001), Fraction)
+
+
+@pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg/ffprobe not installed")
+def test_mp4_atoms_passes_bt709_vui_nclc_and_sar_dar_8_9_with_3layers(tmp_path: Path) -> None:
+    """A 10-bit 1800x1200 MP4 encoded with all 3 BT.709 layers + SAR 8:9 / DAR 4:3 must PASS."""
+    from core.vsr_cloud.modal_app import build_stage3_master_nvenc_cmd
+
+    sealed = tmp_path / "dvd_ntsc_sealed_8_9.mp4"
+    production = build_stage3_master_nvenc_cmd(
+        "unused.txt", str(sealed), sar="8:9", dar="4:3",
+    )
+    metadata = []
+    for option in (
+        "-color_primaries", "-color_trc", "-colorspace", "-color_range",
+        "-bsf:v", "-aspect", "-tag:v", "-movflags",
+    ):
+        metadata.extend([option, production[production.index(option) + 1]])
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1800x1200:rate=30000/1001",
+            "-frames:v", "6",
+            "-vf", production[production.index("-vf") + 1],
+            "-c:v", "libx265", "-preset", "ultrafast", "-crf", "26",
+            "-pix_fmt", "yuv420p10le",
+            *metadata, str(sealed),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    rep = audit_mp4_atoms(
+        sealed,
+        expected_width=1800,
+        expected_height=1200,
+        expected_frames=6,
+        expected_sar="8:9",
+        expected_dar="4:3",
+    )
+    checks_by_name = {c.name: c for c in rep.checks}
+    assert checks_by_name["bt709_vui_nclc"].status == "PASS"
+    assert checks_by_name["sar_dar"].status == "PASS"
+    assert checks_by_name["mp4_faststart_moov"].status == "PASS"
+    assert rep.sar == "8:9"
+    assert rep.dar == "4:3"
+    assert rep.status == "PASS"

@@ -275,6 +275,7 @@ _OVERRIDE_ALIASES: dict[str, str] = {
     "lce": "lce_strength",
     "agx": "agx_inset_strength",
     "halation": "halation_strength",
+    "halation_sigma_r": "halation_sigma_px",
 }
 
 _VALID_CONFIG_FIELDS: frozenset[str] = frozenset(f.name for f in fields(CinemaFinishConfig))
@@ -353,7 +354,33 @@ def resolve_cinema_finish_config(
         if any_active_override:
             updates["bypass"] = False
 
+    if updates.get("lut_blend", 0.0) > 0.0 and not (
+        updates.get("lut_name", base.lut_name) or updates.get("lut_path", base.lut_path)
+    ):
+        updates["lut_name"] = "film_2383_rec709"
+
     return replace(base, **updates)
+
+
+def scale_config_for_resolution(
+    cfg: CinemaFinishConfig,
+    scale_factor: float,
+) -> CinemaFinishConfig:
+    """Scale spatial kernel radii/sigmas proportionally for downscaled fast previews.
+
+    Keeps visual parity between full resolution (e.g. 1800x1200) and fast preview
+    (e.g. 900x600 with ``scale_factor=0.5``) by scaling ``lce_radius``,
+    ``halation_sigma_px``, and ``grain_sigma_px``.
+    """
+    sf = float(scale_factor)
+    if not 0.0 < sf < 1.0 or cfg.bypass:
+        return cfg
+    return replace(
+        cfg,
+        lce_radius=max(1, round(cfg.lce_radius * sf)),
+        halation_sigma_px=max(1.0, cfg.halation_sigma_px * sf),
+        grain_sigma_px=max(0.25, cfg.grain_sigma_px * sf),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -442,12 +469,19 @@ def _dual_space_overshoot_clamp(
     candidate_lin: torch.Tensor,
     ref_lin: torch.Tensor,
     overshoot_limit: float,
+    *,
+    mn3: torch.Tensor | None = None,
+    mx3: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Clamp linear detail output so local 3x3 overshoot is ``<= overshoot_limit`` in linear AND display."""
     lim = max(0.0, float(overshoot_limit))
-    padded = F.pad(ref_lin, (1, 1, 1, 1), mode="replicate")
-    mx3 = F.max_pool2d(padded, kernel_size=3, stride=1)
-    mn3 = -F.max_pool2d(-padded, kernel_size=3, stride=1)
+    if mn3 is None or mx3 is None:
+        padded = F.pad(ref_lin, (1, 1, 1, 1), mode="replicate")
+        mx3 = F.max_pool2d(padded, kernel_size=3, stride=1)
+        mn3 = -F.max_pool2d(-padded, kernel_size=3, stride=1)
+
+    if lim == 0.0:
+        return torch.minimum(torch.maximum(candidate_lin, mn3), mx3)
 
     disp_lo = (mn3.clamp_min(0.0).pow(_INV_BT1886_GAMMA) - lim).clamp_min(0.0).pow(_BT1886_GAMMA)
     disp_hi = (mx3.clamp_min(0.0).pow(_INV_BT1886_GAMMA) + lim).clamp_max(1.0).pow(_BT1886_GAMMA)
@@ -606,7 +640,7 @@ def fidelityfx_cas_linear(
 
     cas_out = (e + w * (b + d + f + h)) / (1.0 + 4.0 * w).clamp_min(1e-6)
     blended = e + b_mix * (cas_out - e)
-    clamped = _dual_space_overshoot_clamp(blended, e, overshoot_limit)
+    clamped = _dual_space_overshoot_clamp(blended, e, overshoot_limit, mn3=mn_3x3, mx3=mx_3x3)
     return clamped.squeeze(0) if squeeze_batch else clamped
 
 
@@ -764,7 +798,19 @@ def apply_linear_halation(
     if s <= 0.0:
         return rgb_lin
     hl = (rgb_lin - float(threshold)).clamp_min(0.0)
-    blurred = _gaussian_blur_separable(hl, sigma_px=sigma_px, normalize_mode="l1")
+    _, _, height, width = hl.shape
+    if sigma_px >= 4.0 and height >= 16 and width >= 16:
+        # Half-resolution separable Gaussian blur is visually identical for wide halation
+        # scatter (sigma >= 4px) while cutting CPU/GPU FLOPs by ~8x.
+        hl_half = F.avg_pool2d(hl, kernel_size=2, stride=2, ceil_mode=True)
+        blurred_half = _gaussian_blur_separable(
+            hl_half, sigma_px=sigma_px * 0.5, normalize_mode="l1"
+        )
+        blurred = F.interpolate(
+            blurred_half, size=(height, width), mode="bilinear", align_corners=False
+        )
+    else:
+        blurred = _gaussian_blur_separable(hl, sigma_px=sigma_px, normalize_mode="l1")
     scatter = torch.tensor([1.0, 0.28, 0.05], dtype=torch.float32, device=rgb_lin.device).view(
         1, 3, 1, 1
     )
@@ -907,19 +953,22 @@ class CubeLUT3D:
 
     @classmethod
     @torch.no_grad()
+    @lru_cache(maxsize=8)
     def create_builtin_film_2383(
         cls,
         size: int = 33,
         device: torch.device | str = "cpu",
     ) -> CubeLUT3D:
-        """Deterministically synthesize the built-in ``film_2383_rec709`` print LUT (``size^3``).
+        """Deterministically synthesize (and cache) the built-in ``film_2383_rec709`` LUT (``size^3``).
 
-        Preserves the neutral gray axis (``R == G == B`` -> ``R_out == G_out == B_out``)
+        Cached per ``(size, device)`` in module memory so interactive previews never rebuild
+        the 33^3 table. Preserves the neutral gray axis (``R == G == B`` -> ``R_out == G_out == B_out``)
         while imparting Kodak 2383 print contrast and chromatic hue shaping (richer cyan-teal
         blues, warm filmic midtone separation, controlled highlight saturation).
         """
         n = int(size)
-        grid = torch.linspace(0.0, 1.0, n, dtype=torch.float32, device=device)
+        dev = torch.device(device)
+        grid = torch.linspace(0.0, 1.0, n, dtype=torch.float32, device=dev)
         rr, gg, bb = torch.meshgrid(grid, grid, grid, indexing="ij")
         rgb = torch.stack((rr, gg, bb), dim=-1)  # (N, N, N, 3)
 
@@ -1107,12 +1156,16 @@ class CubeLUT3D:
         return out_hwc
 
 
-@lru_cache(maxsize=8)
-def _load_cached_lut(lut_name: str | None, lut_path: str | None) -> CubeLUT3D | None:
+@lru_cache(maxsize=16)
+def _load_cached_lut(
+    lut_name: str | None,
+    lut_path: str | None,
+    device_str: str = "cpu",
+) -> CubeLUT3D | None:
     if lut_path:
-        return CubeLUT3D.from_cube_file(lut_path)
+        return CubeLUT3D.from_cube_file(lut_path, device=device_str)
     if lut_name == "film_2383_rec709":
-        return CubeLUT3D.create_builtin_film_2383(size=33)
+        return CubeLUT3D.create_builtin_film_2383(size=33, device=device_str)
     return None
 
 
@@ -1182,7 +1235,7 @@ def apply_filmic_grading_graph(
 
     # 8b. CubeLUT3D with real 6-case Sakamoto tetrahedral interpolation
     if cfg.lut_blend > 0.0:
-        lut = lut_override or _load_cached_lut(cfg.lut_name, cfg.lut_path)
+        lut = lut_override or _load_cached_lut(cfg.lut_name, cfg.lut_path, str(disp.device))
         if lut is not None:
             lut_out = lut.to(disp.device).apply(disp, channels_first=True)
             mix = max(0.0, min(1.0, float(cfg.lut_blend)))
@@ -1403,7 +1456,7 @@ class CinemaFinishPipeline:
                 radius=cfg.lce_radius,
                 eps=cfg.lce_eps,
                 strength=cfg.lce_strength,
-                overshoot_limit=cfg.cas_overshoot_limit,
+                overshoot_limit=0.0,
             )
         if cfg.cas_sharpness > 0.0 and cfg.cas_blend > 0.0:
             lin_det = fidelityfx_cas_linear(
@@ -1413,8 +1466,8 @@ class CinemaFinishPipeline:
                 overshoot_limit=cfg.cas_overshoot_limit,
             )
 
-        # Enforce combined overshoot bound against original linear input
-        lin_det = _dual_space_overshoot_clamp(lin_det, lin, cfg.cas_overshoot_limit)
+        if cfg.lce_strength > 0.0 and cfg.cas_sharpness > 0.0 and cfg.cas_blend > 0.0:
+            lin_det = _dual_space_overshoot_clamp(lin_det, lin, cfg.cas_overshoot_limit)
         disp_det = bt1886_inv_eotf(lin_det)
         hp = disp_det - x
 

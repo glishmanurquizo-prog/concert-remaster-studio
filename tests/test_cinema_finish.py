@@ -505,3 +505,153 @@ def test_adr08_hard_bans_enforced() -> None:
     s3_cmd = build_stage3_master_nvenc_cmd("concat.txt", "out_s3.mp4", fps=Fraction(60000, 1001))
     assert "uhq" not in s2_cmd
     assert "uhq" not in s3_cmd
+
+
+def test_builtin_lut_2383_is_cached_in_memory() -> None:
+    """CubeLUT3D.create_builtin_film_2383(33) must return the cached singleton per (size, device)."""
+    lut_a = CubeLUT3D.create_builtin_film_2383(size=33, device="cpu")
+    lut_b = CubeLUT3D.create_builtin_film_2383(size=33, device="cpu")
+    assert lut_a is lut_b
+
+
+@pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="FFmpeg required for fast/full preview test")
+def test_preview_finish_fast_vs_full_source_track_and_slider_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify quality=fast|full, source_track=master|premaster, RAM cache hit, and all slider overrides."""
+    client, settings, headers = _make_test_client(tmp_path)
+
+    # Encode a 1800x1200 master and a distinct-color premaster so source_track is verifiable
+    premaster_mp4 = tmp_path / "dvd_premaster.mp4"
+    master_mp4 = settings.resolved_outputs_dir / "hd_master.mp4"
+    master_mp4.parent.mkdir(parents=True, exist_ok=True)
+    _encode_tiny_mp4(premaster_mp4, width=320, height=240, frames=3)
+    _encode_tiny_mp4(master_mp4, width=1800, height=1200, frames=3)
+
+    scan_resp = client.post(
+        "/api/library/scan",
+        headers=headers,
+        json={"paths": [str(premaster_mp4)]},
+    )
+    assert scan_resp.status_code == 200
+    asset_id = scan_resp.json()[0]["id"]
+
+    launch_resp = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Fast Preview Test",
+            "asset_ids": [asset_id],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "dispatch_cloud": False,
+        },
+    )
+    assert launch_resp.status_code == 201
+    song_id = launch_resp.json()["songs"][0]["id"]
+
+    with client.app.state.db.write_tx() as conn:
+        conn.execute(
+            "UPDATE songs SET output_mp4_path = ?, updated_at = ? WHERE id = ?",
+            (str(master_mp4), utc_now_iso(), song_id),
+        )
+
+    # Spy on _decode_single_rgb_fp32 to prove slider drags hit RAM cache without re-invoking FFmpeg
+    extractor = client.app.state.frame_extractor
+    decode_calls: list[tuple[int, int]] = []
+    orig_decode = extractor._decode_single_rgb_fp32
+
+    def _spy_decode(*args, **kwargs):
+        decode_calls.append((int(kwargs["target_w"]), int(kwargs["target_h"])))
+        return orig_decode(*args, **kwargs)
+
+    monkeypatch.setattr(extractor, "_decode_single_rgb_fp32", _spy_decode)
+
+    # 1. quality=fast decodes ONCE at 900x600 (<= 900px width)
+    fast_base = client.get(
+        f"/api/viewer/{song_id}/preview-finish",
+        headers=headers,
+        params={
+            "frame": 0,
+            "preset": "Archival Puro (Bypass 100%)",
+            "quality": "fast",
+            "source_track": "master",
+        },
+    )
+    assert fast_base.status_code == 200
+    assert fast_base.headers["x-cinema-finish-quality"] == "fast"
+    assert fast_base.headers["x-cinema-finish-source"] == "master"
+    assert fast_base.content[:4] == b"RIFF" and fast_base.content[8:12] == b"WEBP"
+    assert decode_calls == [(900, 600)]
+
+    # 2. Applying all slider overrides on the same frame MUST NOT call FFmpeg decode again!
+    fast_graded = client.get(
+        f"/api/viewer/{song_id}/preview-finish",
+        headers=headers,
+        params={
+            "frame": 0,
+            "preset": "Cine Orgánico + Grano 35mm",
+            "quality": "fast",
+            "source_track": "master",
+            "cas_sharpness": 0.62,
+            "soft_toe": 0.005,
+            "filmic_contrast": 1.18,
+            "temperature": 0.25,
+            "oklab_vibrance": 0.22,
+            "grain_strength_luma": 0.020,
+            "halation_strength": 0.12,
+            "lut_blend": 0.45,
+        },
+    )
+    assert fast_graded.status_code == 200
+    assert fast_graded.headers["x-cinema-finish-quality"] == "fast"
+    assert decode_calls == [(900, 600)], "Slider update must reuse cached fast tensor without FFmpeg!"
+    assert fast_graded.content != fast_base.content
+
+    # 3. quality=full decodes native 1800x1200 and emits lossless WebP (VP8L)
+    full_resp = client.get(
+        f"/api/viewer/{song_id}/preview-finish",
+        headers=headers,
+        params={
+            "frame": 0,
+            "preset": "Micro-Detalle CAS + Cine",
+            "quality": "full",
+            "source_track": "master",
+        },
+    )
+    assert full_resp.status_code == 200
+    assert full_resp.headers["x-cinema-finish-quality"] == "full"
+    assert b"VP8L" in full_resp.content[:24]
+    assert len(full_resp.content) > len(fast_graded.content)
+    assert (1800, 1200) in decode_calls
+
+    # 4. source_track=premaster explicitly renders Cinema Finish over the premaster video
+    pre_resp = client.get(
+        f"/api/viewer/{song_id}/preview-finish",
+        headers=headers,
+        params={
+            "frame": 0,
+            "preset": "Micro-Detalle CAS + Cine",
+            "quality": "fast",
+            "source_track": "premaster",
+        },
+    )
+    assert pre_resp.status_code == 200
+    assert pre_resp.headers["x-cinema-finish-source"] == "premaster"
+    assert pre_resp.content[:4] == b"RIFF" and pre_resp.content[8:12] == b"WEBP"
+
+
+@pytest.mark.parametrize(("slider", "value"), [
+    ("cas_sharpness", 0.92), ("soft_toe", 0.017), ("filmic_contrast", 1.30),
+    ("temperature", 0.7), ("oklab_vibrance", 0.5), ("grain_strength_luma", 0.04),
+    ("halation_strength", 0.41), ("lut_blend", 0.95),
+])
+def test_each_finish_slider_changes_preview(slider: str, value: float) -> None:
+    frame = torch.rand((3, 24, 32), generator=torch.Generator().manual_seed(8))
+    preset = "Micro-Detalle CAS + Cine"
+    base = preview_single_frame(frame, resolve_cinema_finish_config(preset))
+    adjusted = preview_single_frame(frame, resolve_cinema_finish_config(preset, {slider: value}))
+    assert isinstance(base, torch.Tensor)
+    assert isinstance(adjusted, torch.Tensor)
+    assert (adjusted - base).abs().max() > 1e-5

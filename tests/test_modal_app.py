@@ -332,8 +332,8 @@ def test_atomic_write_bytes_creates_clean_file_without_leftover_tmp(tmp_path: Pa
 def test_stage2_stream_preserves_exact_packet_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real_command = modal_app.build_stage2_nvenc_cmd
 
-    def cpu_command(output: str, *, width: int, height: int, fps) -> list[str]:
-        cmd = real_command(output, width=width, height=height, fps=fps)
+    def cpu_command(output: str, *, width: int, height: int, fps, **aspect) -> list[str]:
+        cmd = real_command(output, width=width, height=height, fps=fps, **aspect)
         return [*cmd[:cmd.index("-c:v")], "-c:v", "ffv1", "-pix_fmt", "yuv420p10le", output]
 
     monkeypatch.setattr(modal_app, "build_stage2_nvenc_cmd", cpu_command)
@@ -515,8 +515,8 @@ def test_end_to_end_real_video_inference_without_pt_files(
 
     real_cmd = modal_app.build_stage2_nvenc_cmd
 
-    def cpu_cmd(output: str, *, width: int, height: int, fps) -> list[str]:
-        cmd = real_cmd(output, width=width, height=height, fps=fps)
+    def cpu_cmd(output: str, *, width: int, height: int, fps, **aspect) -> list[str]:
+        cmd = real_cmd(output, width=width, height=height, fps=fps, **aspect)
         return [*cmd[: cmd.index("-c:v")], "-c:v", "ffv1", "-pix_fmt", "yuv420p10le", output]
 
     monkeypatch.setattr(modal_app, "build_stage2_nvenc_cmd", cpu_cmd)
@@ -1015,9 +1015,9 @@ def test_5d_decode_normalization_padding_crop_and_volume_commit(
     seen_nvenc_dims: list[tuple[int, int]] = []
     real_cmd = modal_app.build_stage2_nvenc_cmd
 
-    def cpu_cmd(output: str, *, width: int, height: int, fps) -> list[str]:
+    def cpu_cmd(output: str, *, width: int, height: int, fps, **aspect) -> list[str]:
         seen_nvenc_dims.append((width, height))
-        cmd = real_cmd(output, width=width, height=height, fps=fps)
+        cmd = real_cmd(output, width=width, height=height, fps=fps, **aspect)
         assert f"{width}x{height}" in cmd
         return [*cmd[: cmd.index("-c:v")], "-c:v", "ffv1", "-pix_fmt", "yuv420p10le", output]
 
@@ -1145,3 +1145,54 @@ def test_prescale_keeps_sub_8bit_steps_and_pads_short_canary(tmp_path: Path) -> 
     assert ref.shape == (9, 16, 32, 3)
     assert ref[0, 0, :, 0].unique().numel() > 16
     assert torch.equal(padded, ref[0:1].expand_as(ref))
+
+
+def test_canary_and_stage_nvenc_enforce_3layer_bt709_and_sar_8_9() -> None:
+    """Canary/Stage 3 and Stage 2 NVENC commands must emit all 3 BT.709 layers + SAR 8:9 / DAR 4:3."""
+    s3_cmd = build_stage3_master_nvenc_cmd(
+        "canary_concat.txt",
+        "canary_129f.mp4",
+        fps=NTSC_2997,
+        sar="8:9",
+        dar="4:3",
+    )
+    s3_str = " ".join(s3_cmd)
+    for required in (
+        "-color_primaries bt709",
+        "-color_trc bt709",
+        "-colorspace bt709",
+        "-color_range tv",
+        "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0:sample_aspect_ratio=8/9",
+        "-movflags +write_colr+faststart",
+        "setsar=8/9",
+        "-aspect 4:3",
+    ):
+        assert required in s3_str, f"Missing required bitstream/container flag: {required}"
+    assert "uhq" not in s3_cmd
+
+    s2_cmd = build_stage2_nvenc_cmd(
+        "seg_0000.mp4",
+        width=1800,
+        height=1200,
+        fps=NTSC_2997,
+        sar="8:9",
+        dar="4:3",
+    )
+    s2_str = " ".join(s2_cmd)
+    for required in (
+        "-color_primaries bt709",
+        "-color_trc bt709",
+        "-colorspace bt709",
+        "-color_range tv",
+        "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0:sample_aspect_ratio=8/9",
+        "-movflags +write_colr+faststart",
+        "setsar=8/9",
+        "-aspect 4:3",
+    ):
+        assert required in s2_str, f"Missing Stage 2 bitstream flag: {required}"
+    assert "uhq" not in s2_cmd
+
+
+def test_stage2_matroska_omits_mp4_muxer_flags() -> None:
+    command = build_stage2_nvenc_cmd("segment.mkv", width=1800, height=1200)
+    assert "-movflags" not in command

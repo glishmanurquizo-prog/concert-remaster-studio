@@ -148,8 +148,9 @@ class FrameExtractor:
         self.prefetch_radius = max(0, int(prefetch_radius))
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, int, int, int, float, str], bytes] = OrderedDict()
-        self._rgb_cache: OrderedDict[tuple[str, int, int, int, float, str], torch.Tensor] = OrderedDict()
-        self._meta_cache: dict[tuple[str, float], SourceColorMeta] = {}
+        self._rgb_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str], torch.Tensor] = OrderedDict()
+        self._rgb_fast_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str], torch.Tensor] = OrderedDict()
+        self._meta_cache: OrderedDict[tuple[str, int, int], SourceColorMeta] = OrderedDict()
         self._inflight: set[tuple[str, int, int, int, float, str]] = set()
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(prefetch_workers)),
@@ -160,15 +161,18 @@ class FrameExtractor:
         path = Path(video_path).resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Archivo de video no encontrado: {path}")
-        mtime = path.stat().st_mtime
-        meta_key = (str(path), mtime)
+        stat = path.stat()
+        meta_key = (str(path), stat.st_mtime_ns, stat.st_size)
         with self._lock:
             cached = self._meta_cache.get(meta_key)
-        if cached is not None:
-            return cached
+            if cached is not None:
+                self._meta_cache.move_to_end(meta_key)
+                return cached
         meta = probe_source_color_meta(path)
         with self._lock:
             self._meta_cache[meta_key] = meta
+            while len(self._meta_cache) > 64:
+                self._meta_cache.popitem(last=False)
         return meta
 
     def _decode_single_webp(
@@ -430,6 +434,23 @@ class FrameExtractor:
         tensor = torch.from_numpy(arr).to(dtype=torch.float32).div_(65535.0)
         return tensor.permute(2, 0, 1).contiguous()
 
+    @staticmethod
+    def compute_fast_dimensions(
+        target_w: int,
+        target_h: int,
+        *,
+        max_fast_width: int = 900,
+    ) -> tuple[int, int, float]:
+        """Compute even-dimension fast preview size (max width ``900 px``) and scale factor."""
+        w = max(2, int(target_w))
+        h = max(2, int(target_h))
+        if w <= max_fast_width:
+            return w, h, 1.0
+        scale = float(max_fast_width) / float(w)
+        fast_w = max(2, int(round(w * scale)) // 2 * 2)
+        fast_h = max(2, int(round(h * scale)) // 2 * 2)
+        return fast_w, fast_h, float(fast_w) / float(w)
+
     def extract_frame_rgb_fp32(
         self,
         video_path: Path,
@@ -439,8 +460,15 @@ class FrameExtractor:
         target_h: int = 1200,
         start_sec: float = 0.0,
         fps: Fraction | None = None,
+        quality: str = "full",
+        max_fast_width: int = 900,
     ) -> torch.Tensor:
-        """Extract exact ``frame_index`` as cached FP32 ``(3, H, W)`` tensor in ``[0, 1]``."""
+        """Extract exact ``frame_index`` as cached FP32 ``(3, H, W)`` tensor in ``[0, 1]``.
+
+        Supports ``quality="full"`` (native ``target_w x target_h``) and ``quality="fast"``
+        (downscaled to max ``900 px`` wide, 4x fewer pixels) with separate LRU caches so
+        interactive slider drags never re-invoke FFmpeg.
+        """
         if frame_index < 0:
             raise ValueError(f"frame_index debe ser >= 0, recibido {frame_index}")
 
@@ -449,42 +477,66 @@ class FrameExtractor:
         eff_fps = fps or meta.fps
         fps_key = f"{eff_fps.numerator}/{eff_fps.denominator}"
         norm_start = round(max(0.0, float(start_sec)), 6)
-        cache_key = (str(path), int(frame_index), int(target_w), int(target_h), norm_start, fps_key)
+        if quality == "fast":
+            width, height, _ = self.compute_fast_dimensions(
+                target_w, target_h, max_fast_width=max_fast_width
+            )
+            cache, capacity = self._rgb_fast_cache, 32
+        else:
+            width, height = target_w, target_h
+            cache, capacity = self._rgb_cache, 16
 
+        stat = path.stat()
+        key = (
+            str(path), stat.st_mtime_ns, stat.st_size, frame_index,
+            width, height, norm_start, fps_key,
+        )
         with self._lock:
-            cached = self._rgb_cache.get(cache_key)
+            cached = cache.get(key)
             if cached is not None:
-                self._rgb_cache.move_to_end(cache_key)
+                cache.move_to_end(key)
                 return cached
 
         frame_chw = self._decode_single_rgb_fp32(
             path,
             meta,
             frame_index,
-            target_w=target_w,
-            target_h=target_h,
+            target_w=width,
+            target_h=height,
             start_sec=norm_start,
             fps=eff_fps,
         )
         with self._lock:
-            self._rgb_cache[cache_key] = frame_chw
-            self._rgb_cache.move_to_end(cache_key)
-            while len(self._rgb_cache) > 16:
-                self._rgb_cache.popitem(last=False)
+            cache[key] = frame_chw
+            cache.move_to_end(key)
+            while len(cache) > capacity:
+                cache.popitem(last=False)
         return frame_chw
 
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
             self._rgb_cache.clear()
+            self._rgb_fast_cache.clear()
+            self._meta_cache.clear()
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 @torch.no_grad()
-def encode_rgb_chw_to_lossless_webp(rgb_chw: torch.Tensor) -> bytes:
-    """Encode an FP32 ``(3, H, W)`` RGB tensor in ``[0, 1]`` to Lossless WebP bytes via FFmpeg."""
+def encode_rgb_chw_to_webp(
+    rgb_chw: torch.Tensor,
+    *,
+    lossless: bool = True,
+    quality: int = 90,
+    method: int = 0,
+) -> bytes:
+    """Encode an FP32 ``(3, H, W)`` RGB tensor in ``[0, 1]`` to WebP bytes via FFmpeg.
+
+    - ``lossless=True``: lossless WebP for 1:1 / 200%-400% loupe QA inspection.
+    - ``lossless=False``: fast WebP (``quality=90, method=0``) for <180 ms interactive previews.
+    """
     if rgb_chw.ndim != 3 or rgb_chw.shape[0] != 3:
         raise ValueError(f"Se esperaba tensor (3, H, W), recibido {tuple(rgb_chw.shape)}.")
     _, height, width = rgb_chw.shape
@@ -498,6 +550,20 @@ def encode_rgb_chw_to_lossless_webp(rgb_chw: torch.Tensor) -> bytes:
         .permute(1, 2, 0)
         .contiguous()
         .numpy()
+    )
+    codec_args = (
+        ["-c:v", "libwebp", "-lossless", "1", "-compression_level", "0"]
+        if lossless
+        else [
+            "-c:v",
+            "libwebp",
+            "-lossless",
+            "0",
+            "-quality",
+            str(max(1, min(100, int(quality)))),
+            "-compression_level",
+            str(max(0, min(6, int(method)))),
+        ]
     )
     cmd = [
         "ffmpeg",
@@ -514,12 +580,7 @@ def encode_rgb_chw_to_lossless_webp(rgb_chw: torch.Tensor) -> bytes:
         "pipe:0",
         "-frames:v",
         "1",
-        "-c:v",
-        "libwebp",
-        "-lossless",
-        "1",
-        "-compression_level",
-        "0",
+        *codec_args,
         "-f",
         "webp",
         "pipe:1",
@@ -527,9 +588,15 @@ def encode_rgb_chw_to_lossless_webp(rgb_chw: torch.Tensor) -> bytes:
     proc = subprocess.run(cmd, input=u8.tobytes(), capture_output=True, timeout=25, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"FFmpeg libwebp lossless fallo: {proc.stderr.decode(errors='replace').strip()}"
+            f"FFmpeg libwebp fallo: {proc.stderr.decode(errors='replace').strip()}"
         )
     data = proc.stdout
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-        raise RuntimeError("Salida WebP lossless invalida.")
+        raise RuntimeError("Salida WebP invalida.")
     return data
+
+
+@torch.no_grad()
+def encode_rgb_chw_to_lossless_webp(rgb_chw: torch.Tensor) -> bytes:
+    """Encode an FP32 ``(3, H, W)`` RGB tensor in ``[0, 1]`` to Lossless WebP bytes via FFmpeg."""
+    return encode_rgb_chw_to_webp(rgb_chw, lossless=True)

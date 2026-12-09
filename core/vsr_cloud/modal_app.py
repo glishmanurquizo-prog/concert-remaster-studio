@@ -1129,15 +1129,59 @@ def build_stage1_segment_mkv_cmd(
     ]
 
 
+def _normalize_aspect_rational(raw: str | None, default: str = "1/1") -> str:
+    """Normalize ``num:den`` or ``num/den`` aspect ratio string to ``num/den``."""
+    if not raw:
+        return default
+    cleaned = str(raw).strip()
+    if cleaned in ("", "N/A", "0:1", "0/1"):
+        return default
+    norm = cleaned.replace(":", "/")
+    if "/" in norm:
+        parts = norm.split("/", 1)
+        try:
+            num, den = int(parts[0]), int(parts[1])
+            if num > 0 and den > 0:
+                return f"{num}/{den}"
+        except ValueError:
+            pass
+    return default
+
+
+def build_hevc_bt709_metadata_bsf(sar: str = "1:1") -> str:
+    """Build FFmpeg ``hevc_metadata`` BSF enforcing BT.709 1-1-1 tv and optional non-1:1 SAR."""
+    base = (
+        "hevc_metadata=colour_primaries=1:transfer_characteristics=1:"
+        "matrix_coefficients=1:video_full_range_flag=0"
+    )
+    sar_rat = _normalize_aspect_rational(sar, default="1/1")
+    if sar_rat != "1/1":
+        return f"{base}:sample_aspect_ratio={sar_rat}"
+    return base
+
+
 def build_stage2_nvenc_cmd(
     output_path: str,
     *,
     width: int,
     height: int,
     fps: Fraction = NTSC_2997,
+    sar: str = "1:1",
+    dar: str | None = None,
 ) -> list[str]:
-    """Build empirically verified Stage 2 ``hevc_nvenc`` Main10 ``p010le`` intermediate cmd."""
-    return [
+    """Build empirically verified Stage 2 ``hevc_nvenc`` Main10 ``p010le`` intermediate cmd.
+
+    Enforces all 3 mandatory BT.709 1-1-1 tv bitstream/container layers:
+    1. Output color flags (``-color_primaries/trc/colorspace bt709 -color_range tv``)
+    2. ``-bsf:v hevc_metadata=...`` (with optional ``sample_aspect_ratio``)
+    3. ``-movflags +write_colr+faststart``
+    """
+    sar_rat = _normalize_aspect_rational(sar, default="1/1")
+    vf = (
+        f"setsar={sar_rat},"
+        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    )
+    cmd = [
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -1153,6 +1197,8 @@ def build_stage2_nvenc_cmd(
         format_rational_fps(fps),
         "-i",
         "pipe:0",
+        "-vf",
+        vf,
         "-c:v",
         "hevc_nvenc",
         "-profile:v",
@@ -1179,8 +1225,16 @@ def build_stage2_nvenc_cmd(
         "bt709",
         "-color_range",
         "tv",
-        output_path,
+        "-bsf:v",
+        build_hevc_bt709_metadata_bsf(sar),
     ]
+    if Path(output_path).suffix.lower() == ".mp4":
+        cmd.extend(["-movflags", "+write_colr+faststart"])
+    clean_dar = _normalize_aspect_rational(dar, default="")
+    if clean_dar:
+        cmd.extend(["-aspect", clean_dar.replace("/", ":")])
+    cmd.append(output_path)
+    return cmd
 
 
 def _stream_stage2_nvenc(
@@ -1194,6 +1248,8 @@ def _stream_stage2_nvenc(
     cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
     cinema_finish_overrides: dict[str, Any] | None = None,
     frame_index_offset: int = 0,
+    sar: str = "1:1",
+    dar: str | None = None,
 ) -> None:
     """Stream up to 8 P010LE frames at a time into ``hevc_nvenc`` stdin with atomic commit."""
     import torch
@@ -1219,7 +1275,7 @@ def _stream_stage2_nvenc(
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp_dir:
         temp_video = Path(tmp_dir) / output.name
-        cmd = build_stage2_nvenc_cmd(str(temp_video), width=width, height=height, fps=fps)
+        cmd = build_stage2_nvenc_cmd(str(temp_video), width=width, height=height, fps=fps, sar=sar, dar=dar)
         # Drain encoder diagnostics separately so stderr cannot block the stdin producer.
         with (
             tempfile.TemporaryFile() as errors,
@@ -1278,7 +1334,8 @@ def build_stage3_master_nvenc_cmd(
 
     - 29.97p / 23.976p: ``45M`` (maxrate ``56M``, bufsize ``95M``)
     - 59.94p: ``60M`` (maxrate ``75M``, bufsize ``120M``)
-    - Enforces explicit BT.709 ``1-1-1 tv`` VUI + NCLC, cloned SAR/DAR, ``-spatial-aq 1``
+    - Enforces all 3 mandatory BT.709 ``1-1-1 tv`` VUI + NCLC layers, exact cloned SAR/DAR
+      (``setsar`` + ``hevc_metadata`` ``sample_aspect_ratio`` + ``-aspect``), ``-spatial-aq 1``
       with ``-temporal-aq 0`` (never both), no ``-tune uhq``, no ``-shortest``.
     """
     is_hfr = fps >= Fraction(50, 1)
@@ -1286,11 +1343,14 @@ def build_stage3_master_nvenc_cmd(
     maxrate = "75M" if is_hfr else "56M"
     bufsize = "120M" if is_hfr else "95M"
 
-    vf = f"setsar={sar.replace(':', '/')}"
-    if dar and dar not in ("N/A", "0:1"):
-        vf += f",setdar={dar.replace(':', '/')}"
+    sar_rat = _normalize_aspect_rational(sar, default="1/1")
+    vf = (
+        f"setsar={sar_rat},"
+        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    )
+    clean_dar = _normalize_aspect_rational(dar, default="")
 
-    return [
+    cmd = [
         "ffmpeg",
         "-y",
         "-hide_banner",
@@ -1349,14 +1409,21 @@ def build_stage3_master_nvenc_cmd(
         "-color_range",
         "tv",
         "-bsf:v",
-        "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+        build_hevc_bt709_metadata_bsf(sar),
         "-movflags",
         "+write_colr+faststart",
-        "-an",
-        "-f",
-        "mp4",
-        output_video_path,
     ]
+    if clean_dar:
+        cmd.extend(["-aspect", clean_dar.replace("/", ":")])
+    cmd.extend(
+        [
+            "-an",
+            "-f",
+            "mp4",
+            output_video_path,
+        ]
+    )
+    return cmd
 
 
 def build_dual_delivery_cmds(
@@ -1937,6 +2004,8 @@ def run_seedvr2_video_inference(
     cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
     cinema_finish_overrides: dict[str, Any] | None = None,
     frame_index_offset: int = 0,
+    sar: str = "1:1",
+    dar: str | None = None,
 ) -> dict[str, Any]:
     """Execute full end-to-end SeedVR2 inference + Oklab P010LE streaming without ``.pt`` files."""
     import torch
@@ -2053,6 +2122,8 @@ def run_seedvr2_video_inference(
         cinema_finish_preset=cinema_finish_preset,
         cinema_finish_overrides=cinema_finish_overrides,
         frame_index_offset=frame_index_offset,
+        sar=sar,
+        dar=dar,
     )
     del rest_ext, ref_ext
     gc.collect()
@@ -2743,6 +2814,8 @@ class SeedVR2Worker:
             cinema_finish_preset=cinema_finish_preset,
             cinema_finish_overrides=cinema_finish_overrides,
             frame_index_offset=int(chunk["useful_start"]),
+            sar=manifest.get("sar", "1:1"),
+            dar=manifest.get("dar"),
         )
 
         payload = {
@@ -2945,6 +3018,8 @@ def canary_129f(
         max_frames=129,
         force_cfr_fps=fps,
         expected_useful_frames=129,
+        sar=effective_sar,
+        dar=effective_dar or None,
         lock=lock,
         cinema_finish_preset=cinema_finish_preset,
         cinema_finish_overrides=cinema_finish_overrides,

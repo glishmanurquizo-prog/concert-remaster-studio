@@ -594,6 +594,31 @@ def _overlap_end(total_frames: int, trim_left: int, trim_right: int) -> int:
 
 
 @torch.no_grad()
+def iter_oklab_matched_rgb(
+    src_rgb: torch.Tensor,
+    ref_rgb: torch.Tensor,
+    *,
+    trim_left: int = 0,
+    trim_right: int = 0,
+    roi: RoiCrop | None = None,
+    config: BilateralFirConfig | None = None,
+    batch_frames: int = _COLOR_BATCH_FRAMES,
+) -> Iterator[torch.Tensor]:
+    """Yield up to eight Oklab-matched RGB FP32 frames ``(B, H, W, 3)`` at a time.
+
+    Computes cut-aware Bilateral Temporal FIR statistics across the full padded segment before
+    streaming ``[trim_left : T - trim_right]`` in bounded FP32 micro-batches.
+    """
+    src_mu, params = _match_parameters(src_rgb, ref_rgb, roi, config)
+    end_idx = _overlap_end(src_rgb.shape[0], trim_left, trim_right)
+    step = min(_COLOR_BATCH_FRAMES, max(1, int(batch_frames)))
+    for start in range(trim_left, end_idx, step):
+        end = min(start + step, end_idx)
+        batch = slice(start, end)
+        yield _apply_color_match(src_rgb[batch], src_mu[batch], params[batch])
+
+
+@torch.no_grad()
 def iter_oklab_p010le(
     src_rgb: torch.Tensor,
     ref_rgb: torch.Tensor,
@@ -605,14 +630,20 @@ def iter_oklab_p010le(
     apply_dither: bool = True,
 ) -> Iterator[P010FrameBatch]:
     """Pack up to eight useful frames at a time, using FIR statistics across the padded segment."""
-    src_mu, params = _match_parameters(src_rgb, ref_rgb, roi, config)
-    end_idx = _overlap_end(src_rgb.shape[0], trim_left, trim_right)
     _, height, width, _ = src_rgb.shape
     if height % 2 or width % 2:
         raise ValueError(f"P010LE 4:2:0 requires even dimensions, got {height}x{width}.")
-    for start in range(trim_left, end_idx, _COLOR_BATCH_FRAMES):
-        end = min(start + _COLOR_BATCH_FRAMES, end_idx)
-        batch = slice(start, end)
-        matched = _apply_color_match(src_rgb[batch], src_mu[batch], params[batch])
+    for matched in iter_oklab_matched_rgb(
+        src_rgb,
+        ref_rgb,
+        trim_left=trim_left,
+        trim_right=trim_right,
+        roi=roi,
+        config=config,
+    ):
         packed = _pack_p010_batch(matched, apply_dither=apply_dither)
         yield _p010_planes(packed, height)
+
+
+# Explicit GPU/CPU alias referenced by ADR-02 / ADR-08
+rgb_fp32_to_p010le_gpu = rgb_fp32_to_p010le

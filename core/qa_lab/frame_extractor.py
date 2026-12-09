@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
+import torch
+
 from core.qa_lab.mp4_atoms import _parse_fraction_safe
 
 
@@ -145,6 +148,7 @@ class FrameExtractor:
         self.prefetch_radius = max(0, int(prefetch_radius))
         self._lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, int, int, int, float, str], bytes] = OrderedDict()
+        self._rgb_cache: OrderedDict[tuple[str, int, int, int, float, str], torch.Tensor] = OrderedDict()
         self._meta_cache: dict[tuple[str, float], SourceColorMeta] = {}
         self._inflight: set[tuple[str, int, int, int, float, str]] = set()
         self._executor = ThreadPoolExecutor(
@@ -367,9 +371,165 @@ class FrameExtractor:
         with self._lock:
             return len(self._cache)
 
+    def _decode_single_rgb_fp32(
+        self,
+        video_path: Path,
+        meta: SourceColorMeta,
+        frame_index: int,
+        *,
+        target_w: int,
+        target_h: int,
+        start_sec: float,
+        fps: Fraction,
+    ) -> torch.Tensor:
+        """Decode exact frame with explicit ``zscale`` into FP32 ``(3, H, W)`` in ``[0, 1]``."""
+        fps_f = float(fps) if float(fps) > 0 else 29.97
+        target_ts = max(0.0, float(start_sec) + (int(frame_index) / fps_f))
+        vf_rgb24 = build_zscale_rgb_filter(meta, target_w=target_w, target_h=target_h)
+        # Upgrade terminal format to rgb48le so 10-bit masters retain full precision in RAM
+        vf_rgb48 = vf_rgb24.replace("format=rgb24", "format=rgb48le")
+        expected_bytes = int(target_h) * int(target_w) * 3 * 2
+
+        def _run_ffmpeg(ts: float) -> bytes:
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+            if ts > 0.0:
+                cmd.extend(["-ss", f"{ts:.6f}"])
+            cmd.extend(
+                [
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    vf_rgb48,
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb48le",
+                    "pipe:1",
+                ]
+            )
+            proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"FFmpeg zscale->rgb48le fallo en frame {frame_index}: "
+                    f"{proc.stderr.decode(errors='replace').strip()}"
+                )
+            return proc.stdout
+
+        raw = _run_ffmpeg(target_ts)
+        if len(raw) != expected_bytes and target_ts > 0.0:
+            fallback_ts = max(0.0, target_ts - (0.6 / fps_f))
+            raw = _run_ffmpeg(fallback_ts)
+        if len(raw) != expected_bytes:
+            raise RuntimeError(
+                f"No se pudo decodificar cuadro RGB 16-bit valido para frame {frame_index} "
+                f"(recibido={len(raw)} B, esperado={expected_bytes} B)."
+            )
+        arr = np.frombuffer(raw, dtype="<u2").reshape(target_h, target_w, 3).copy()
+        tensor = torch.from_numpy(arr).to(dtype=torch.float32).div_(65535.0)
+        return tensor.permute(2, 0, 1).contiguous()
+
+    def extract_frame_rgb_fp32(
+        self,
+        video_path: Path,
+        frame_index: int,
+        *,
+        target_w: int = 1800,
+        target_h: int = 1200,
+        start_sec: float = 0.0,
+        fps: Fraction | None = None,
+    ) -> torch.Tensor:
+        """Extract exact ``frame_index`` as cached FP32 ``(3, H, W)`` tensor in ``[0, 1]``."""
+        if frame_index < 0:
+            raise ValueError(f"frame_index debe ser >= 0, recibido {frame_index}")
+
+        path = Path(video_path).resolve()
+        meta = self.get_source_meta(path)
+        eff_fps = fps or meta.fps
+        fps_key = f"{eff_fps.numerator}/{eff_fps.denominator}"
+        norm_start = round(max(0.0, float(start_sec)), 6)
+        cache_key = (str(path), int(frame_index), int(target_w), int(target_h), norm_start, fps_key)
+
+        with self._lock:
+            cached = self._rgb_cache.get(cache_key)
+            if cached is not None:
+                self._rgb_cache.move_to_end(cache_key)
+                return cached
+
+        frame_chw = self._decode_single_rgb_fp32(
+            path,
+            meta,
+            frame_index,
+            target_w=target_w,
+            target_h=target_h,
+            start_sec=norm_start,
+            fps=eff_fps,
+        )
+        with self._lock:
+            self._rgb_cache[cache_key] = frame_chw
+            self._rgb_cache.move_to_end(cache_key)
+            while len(self._rgb_cache) > 16:
+                self._rgb_cache.popitem(last=False)
+        return frame_chw
+
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._rgb_cache.clear()
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+@torch.no_grad()
+def encode_rgb_chw_to_lossless_webp(rgb_chw: torch.Tensor) -> bytes:
+    """Encode an FP32 ``(3, H, W)`` RGB tensor in ``[0, 1]`` to Lossless WebP bytes via FFmpeg."""
+    if rgb_chw.ndim != 3 or rgb_chw.shape[0] != 3:
+        raise ValueError(f"Se esperaba tensor (3, H, W), recibido {tuple(rgb_chw.shape)}.")
+    _, height, width = rgb_chw.shape
+    u8 = (
+        rgb_chw.detach()
+        .to(device="cpu", dtype=torch.float32)
+        .clamp(0.0, 1.0)
+        .mul(255.0)
+        .round()
+        .to(dtype=torch.uint8)
+        .permute(1, 2, 0)
+        .contiguous()
+        .numpy()
+    )
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s:v",
+        f"{width}x{height}",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libwebp",
+        "-lossless",
+        "1",
+        "-compression_level",
+        "0",
+        "-f",
+        "webp",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, input=u8.tobytes(), capture_output=True, timeout=25, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg libwebp lossless fallo: {proc.stderr.decode(errors='replace').strip()}"
+        )
+    data = proc.stdout
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise RuntimeError("Salida WebP lossless invalida.")
+    return data

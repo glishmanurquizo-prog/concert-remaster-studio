@@ -120,9 +120,33 @@ class StudioDatabase:
                 script = sql_file.read_text(encoding="utf-8")
                 conn.executescript(f"BEGIN IMMEDIATE;\n{script}\nCOMMIT;")
             self._ensure_media_asset_columns(conn)
+            self._ensure_batch_columns(conn)
             self._ensure_song_columns(conn)
         finally:
             conn.close()
+
+    def _ensure_batch_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add ADR-08 Cinema Finish columns for pre-existing SQLite DBs."""
+        existing = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(batches);").fetchall()
+        }
+        additions = (
+            ("cinema_finish_preset", "TEXT NOT NULL DEFAULT 'Archival Puro (Bypass 100%)'"),
+            ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
+        )
+        missing = [(col, ddl) for col, ddl in additions if col not in existing]
+        if not missing:
+            return
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for col, ddl in missing:
+                conn.execute(f"ALTER TABLE batches ADD COLUMN {col} {ddl};")
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     def _ensure_song_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add Phase 2 QA / canary offset columns for pre-existing SQLite DBs."""

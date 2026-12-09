@@ -1191,11 +1191,22 @@ def _stream_stage2_nvenc(
     fps: Fraction,
     trim_left: int = 0,
     trim_right: int = 0,
+    cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
+    cinema_finish_overrides: dict[str, Any] | None = None,
+    frame_index_offset: int = 0,
 ) -> None:
     """Stream up to 8 P010LE frames at a time into ``hevc_nvenc`` stdin with atomic commit."""
     import torch
 
-    from core.color_and_vfi.oklab_p010 import iter_oklab_p010le
+    from core.color_and_vfi.cinema_finish import (
+        iter_cinema_finish_stream,
+        resolve_cinema_finish_config,
+    )
+    from core.color_and_vfi.oklab_p010 import (
+        iter_oklab_matched_rgb,
+        iter_oklab_p010le,
+        rgb_fp32_to_p010le_gpu,
+    )
 
     if rest_ext.dtype != torch.float16 or ref_ext.dtype != torch.float16:
         raise ValueError("Stage 2 requires FP16 restored frames and reference frames.")
@@ -1203,6 +1214,7 @@ def _stream_stage2_nvenc(
         raise ValueError(
             f"Stage 2 shape mismatch: rest_ext={tuple(rest_ext.shape)} != ref_ext={tuple(ref_ext.shape)}."
         )
+    finish_cfg = resolve_cinema_finish_config(cinema_finish_preset, cinema_finish_overrides)
     _, height, width, _ = rest_ext.shape
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp_dir:
@@ -1216,10 +1228,34 @@ def _stream_stage2_nvenc(
             assert encoder.stdin is not None
             try:
                 with encoder.stdin as pipe:
-                    for batch in iter_oklab_p010le(
-                        rest_ext, ref_ext, trim_left=trim_left, trim_right=trim_right
-                    ):
-                        pipe.write(batch.to_le_bytes())
+                    if finish_cfg.bypass:
+                        for batch in iter_oklab_p010le(
+                            rest_ext, ref_ext, trim_left=trim_left, trim_right=trim_right
+                        ):
+                            pipe.write(batch.to_le_bytes())
+                    else:
+                        # Consume 1 real overlap frame on each border when available for
+                        # seamless 3-tap temporal HP damping across Stage 2 segment seams.
+                        left_ctx = 1 if trim_left >= 1 else 0
+                        right_ctx = 1 if trim_right >= 1 else 0
+                        matched_stream = iter_oklab_matched_rgb(
+                            rest_ext,
+                            ref_ext,
+                            trim_left=trim_left - left_ctx,
+                            trim_right=trim_right - right_ctx,
+                            batch_frames=finish_cfg.batch_size,
+                        )
+                        finished_stream = iter_cinema_finish_stream(
+                            matched_stream,
+                            finish_cfg,
+                            channels_last=True,
+                            trim_left=left_ctx,
+                            trim_right=right_ctx,
+                            frame_index_offset=frame_index_offset,
+                        )
+                        for finished_rgb in finished_stream:
+                            p010_batch = rgb_fp32_to_p010le_gpu(finished_rgb, apply_dither=True)
+                            pipe.write(p010_batch.to_le_bytes())
             except BrokenPipeError:
                 encoder.wait()
                 errors.seek(0)
@@ -1898,6 +1934,9 @@ def run_seedvr2_video_inference(
     expected_useful_frames: int | None = None,
     lock: VersionsLock | None = None,
     device: str = "cuda",
+    cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
+    cinema_finish_overrides: dict[str, Any] | None = None,
+    frame_index_offset: int = 0,
 ) -> dict[str, Any]:
     """Execute full end-to-end SeedVR2 inference + Oklab P010LE streaming without ``.pt`` files."""
     import torch
@@ -1997,8 +2036,12 @@ def run_seedvr2_video_inference(
     # 6. Anti-black / anti-NaN visual sanity gate (24 sampled frames)
     visual_report = verify_visual_sanity_gate(rest_ext)
 
-    # 7. Stream rest_ext & ref_ext (FP16) through Oklab P010LE (8-frame batches) -> hevc_nvenc
-    print(f"[Oklab+NVENC] streaming p010le fps={format_rational_fps(fps)}", flush=True)
+    # 7. Stream rest_ext & ref_ext (FP16) through Oklab -> Cinema Finish (<=8f) -> P010LE -> hevc_nvenc
+    print(
+        f"[Oklab+NVENC] streaming p010le fps={format_rational_fps(fps)} "
+        f"cinema_finish={cinema_finish_preset!r}",
+        flush=True,
+    )
     stream_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     _stream_stage2_nvenc(
         output_stage2_path,
@@ -2007,6 +2050,9 @@ def run_seedvr2_video_inference(
         fps=fps,
         trim_left=trim_left,
         trim_right=trim_right,
+        cinema_finish_preset=cinema_finish_preset,
+        cinema_finish_overrides=cinema_finish_overrides,
+        frame_index_offset=frame_index_offset,
     )
     del rest_ext, ref_ext
     gc.collect()
@@ -2037,6 +2083,7 @@ def run_seedvr2_video_inference(
         "dit_pass_count": len(dit_passes),
         "fps": format_rational_fps(fps),
         "verified_frames": verified_frames,
+        "cinema_finish_preset": cinema_finish_preset,
         "visual_gate": visual_report.model_dump(),
         "peak_host_ram_gib": round(mem.peak_host_ram_gib, 4),
         "peak_vram_gb": mem.peak_vram_gb(),
@@ -2660,6 +2707,8 @@ class SeedVR2Worker:
         height: int = 1200,
         fps_num: int = 30000,
         fps_den: int = 1001,
+        cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
+        cinema_finish_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run real ComfyUI + SeedVR2-3B MXFP8 inference on Stage 1 ``seg_XXXX.mkv``."""
         assert self.session is not None
@@ -2691,6 +2740,9 @@ class SeedVR2Worker:
             trim_right=int(chunk["trim_right"]),
             expected_useful_frames=expected_useful,
             lock=self.lock,
+            cinema_finish_preset=cinema_finish_preset,
+            cinema_finish_overrides=cinema_finish_overrides,
+            frame_index_offset=int(chunk["useful_start"]),
         )
 
         payload = {
@@ -2847,6 +2899,8 @@ def canary_129f(
     sar: str = "",
     dar: str = "",
     start_sec: float = 0.0,
+    cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
+    cinema_finish_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run real 129-frame CFR 30000/1001 ComfyUI + SeedVR2-3B MXFP8 canary and seal 10-bit MP4."""
     t0 = time.monotonic()
@@ -2892,6 +2946,8 @@ def canary_129f(
         force_cfr_fps=fps,
         expected_useful_frames=129,
         lock=lock,
+        cinema_finish_preset=cinema_finish_preset,
+        cinema_finish_overrides=cinema_finish_overrides,
     )
 
     # Seal 10-bit BT.709 Master directly into /work/canary/<stem>/ cloning SAR/DAR
@@ -2959,6 +3015,8 @@ def spawn_durable_stage2_segments(
     height: int = 1200,
     fps: Fraction = NTSC_2997,
     app_name: str = APP_NAME,
+    cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
+    cinema_finish_overrides: dict[str, Any] | None = None,
 ) -> list[str]:
     """Spawn durable Stage 2 segment jobs on deployed App and return ``modal_call_id`` list."""
     worker_cls = modal.Cls.from_name(app_name, "SeedVR2Worker")
@@ -2972,6 +3030,8 @@ def spawn_durable_stage2_segments(
             height=height,
             fps_num=fps.numerator,
             fps_den=fps.denominator,
+            cinema_finish_preset=cinema_finish_preset,
+            cinema_finish_overrides=cinema_finish_overrides,
         )
         call_ids.append(str(fc.object_id))
     return call_ids

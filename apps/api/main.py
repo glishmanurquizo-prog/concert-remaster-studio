@@ -44,7 +44,13 @@ from apps.api.services.vault import (
     test_modal_credentials_live,
 )
 from apps.api.services.ws_hub import StudioWebSocketHub
-from core.qa_lab.frame_extractor import FrameExtractor
+from core.color_and_vfi.cinema_finish import (
+    DEFAULT_CINEMA_FINISH_PRESET,
+    list_studio_presets,
+    preview_single_frame,
+    resolve_cinema_finish_config,
+)
+from core.qa_lab.frame_extractor import FrameExtractor, encode_rgb_chw_to_lossless_webp
 from core.qa_lab.mpv_ipc import MpvActionResult, MpvIpcController
 from core.qa_lab.runner import QALabRunner
 from core.vsr_cloud.budget_guard import TemporalPolicy
@@ -86,6 +92,8 @@ class BatchEstimateRequest(BaseModel):
     max_daily_usd: float | None = Field(default=None, gt=0.0)
     current_volume_gib: float = Field(default=0.0, ge=0.0)
     budget_override_ack: StrictBool = False
+    cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET
+    cinema_finish_overrides: dict[str, Any] | None = None
 
 
 class BatchCreateRequest(BatchEstimateRequest):
@@ -367,6 +375,11 @@ def create_app(
             "updated_at": now,
         }
 
+    @app.get("/api/cinema-finish/presets")
+    async def get_cinema_finish_presets() -> list[dict[str, Any]]:
+        """Return the 5 closed ADR-08 Cinema Finish studio presets."""
+        return list_studio_presets()
+
     # ------------------------------------------------------------------
     # Batches & FinOps Pre-Calculator / Budget Guard (409 Conflict)
     # ------------------------------------------------------------------
@@ -383,6 +396,8 @@ def create_app(
                 max_daily_usd=body.max_daily_usd,
                 current_volume_gib=body.current_volume_gib,
                 budget_override_ack=body.budget_override_ack,
+                cinema_finish_preset=body.cinema_finish_preset,
+                cinema_finish_overrides=body.cinema_finish_overrides,
             )
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -402,6 +417,8 @@ def create_app(
                 budget_override_ack=body.budget_override_ack,
                 dispatch_cloud=(body.dispatch_cloud or bool(body.dispatch_modal)),
                 canary_start_sec=body.canary_start_sec,
+                cinema_finish_preset=body.cinema_finish_preset,
+                cinema_finish_overrides=body.cinema_finish_overrides,
             )
             return JSONResponse(status_code=status_code, content=payload)
         except (ValueError, KeyError) as exc:
@@ -487,7 +504,7 @@ def create_app(
     # Automated QA Lab & Dual-Path A/B Viewer (ADR-06 / ADR-07)
     # ------------------------------------------------------------------
 
-    def _load_song_qa_context(song_id: str) -> dict[str, Any]:
+    def _load_song_qa_context(song_id: str, *, require_master: bool = True) -> dict[str, Any]:
         with db.read_conn() as conn:
             row = conn.execute(
                 """
@@ -511,7 +528,9 @@ def create_app(
         rec = dict(row)
         raw_master = rec.get("output_mp4_path") or rec.get("output_mkv_path") or ""
         master_path = Path(str(raw_master)) if raw_master else None
-        if master_path is None or not master_path.is_file():
+        if master_path is not None and not master_path.is_file():
+            master_path = None
+        if require_master and master_path is None:
             raise HTTPException(
                 status_code=404,
                 detail="La cancion aun no cuenta con un archivo Master en disco.",
@@ -527,6 +546,12 @@ def create_app(
             if cand.is_file():
                 premaster_path = cand
 
+        if not require_master and master_path is None and premaster_path is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No se encontro ni Master ni Premaster local para vista previa.",
+            )
+
         telemetry: dict[str, Any] = {}
         with contextlib.suppress(Exception):
             telemetry = json.loads(str(rec.get("telemetry_json") or "{}"))
@@ -534,7 +559,8 @@ def create_app(
         telemetry.setdefault("estimated_usd", float(rec.get("estimated_usd") or 0.0))
         telemetry.setdefault("batch_name", str(rec.get("batch_name") or ""))
         telemetry.setdefault("preset_id", str(rec.get("preset_id") or ""))
-        telemetry.setdefault("filename", str(rec.get("filename") or master_path.name))
+        fallback_name = master_path.name if master_path else (premaster_path.name if premaster_path else song_id)
+        telemetry.setdefault("filename", str(rec.get("filename") or fallback_name))
 
         is_canary = str(rec.get("preset_id") or "") == "canary-129f"
         expected_frames: int | None = 129 if is_canary else (
@@ -676,6 +702,100 @@ def create_app(
             content=webp_bytes,
             media_type="image/webp",
             headers={"Cache-Control": "max-age=3600"},
+        )
+
+    @app.get("/api/viewer/{song_id}/preview-finish")
+    async def get_viewer_preview_finish(
+        song_id: str,
+        frame: int = Query(default=0, ge=0),
+        preset: str = Query(default=DEFAULT_CINEMA_FINISH_PRESET),
+        cas_sharpness: float | None = Query(default=None, ge=0.0, le=1.0),
+        contrast: float | None = Query(default=None, ge=0.5, le=1.6),
+        soft_toe: float | None = Query(default=None, ge=0.0, le=0.02),
+        grain: float | None = Query(default=None, ge=0.0, le=0.05),
+        temperature: float | None = Query(default=None, ge=-1.0, le=1.0),
+        vibrance: float | None = Query(default=None, ge=-0.5, le=0.6),
+        debug_mask: bool = Query(default=False),
+    ) -> Response:
+        """Apply ADR-08 Cinema Finish live on local GPU/CPU ($0.00 Modal) and return Lossless WebP."""
+        ctx = _load_song_qa_context(song_id, require_master=False)
+        master_path: Path | None = ctx["master_path"]
+        premaster_path: Path | None = ctx["premaster_path"]
+
+        overrides: dict[str, Any] = {}
+        if cas_sharpness is not None:
+            overrides["cas_sharpness"] = float(cas_sharpness)
+        if contrast is not None:
+            overrides["filmic_contrast"] = float(contrast)
+        if soft_toe is not None:
+            overrides["soft_toe"] = float(soft_toe)
+        if grain is not None:
+            overrides["grain_strength_luma"] = float(grain)
+        if temperature is not None:
+            overrides["temperature"] = float(temperature)
+        if vibrance is not None:
+            overrides["oklab_vibrance"] = float(vibrance)
+
+        try:
+            finish_cfg = resolve_cinema_finish_config(preset, overrides or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        src_path = master_path if master_path is not None else premaster_path
+        assert src_path is not None
+        start_sec = 0.0 if master_path is not None else float(ctx["canary_start_sec"])
+
+        try:
+            src_meta = await asyncio.to_thread(frame_extractor.get_source_meta, src_path)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=f"Error leyendo metadatos para vista previa: {exc}"
+            ) from exc
+
+        target_w = src_meta.width if src_meta.width > 0 else 1800
+        target_h = src_meta.height if src_meta.height > 0 else 1200
+
+        def _render_preview_webp() -> bytes:
+            frame_chw = frame_extractor.extract_frame_rgb_fp32(
+                src_path,
+                frame,
+                target_w=target_w,
+                target_h=target_h,
+                start_sec=start_sec,
+                fps=src_meta.fps,
+            )
+            result = preview_single_frame(
+                frame_chw,
+                finish_cfg,
+                return_debug_mask=debug_mask,
+                frame_idx=frame,
+            )
+            preview_chw = result[1] if debug_mask else result
+            assert not isinstance(preview_chw, tuple)
+            return encode_rgb_chw_to_lossless_webp(preview_chw)
+
+        try:
+            webp_bytes = await asyncio.to_thread(_render_preview_webp)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Error renderizando vista previa de Acabado Cine en cuadro {frame}: {exc}",
+            ) from exc
+
+        return Response(
+            content=webp_bytes,
+            media_type="image/webp",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Cinema-Finish-Preset": finish_cfg.preset_name.encode("ascii", "ignore").decode(
+                    "ascii"
+                ),
+                "X-Cinema-Finish-Source": "master" if master_path is not None else "premaster",
+            },
         )
 
     @app.post("/api/viewer/{song_id}/mpv", response_model=MpvActionResult)

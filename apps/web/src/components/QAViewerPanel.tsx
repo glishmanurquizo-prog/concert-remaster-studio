@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiFetchBlob, apiRequest } from "../lib/api";
-import type {
-  BatchDetail,
-  MpvActionResult,
-  QAClickableAlert,
-  QAReport,
-  QAVerdict,
-  SongRecord,
+import {
+  CINEMA_FINISH_PRESETS,
+  type BatchDetail,
+  type CinemaFinishPresetName,
+  type MpvActionResult,
+  type QAClickableAlert,
+  type QAReport,
+  type QAVerdict,
+  type SongRecord,
 } from "../types/studio";
 
 type ViewMode = "split" | "side_by_side" | "diff_x4";
@@ -148,6 +150,45 @@ export function QAViewerPanel({
   const [mpvStatus, setMpvStatus] = useState<MpvActionResult | null>(null);
   const [mpvBusy, setMpvBusy] = useState(false);
 
+  // Live ADR-08 Cinema Finish Lab ($0.00 local preview)
+  const [labPreset, setLabPreset] = useState<CinemaFinishPresetName>(
+    "Archival Puro (Bypass 100%)"
+  );
+  const [labCas, setLabCas] = useState<number>(0.0);
+  const [labSoftToe, setLabSoftToe] = useState<number>(0.0);
+  const [labContrast, setLabContrast] = useState<number>(1.0);
+  const [labTemperature, setLabTemperature] = useState<number>(0.0);
+  const [labVibrance, setLabVibrance] = useState<number>(0.0);
+  const [labGrain, setLabGrain] = useState<number>(0.0);
+  const [labDebugMask, setLabDebugMask] = useState<boolean>(false);
+  const [labBusy, setLabBusy] = useState<boolean>(false);
+  const [labError, setLabError] = useState<string | null>(null);
+
+  const labActive = useMemo(() => {
+    if (labDebugMask) return true;
+    if (labPreset !== "Archival Puro (Bypass 100%)") return true;
+    return (
+      labCas > 0.0001 ||
+      labSoftToe > 0.00001 ||
+      Math.abs(labContrast - 1.0) > 0.0001 ||
+      Math.abs(labTemperature) > 0.0001 ||
+      Math.abs(labVibrance) > 0.0001 ||
+      labGrain > 0.0001
+    );
+  }, [labPreset, labCas, labSoftToe, labContrast, labTemperature, labVibrance, labGrain, labDebugMask]);
+
+  const applyLabPreset = useCallback((presetName: CinemaFinishPresetName) => {
+    const spec =
+      CINEMA_FINISH_PRESETS.find((p) => p.name === presetName) ?? CINEMA_FINISH_PRESETS[0];
+    setLabPreset(spec.name);
+    setLabCas(spec.defaults.cas_sharpness);
+    setLabSoftToe(spec.defaults.soft_toe);
+    setLabContrast(spec.defaults.filmic_contrast);
+    setLabTemperature(spec.defaults.temperature);
+    setLabVibrance(spec.defaults.oklab_vibrance);
+    setLabGrain(spec.defaults.grain_strength_luma);
+  }, []);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingSplitRef = useRef(false);
@@ -156,7 +197,8 @@ export function QAViewerPanel({
   const currentBitmapsRef = useRef<{
     master: ImageBitmap | null;
     premaster: ImageBitmap | null;
-  }>({ master: null, premaster: null });
+    finishPreview: ImageBitmap | null;
+  }>({ master: null, premaster: null, finishPreview: null });
 
   const totalFrames = Math.max(1, qaReport?.atoms.nb_read_packets ?? 129);
   const fpsFloat = qaReport?.atoms.fps_float && qaReport.atoms.fps_float > 0
@@ -168,11 +210,16 @@ export function QAViewerPanel({
   // Cleanup cached ImageBitmaps on unmount
   useEffect(() => {
     const cache = bitmapCacheRef.current;
+    const current = currentBitmapsRef.current;
     return () => {
       for (const bmp of cache.values()) {
         bmp.close();
       }
       cache.clear();
+      if (current.finishPreview) {
+        current.finishPreview.close();
+        current.finishPreview = null;
+      }
     };
   }, []);
 
@@ -258,7 +305,9 @@ export function QAViewerPanel({
 
   const renderMainCanvas = useCallback(() => {
     const canvas = canvasRef.current;
-    const master = currentBitmapsRef.current.master;
+    const master =
+      (labActive && currentBitmapsRef.current.finishPreview) ||
+      currentBitmapsRef.current.master;
     const premaster = currentBitmapsRef.current.premaster;
     if (!canvas || !master) return;
 
@@ -350,11 +399,13 @@ export function QAViewerPanel({
         }
       }
     }
-  }, [viewMode, splitRatio]);
+  }, [viewMode, splitRatio, labActive]);
 
   const renderLoupe = useCallback(() => {
     const loupeCanvas = loupeCanvasRef.current;
-    const master = currentBitmapsRef.current.master;
+    const master =
+      (labActive && currentBitmapsRef.current.finishPreview) ||
+      currentBitmapsRef.current.master;
     const premaster = currentBitmapsRef.current.premaster;
     if (!loupeCanvas || !master || loupeZoom === 0 || !loupePos) return;
 
@@ -406,7 +457,89 @@ export function QAViewerPanel({
     ctx.moveTo(c, c - 8);
     ctx.lineTo(c, c + 8);
     ctx.stroke();
-  }, [loupeZoom, loupePos, viewMode]);
+  }, [loupeZoom, loupePos, viewMode, labActive]);
+
+  // Live Cinema Finish Preview ($0.00 local GPU/CPU) -> Side B canvas
+  useEffect(() => {
+    if (!selectedSongId || !labActive) {
+      if (currentBitmapsRef.current.finishPreview) {
+        currentBitmapsRef.current.finishPreview.close();
+        currentBitmapsRef.current.finishPreview = null;
+      }
+      setLabBusy(false);
+      setLabError(null);
+      renderMainCanvas();
+      renderLoupe();
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setLabBusy(true);
+      setLabError(null);
+      const params = new URLSearchParams({
+        frame: String(activeFrame),
+        preset: labPreset,
+        cas_sharpness: labCas.toFixed(4),
+        soft_toe: labSoftToe.toFixed(5),
+        contrast: labContrast.toFixed(4),
+        temperature: labTemperature.toFixed(4),
+        vibrance: labVibrance.toFixed(4),
+        grain: labGrain.toFixed(4),
+        debug_mask: labDebugMask ? "true" : "false",
+      });
+
+      apiFetchBlob(
+        `/api/viewer/${encodeURIComponent(selectedSongId)}/preview-finish?${params.toString()}`,
+        controller.signal
+      )
+        .then((blob) => createImageBitmap(blob))
+        .then((bmp) => {
+          if (controller.signal.aborted) {
+            bmp.close();
+            return;
+          }
+          if (currentBitmapsRef.current.finishPreview) {
+            currentBitmapsRef.current.finishPreview.close();
+          }
+          currentBitmapsRef.current.finishPreview = bmp;
+          renderMainCanvas();
+          renderLoupe();
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          setLabError(
+            err instanceof Error
+              ? err.message
+              : "No se pudo calcular la vista previa de Acabado Cine."
+          );
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setLabBusy(false);
+          }
+        });
+    }, 110);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    selectedSongId,
+    activeFrame,
+    labActive,
+    labPreset,
+    labCas,
+    labSoftToe,
+    labContrast,
+    labTemperature,
+    labVibrance,
+    labGrain,
+    labDebugMask,
+    renderMainCanvas,
+    renderLoupe,
+  ]);
 
   // Fetch Master + Premaster WebP Lossless bitmaps whenever song or frame changes
   useEffect(() => {
@@ -794,7 +927,11 @@ export function QAViewerPanel({
                       border: "1px solid rgba(56, 189, 248, 0.48)",
                     }}
                   >
-                    B · Master SeedVR2 Oklab 10-bit
+                    {labActive
+                      ? labDebugMask
+                        ? "B · Mascara Dual C1 (Vista Previa $0.00)"
+                        : `B · Acabado Cine ($0.00) · ${labPreset}`
+                      : "B · Master SeedVR2 Oklab 10-bit"}
                   </span>
                 </div>
 
@@ -860,7 +997,7 @@ export function QAViewerPanel({
                   </div>
                 )}
 
-                {frameBusy && (
+                {(frameBusy || labBusy) && (
                   <div
                     className="pointer-events-none absolute bottom-3 left-3 rounded-full px-3 py-1 font-mono-tabular text-[10px]"
                     style={{
@@ -869,7 +1006,7 @@ export function QAViewerPanel({
                       border: "1px solid rgba(56, 189, 248, 0.35)",
                     }}
                   >
-                    Decodificando WebP Lossless...
+                    {labBusy ? "Renderizando Acabado Cine ($0.00)..." : "Decodificando WebP Lossless..."}
                   </div>
                 )}
               </div>
@@ -990,6 +1127,182 @@ export function QAViewerPanel({
                   )}
                 </div>
               </div>
+            </div>
+
+            {/* Compact Live Cinema Finish Lab ($0.00 local preview) */}
+            <div className="glass-panel rounded-3xl p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2
+                      className="font-display text-sm font-semibold"
+                      style={{ color: "var(--text-strong)" }}
+                    >
+                      Laboratorio de Acabado Cine (Vista Previa en Vivo $0.00)
+                    </h2>
+                    <span className="gemini-gradient-badge">ADR-08 · EAGER FP32</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    Simula los 5 perfiles cerrados y sliders sobre el fotograma actual en CPU/GPU local sin gastar en Modal.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-2 rounded-2xl px-3 py-1.5" style={{ background: "var(--glass-card-bg)", border: "1px solid var(--border-subtle)" }}>
+                    <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
+                      Ver Mascara Dual
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label="Ver Mascara Dual"
+                      aria-checked={labDebugMask}
+                      data-checked={labDebugMask ? "true" : "false"}
+                      onClick={() => setLabDebugMask((prev) => !prev)}
+                      className="studio-switch"
+                    >
+                      <span className="studio-switch-thumb" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      applyLabPreset(labPreset);
+                      setLabDebugMask(false);
+                    }}
+                    className="btn-expressive h-8 px-3 text-[11px]"
+                  >
+                    Restablecer preset
+                  </button>
+                </div>
+              </div>
+
+              {/* 5 Closed Presets Selector Pills */}
+              <div className="mt-3.5 flex flex-wrap gap-1.5">
+                {CINEMA_FINISH_PRESETS.map((profile) => {
+                  const selected = labPreset === profile.name;
+                  return (
+                    <button
+                      key={profile.name}
+                      type="button"
+                      onClick={() => applyLabPreset(profile.name)}
+                      className={`cursor-pointer rounded-xl px-3 py-1.5 text-[11px] font-medium transition-all ${
+                        selected ? "btn-gemini-shimmer" : "btn-expressive"
+                      }`}
+                    >
+                      {profile.name}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* 6 Live Calibration Sliders */}
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {[
+                  {
+                    id: "lab-cas",
+                    label: "Micro-Detalle (CAS)",
+                    value: labCas,
+                    min: 0,
+                    max: 0.85,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabCas,
+                  },
+                  {
+                    id: "lab-soft-toe",
+                    label: "Limpieza Humo (Soft-Toe)",
+                    value: labSoftToe,
+                    min: 0,
+                    max: 0.008,
+                    step: 0.0005,
+                    fmt: (v: number) => v.toFixed(4),
+                    onChange: setLabSoftToe,
+                  },
+                  {
+                    id: "lab-contrast",
+                    label: "Contraste Filmico",
+                    value: labContrast,
+                    min: 0.9,
+                    max: 1.25,
+                    step: 0.01,
+                    fmt: (v: number) => `${v.toFixed(2)}x`,
+                    onChange: setLabContrast,
+                  },
+                  {
+                    id: "lab-temp",
+                    label: "Temperatura",
+                    value: labTemperature,
+                    min: -0.5,
+                    max: 0.5,
+                    step: 0.02,
+                    fmt: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
+                    onChange: setLabTemperature,
+                  },
+                  {
+                    id: "lab-vibrance",
+                    label: "Vibrance",
+                    value: labVibrance,
+                    min: -0.25,
+                    max: 0.35,
+                    step: 0.01,
+                    fmt: (v: number) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
+                    onChange: setLabVibrance,
+                  },
+                  {
+                    id: "lab-grain",
+                    label: "Grano 35mm",
+                    value: labGrain,
+                    min: 0,
+                    max: 0.03,
+                    step: 0.001,
+                    fmt: (v: number) => v.toFixed(3),
+                    onChange: setLabGrain,
+                  },
+                ].map((slider) => (
+                  <div key={slider.id} className="glass-card rounded-2xl p-3">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <label
+                        htmlFor={slider.id}
+                        className="text-[11px] font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {slider.label}
+                      </label>
+                      <span
+                        className="font-mono-tabular text-[11px] font-semibold"
+                        style={{ color: "var(--accent-cyan)" }}
+                      >
+                        {slider.fmt(slider.value)}
+                      </span>
+                    </div>
+                    <input
+                      id={slider.id}
+                      type="range"
+                      min={slider.min}
+                      max={slider.max}
+                      step={slider.step}
+                      value={slider.value}
+                      onChange={(e) => slider.onChange(Number(e.target.value))}
+                      className="w-full cursor-pointer accent-blue-500"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {labError && (
+                <div
+                  className="mt-3 rounded-2xl p-3 font-mono-tabular text-xs"
+                  style={{
+                    background: "var(--accent-indigo-soft-bg)",
+                    border: "1px solid var(--border-accent)",
+                    color: "var(--text-strong)",
+                  }}
+                >
+                  {labError}
+                </div>
+              )}
             </div>
           </div>
 

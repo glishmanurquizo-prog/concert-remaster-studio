@@ -12,6 +12,8 @@ import { ApiError, apiRequest, buildWebSocketUrl, initSessionToken } from "./lib
 import type {
   BatchDetail,
   BatchEstimateResponse,
+  CinemaFinishOverrides,
+  CinemaFinishPresetName,
   CloudStatusSnapshot,
   DriveStageProgress,
   DriveStageResponse,
@@ -339,6 +341,8 @@ export function App() {
       temporal_policy: TemporalPolicy;
       enable_rife_vfi: boolean;
       max_usd_cap: number;
+      cinema_finish_preset: CinemaFinishPresetName;
+      cinema_finish_overrides?: CinemaFinishOverrides;
     }) => {
       return apiRequest<BatchEstimateResponse>("/api/batches/estimate", {
         method: "POST",
@@ -358,6 +362,8 @@ export function App() {
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
     canary_start_sec: number;
+    cinema_finish_preset: CinemaFinishPresetName;
+    cinema_finish_overrides?: CinemaFinishOverrides;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
       method: "POST",

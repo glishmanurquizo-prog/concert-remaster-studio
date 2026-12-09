@@ -2,6 +2,106 @@ export type TrafficLight = "VERDE" | "AMARILLO" | "ROJO";
 
 export type TemporalPolicy = "29.97p" | "23.976p" | "59.94p_hero_2x";
 
+export type CinemaFinishPresetName =
+  | "Archival Puro (Bypass 100%)"
+  | "Archival Anti-Banding"
+  | "Micro-Detalle CAS + Cine"
+  | "Cine Orgánico + Grano 35mm"
+  | "Remate IA SPAN + Cine";
+
+export interface CinemaFinishOverrides {
+  cas_sharpness?: number;
+  soft_toe?: number;
+  filmic_contrast?: number;
+  temperature?: number;
+  oklab_vibrance?: number;
+  grain_strength_luma?: number;
+}
+
+export interface CinemaFinishPresetSpec {
+  name: CinemaFinishPresetName;
+  badge: string;
+  summary: string;
+  recommended?: boolean;
+  defaults: {
+    cas_sharpness: number;
+    soft_toe: number;
+    filmic_contrast: number;
+    temperature: number;
+    oklab_vibrance: number;
+    grain_strength_luma: number;
+  };
+}
+
+export const CINEMA_FINISH_PRESETS: CinemaFinishPresetSpec[] = [
+  {
+    name: "Archival Puro (Bypass 100%)",
+    badge: "BYPASS · 0 BIT",
+    summary: "Salida Oklab Anti-Deriva intacta bit-a-bit sin etalonaje ni grano.",
+    defaults: {
+      cas_sharpness: 0.0,
+      soft_toe: 0.0,
+      filmic_contrast: 1.0,
+      temperature: 0.0,
+      oklab_vibrance: 0.0,
+      grain_strength_luma: 0.0,
+    },
+  },
+  {
+    name: "Archival Anti-Banding",
+    badge: "CAS 0.15 · DITHER",
+    summary: "Soft-Toe 0.0020, AgX 15% y micro-grano fino 0.005 anti-banding.",
+    defaults: {
+      cas_sharpness: 0.15,
+      soft_toe: 0.002,
+      filmic_contrast: 1.0,
+      temperature: 0.0,
+      oklab_vibrance: 0.0,
+      grain_strength_luma: 0.005,
+    },
+  },
+  {
+    name: "Micro-Detalle CAS + Cine",
+    badge: "RECOMENDADO",
+    summary: "LCE 0.28 + CAS 0.48, AgX 35%, Vibrance 0.12 y Vision3 250D.",
+    recommended: true,
+    defaults: {
+      cas_sharpness: 0.48,
+      soft_toe: 0.003,
+      filmic_contrast: 1.07,
+      temperature: 0.0,
+      oklab_vibrance: 0.12,
+      grain_strength_luma: 0.011,
+    },
+  },
+  {
+    name: "Cine Orgánico + Grano 35mm",
+    badge: "LUT 2383 · 500T",
+    summary: "Halacion 0.10, LUT 2383 tetraedrica 35% y grano 35mm Vision3 500T.",
+    defaults: {
+      cas_sharpness: 0.22,
+      soft_toe: 0.0035,
+      filmic_contrast: 1.08,
+      temperature: 0.0,
+      oklab_vibrance: 0.0,
+      grain_strength_luma: 0.016,
+    },
+  },
+  {
+    name: "Remate IA SPAN + Cine",
+    badge: "SPAN 2X · 35%",
+    summary: "Residuo pasa-altos SPAN 2x con damping 0.55 y fallback analitico.",
+    defaults: {
+      cas_sharpness: 0.48,
+      soft_toe: 0.003,
+      filmic_contrast: 1.07,
+      temperature: 0.0,
+      oklab_vibrance: 0.12,
+      grain_strength_luma: 0.011,
+    },
+  },
+];
+
 export type LogTag = "TODOS" | "STAGE-1" | "GPU" | "STAGE-3" | "QA" | "KILLSWITCH" | "SYSTEM";
 
 export interface HealthStatus {
@@ -126,6 +226,8 @@ export interface BatchEstimateResponse {
   max_daily_usd: number;
   eta_seconds: number;
   preset_mode: string;
+  cinema_finish_preset?: CinemaFinishPresetName;
+  cinema_finish_overrides?: CinemaFinishOverrides;
 }
 
 export interface SegmentRecord {
@@ -175,6 +277,8 @@ export interface BatchDetail {
   live_phase?: string | null;
   elapsed_sec?: number;
   error_message?: string | null;
+  cinema_finish_preset?: CinemaFinishPresetName;
+  cinema_finish_overrides?: CinemaFinishOverrides;
   songs: SongRecord[];
 }
 

@@ -480,8 +480,11 @@ def test_visual_sanity_gate_rejects_black_and_nan() -> None:
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
     reason="ffmpeg/ffprobe not installed in PATH",
 )
+@pytest.mark.parametrize(
+    "finish_preset", ["Archival Puro (Bypass 100%)", "Micro-Detalle CAS + Cine"]
+)
 def test_end_to_end_real_video_inference_without_pt_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finish_preset: str,
 ) -> None:
     """End-to-end real MKV -> SeedVR2 pipeline -> Oklab P010LE -> ffprobe verified without .pt."""
     src_mkv = tmp_path / "stage1_seg_0000.mkv"
@@ -572,10 +575,11 @@ def test_end_to_end_real_video_inference_without_pt_files(
         target_h=128,
         target_w=128,
         fps=NTSC_2997,
-        trim_left=4,
-        trim_right=0,
+        trim_left=3,
+        trim_right=1,
         expected_useful_frames=13,
         device="cpu",
+        cinema_finish_preset=finish_preset,
     )
 
     assert backend.calls == ["preprocess", "encode", "dit:42", "decode"]

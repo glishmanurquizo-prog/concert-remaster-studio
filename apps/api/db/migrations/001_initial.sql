@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS batches (
     actual_usd REAL NOT NULL DEFAULT 0.0,
     budget_override_ack INTEGER NOT NULL DEFAULT 0,
     kill_switch_frozen INTEGER NOT NULL DEFAULT 0,
+    cinema_finish_preset TEXT NOT NULL DEFAULT 'Archival Puro (Bypass 100%)',
+    cinema_finish_overrides_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (preset_id) REFERENCES presets(id) ON DELETE SET NULL

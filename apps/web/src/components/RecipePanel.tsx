@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
 import { ApiError } from "../lib/api";
-import type {
-  BatchEstimateResponse,
-  MediaAsset,
-  PresetRecord,
-  TemporalPolicy,
+import {
+  CINEMA_FINISH_PRESETS,
+  type BatchEstimateResponse,
+  type CinemaFinishOverrides,
+  type CinemaFinishPresetName,
+  type MediaAsset,
+  type PresetRecord,
+  type TemporalPolicy,
 } from "../types/studio";
 
 interface RecipePanelProps {
@@ -18,6 +21,8 @@ interface RecipePanelProps {
     temporal_policy: TemporalPolicy;
     enable_rife_vfi: boolean;
     max_usd_cap: number;
+    cinema_finish_preset: CinemaFinishPresetName;
+    cinema_finish_overrides?: CinemaFinishOverrides;
   }) => Promise<BatchEstimateResponse>;
   onLaunchBatch: (payload: {
     name: string;
@@ -29,6 +34,8 @@ interface RecipePanelProps {
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
     canary_start_sec: number;
+    cinema_finish_preset: CinemaFinishPresetName;
+    cinema_finish_overrides?: CinemaFinishOverrides;
   }) => Promise<void>;
   onGoToLibrary: () => void;
 }
@@ -106,6 +113,9 @@ export function RecipePanel({
   onGoToLibrary,
 }: RecipePanelProps) {
   const [presetId, setPresetId] = useState("archival-45m-oklab-10bit");
+  const [cinemaFinishPreset, setCinemaFinishPreset] = useState<CinemaFinishPresetName>(
+    "Micro-Detalle CAS + Cine"
+  );
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
   const [enableRife, setEnableRife] = useState(false);
@@ -162,6 +172,7 @@ export function RecipePanel({
       temporal_policy: temporalPolicy,
       enable_rife_vfi: enableRife,
       max_usd_cap: maxUsdCap,
+      cinema_finish_preset: cinemaFinishPreset,
     })
       .then((res) => {
         if (!active) return;
@@ -176,7 +187,16 @@ export function RecipePanel({
     return () => {
       active = false;
     };
-  }, [selectedAssetIds, presetId, temporalPolicy, enableRife, maxUsdCap, isCanary, onEstimate]);
+  }, [
+    selectedAssetIds,
+    presetId,
+    temporalPolicy,
+    enableRife,
+    maxUsdCap,
+    cinemaFinishPreset,
+    isCanary,
+    onEstimate,
+  ]);
 
   const submitBatch = async (budgetOverrideAck: boolean) => {
     setLaunching(true);
@@ -192,6 +212,7 @@ export function RecipePanel({
         budget_override_ack: budgetOverrideAck,
         dispatch_cloud: dispatchCloud,
         canary_start_sec: isCanary ? canaryStartSec : 0,
+        cinema_finish_preset: cinemaFinishPreset,
       });
       setOverrideModal(null);
     } catch (err) {
@@ -395,6 +416,72 @@ export function RecipePanel({
                 )}
               </div>
             )}
+          </div>
+
+          {/* ADR-08 Cinema Finish 10-bit Selector (5 Closed Studio Profiles) */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2
+                  className="font-display text-sm font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Acabado Cinematografico (ADR-08)
+                </h2>
+                <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  Streaming GPU FP32 (lotes &le; 8f, &lt; 1.8 GB VRAM) entre Oklab Anti-Deriva y P010LE.
+                </p>
+              </div>
+              <span className="gemini-gradient-badge">5 PERFILES · 10-BIT</span>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {CINEMA_FINISH_PRESETS.map((profile) => {
+                const active = cinemaFinishPreset === profile.name;
+                return (
+                  <button
+                    key={profile.name}
+                    type="button"
+                    onClick={() => setCinemaFinishPreset(profile.name)}
+                    className={`cursor-pointer rounded-2xl p-3.5 text-left transition-all ${
+                      active ? "glass-card-active" : "glass-card"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span
+                        className="font-display text-xs font-semibold leading-snug"
+                        style={{ color: "var(--text-strong)" }}
+                      >
+                        {profile.name}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold"
+                        style={{
+                          background: active
+                            ? "var(--accent-cyan-soft-bg)"
+                            : profile.recommended
+                            ? "var(--accent-soft-bg)"
+                            : "var(--glass-track-bg)",
+                          color: active
+                            ? "var(--accent-cyan)"
+                            : profile.recommended
+                            ? "var(--accent-blue)"
+                            : "var(--text-muted)",
+                        }}
+                      >
+                        {profile.badge}
+                      </span>
+                    </div>
+                    <p
+                      className="mt-1.5 text-[11px] leading-relaxed"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {profile.summary}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Temporal Policy & RIFE Switch */}
@@ -722,6 +809,16 @@ export function RecipePanel({
                       <span style={{ color: "var(--text-secondary)" }}>RIFE VFI + Hot RTX Seal</span>
                       <span style={{ color: "var(--text-strong)" }}>
                         ${(estimate.estimate.vfi_usd + estimate.estimate.seal_usd).toFixed(4)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <span style={{ color: "var(--text-secondary)" }}>Acabado Cine (ADR-08)</span>
+                      <span
+                        className="truncate text-right"
+                        style={{ color: "var(--accent-cyan)" }}
+                        title={cinemaFinishPreset}
+                      >
+                        {cinemaFinishPreset}
                       </span>
                     </div>
                   </div>

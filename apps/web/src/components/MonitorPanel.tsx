@@ -19,6 +19,7 @@ interface MonitorPanelProps {
   onClearLogs: () => Promise<void>;
   onClearViewerCache: () => Promise<void>;
   onRefreshCloudStatus: () => Promise<void>;
+  onRedeployModal: () => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
   onOpenQA?: (songId: string) => void;
 }
@@ -50,6 +51,7 @@ export function MonitorPanel({
   onClearLogs,
   onClearViewerCache,
   onRefreshCloudStatus,
+  onRedeployModal,
   onRevealPath,
   onOpenQA,
 }: MonitorPanelProps) {
@@ -307,6 +309,23 @@ export function MonitorPanel({
             className="btn-expressive h-8 px-3 text-xs"
           >
             {opBusy === "cloud" ? "Consultando..." : "Refrescar estado Cloud"}
+          </button>
+
+          <button
+            type="button"
+            disabled={opBusy !== null}
+            onClick={async () => {
+              setOpBusy("redeploy");
+              try {
+                await onRedeployModal();
+              } finally {
+                setOpBusy(null);
+              }
+            }}
+            className="btn-expressive h-8 px-3 text-xs"
+            title="Corta colas activas limpiamente y redespliega core/vsr_cloud/modal_app.py en Modal"
+          >
+            {opBusy === "redeploy" ? "Redesplegando..." : "Redesplegar Modal"}
           </button>
 
           <button

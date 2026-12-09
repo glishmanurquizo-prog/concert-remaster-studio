@@ -259,6 +259,12 @@ export function RecipePanel({
         } else {
           setLaunchError(err.message);
         }
+      } else if (err instanceof ApiError) {
+        const detail =
+          typeof err.body?.detail === "string" && err.body.detail.trim()
+            ? err.body.detail
+            : err.message;
+        setLaunchError(detail);
       } else {
         setLaunchError(err instanceof Error ? err.message : "No se pudo iniciar la masterizacion");
       }
@@ -881,6 +887,17 @@ export function RecipePanel({
                 </span>
               </div>
 
+              <div className="flex justify-between gap-2">
+                <span style={{ color: "var(--text-secondary)" }}>Acabado Cine (ADR-08)</span>
+                <span
+                  className="truncate text-right"
+                  style={{ color: "var(--accent-cyan)" }}
+                  title={finishLabel}
+                >
+                  {finishLabel}
+                </span>
+              </div>
+
               {estError && (
                 <div
                   className="rounded-2xl p-3 text-xs"
@@ -986,16 +1003,6 @@ export function RecipePanel({
                       <span style={{ color: "var(--text-secondary)" }}>RIFE VFI + Hot RTX Seal</span>
                       <span style={{ color: "var(--text-strong)" }}>
                         ${(estimate.estimate.vfi_usd + estimate.estimate.seal_usd).toFixed(4)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span style={{ color: "var(--text-secondary)" }}>Acabado Cine (ADR-08)</span>
-                      <span
-                        className="truncate text-right"
-                        style={{ color: "var(--accent-cyan)" }}
-                        title={finishLabel}
-                      >
-                        {finishLabel}
                       </span>
                     </div>
                   </div>

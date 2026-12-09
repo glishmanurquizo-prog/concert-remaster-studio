@@ -419,7 +419,7 @@ def test_configure_vae_phase_silicon_guards_and_cache_symlinks(tmp_path: Path) -
     assert fake_mm.intermediate_device is orig_inter_dev
     assert fake_vae_obj.output_device is orig_out_dev
 
-    # Cache model symlinks (/cache/models/{diffusion_models,vae} -> /opt/comfy/models/)
+    # Cache model symlinks (/cache/models/{diffusion_models,vae} -> /app/comfy/models/)
     cache_root = tmp_path / "cache"
     comfy_root = tmp_path / "comfy"
     (cache_root / "models" / "diffusion_models").mkdir(parents=True)
@@ -1196,3 +1196,130 @@ def test_canary_and_stage_nvenc_enforce_3layer_bt709_and_sar_8_9() -> None:
 def test_stage2_matroska_omits_mp4_muxer_flags() -> None:
     command = build_stage2_nvenc_cmd("segment.mkv", width=1800, height=1200)
     assert "-movflags" not in command
+
+
+def test_modal_images_never_write_into_volume_mount_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guarantee /work and /cache stay absent/empty during image builds (no non-empty mount error)."""
+    import re
+
+    # 1. Image-level env vars must never point into /work or /cache during build
+    for env_key, env_val in BLACKWELL_ENV.items():
+        assert not modal_app.path_targets_volume_mount(env_val), (
+            f"BLACKWELL_ENV[{env_key!r}]={env_val!r} apunta dentro de un mount de Volume"
+        )
+
+    # 2. Record every builder operation across all 3 image builders
+    class _RecordingImage:
+        def __init__(self, ops: list[tuple[str, tuple, dict]] | None = None) -> None:
+            self.ops: list[tuple[str, tuple, dict]] = [] if ops is None else ops
+
+        def _record(self, name: str, *args, **kwargs) -> _RecordingImage:
+            self.ops.append((name, args, kwargs))
+            return self
+
+        def apt_install(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("apt_install", *args, **kwargs)
+
+        def pip_install(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("pip_install", *args, **kwargs)
+
+        def env(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("env", *args, **kwargs)
+
+        def run_commands(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("run_commands", *args, **kwargs)
+
+        def workdir(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("workdir", *args, **kwargs)
+
+        def add_local_dir(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("add_local_dir", *args, **kwargs)
+
+        def add_local_file(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("add_local_file", *args, **kwargs)
+
+        def add_local_python_source(self, *args, **kwargs) -> _RecordingImage:
+            return self._record("add_local_python_source", *args, **kwargs)
+
+    monkeypatch.setattr(
+        modal_app.modal.Image,
+        "debian_slim",
+        staticmethod(lambda **kwargs: _RecordingImage()),
+    )
+
+    lock = load_versions_lock()
+    mkdir_vol_re = re.compile(r"\bmkdir\b[^\n;&|]*(?:/work\b|/cache\b)")
+
+    for builder_name, builder_fn in (
+        ("cpu_image", modal_app._build_cpu_image),
+        ("nvenc_fallback_image", modal_app._build_nvenc_fallback_image),
+        ("blackwell_image", modal_app._build_blackwell_image),
+    ):
+        rec = builder_fn(lock)
+        assert isinstance(rec, _RecordingImage)
+
+        sanitize_idx: int | None = None
+        first_add_local_idx: int | None = None
+        saw_app_workdir = False
+
+        for idx, (op, args, kwargs) in enumerate(rec.ops):
+            if op == "workdir":
+                target = str(args[0])
+                assert not modal_app.path_targets_volume_mount(target), (
+                    f"{builder_name}: workdir({target!r}) escribe en Volume mount"
+                )
+                assert target == modal_app.APP_CODE_DIR
+                saw_app_workdir = True
+            elif op == "env":
+                env_dict = args[0] if args else kwargs
+                for k, v in env_dict.items():
+                    assert not modal_app.path_targets_volume_mount(str(v)), (
+                        f"{builder_name}: env[{k!r}]={v!r} apunta a Volume mount"
+                    )
+            elif op == "run_commands":
+                for cmd in args:
+                    cmd_str = str(cmd)
+                    assert not mkdir_vol_re.search(cmd_str), (
+                        f"{builder_name}: mkdir prohibido en Volume mount: {cmd_str}"
+                    )
+                    if modal_app.VOLUME_MOUNT_SANITIZE_COMMAND in cmd_str:
+                        sanitize_idx = idx
+            elif op in ("add_local_dir", "add_local_file", "add_local_python_source"):
+                if first_add_local_idx is None:
+                    first_add_local_idx = idx
+                remote_path = kwargs.get("remote_path")
+                if remote_path is None and len(args) >= 2:
+                    remote_path = args[1]
+                if remote_path is not None:
+                    assert not modal_app.path_targets_volume_mount(str(remote_path)), (
+                        f"{builder_name}: {op}({remote_path!r}) escribe en Volume mount"
+                    )
+                    assert str(remote_path).startswith(modal_app.APP_CODE_DIR)
+
+        assert saw_app_workdir, f"{builder_name}: falta workdir({modal_app.APP_CODE_DIR!r})"
+        assert sanitize_idx is not None, f"{builder_name}: falta limpieza final de /work y /cache"
+        assert first_add_local_idx is not None and sanitize_idx < first_add_local_idx, (
+            f"{builder_name}: la limpieza de /work y /cache debe ejecutarse antes de add_local_*"
+        )
+
+    # 3. Runtime cache helper creates dirs only when /work is mounted at runtime
+    fake_work = tmp_path / "work_runtime"
+    fake_work.mkdir()
+    prev_inductor = modal_app.os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    prev_triton = modal_app.os.environ.get("TRITON_CACHE_DIR")
+    try:
+        resolved = modal_app.configure_runtime_cache_dirs(fake_work)
+        assert Path(resolved["TORCHINDUCTOR_CACHE_DIR"]) == fake_work / ".inductor_cache"
+        assert (fake_work / ".inductor_cache").is_dir()
+        assert (fake_work / ".triton_cache").is_dir()
+    finally:
+        if prev_inductor is None:
+            modal_app.os.environ.pop("TORCHINDUCTOR_CACHE_DIR", None)
+        else:
+            modal_app.os.environ["TORCHINDUCTOR_CACHE_DIR"] = prev_inductor
+        if prev_triton is None:
+            modal_app.os.environ.pop("TRITON_CACHE_DIR", None)
+        else:
+            modal_app.os.environ["TRITON_CACHE_DIR"] = prev_triton

@@ -15,6 +15,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -117,10 +118,12 @@ class ModalOrchestrator:
         prepare_stage1_cb: Callable[[str, str, int, int, int], dict[str, Any]] | None = None,
         download_stream_cb: Callable[[str], Iterable[bytes]] | None = None,
         call_result_cb: Callable[[str], dict[str, Any]] | None = None,
+        call_health_cb: Callable[[str], str | None] | None = None,
         log_stream_cb: Callable[[str], AsyncIterator[str]] | None = None,
         verify_mp4_cb: Callable[[Path], int] | None = None,
         volume_listdir_cb: Callable[[str], list[tuple[str, int]]] | None = None,
         watch_poll_interval_s: float = 3.0,
+        startup_fail_grace_s: float = 20.0,
         auto_watch: bool = True,
         canary_trim_threshold_bytes: int = CANARY_LOCAL_TRIM_THRESHOLD_BYTES,
         canary_upload_timeout_s: float = CANARY_UPLOAD_TIMEOUT_S,
@@ -139,11 +142,13 @@ class ModalOrchestrator:
         self._prepare_stage1_cb = prepare_stage1_cb
         self._download_stream_cb = download_stream_cb
         self._call_result_cb = call_result_cb
+        self._call_health_cb = call_health_cb
         self._log_stream_cb = log_stream_cb
         self._verify_mp4_cb = verify_mp4_cb
         self._volume_listdir_cb = volume_listdir_cb
         self._volume_upload_lock = threading.Lock()
         self._watch_poll_interval_s = max(0.01, float(watch_poll_interval_s))
+        self._startup_fail_grace_s = max(0.0, float(startup_fail_grace_s))
         self._auto_watch = auto_watch
         self._canary_trim_threshold_bytes = max(1024, int(canary_trim_threshold_bytes))
         self._canary_upload_timeout_s = max(0.05, float(canary_upload_timeout_s))
@@ -153,6 +158,7 @@ class ModalOrchestrator:
         self._batch_phases: dict[str, str] = {}
         self._batch_started_mono: dict[str, float] = {}
         self._batch_errors: dict[str, str] = {}
+        self._call_last_error: dict[str, str] = {}
         bundled_cli = Path(sys.executable).with_name("modal.exe" if os.name == "nt" else "modal")
         self._modal_cli = str(bundled_cli) if cmd_runner is None and bundled_cli.is_file() else "modal"
 
@@ -457,6 +463,8 @@ class ModalOrchestrator:
         created_segments: list[tuple[str, int, int, int]] = []
 
         with self.db.write_tx() as conn:
+            if self.db.is_deployment_active(conn):
+                return 409, {"detail": "Hay un redespliegue Modal en curso.", "code": "DEPLOYMENT_ACTIVE"}
             if self.db.is_kill_switch_frozen(conn):
                 return 409, frozen_response
             conn.execute(
@@ -666,7 +674,7 @@ class ModalOrchestrator:
                     tag="GPU",
                 )
                 return 502, {
-                    "detail": "El despacho Modal no pudo completarse.",
+                    "detail": safe_err,
                     "batch_id": batch_id,
                 }
             finally:
@@ -952,27 +960,59 @@ class ModalOrchestrator:
                 fps = Fraction(int(assets[0].get("fps_num") or 30000), int(assets[0].get("fps_den") or 1001))
                 trimmed_clip = await self._trim_local_canary_clip(source, start_sec=canary_start_sec, fps=fps)
 
-        def run() -> list[str]:
-            try:
-                return self._spawn_segments_durable(
-                    batch_id=batch_id, preset_mode=preset_mode, segments=segments, assets=assets,
-                    canary_start_sec=canary_start_sec, cinema_finish_preset=cinema_finish_preset,
-                    cinema_finish_overrides=cinema_finish_overrides,
-                    trimmed_clip=trimmed_clip, cancelled=cancelled,
-                )
-            finally:
-                # The upload may still have the clip open when the asyncio task is cancelled.
-                if trimmed_clip is not None:
-                    shutil.rmtree(trimmed_clip.parent)
+        def _cleanup_trim() -> None:
+            if trimmed_clip is not None:
+                shutil.rmtree(trimmed_clip.parent, ignore_errors=True)
 
-        worker = asyncio.create_task(asyncio.to_thread(run))
+        detached = False
         try:
-            return await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            cancelled.set()
-            # Retrieve any exception from the detached worker after its cleanup.
-            worker.add_done_callback(lambda task: None if task.cancelled() else task.exception())
-            raise
+            attempt = 0
+            while True:
+                worker = asyncio.create_task(
+                    asyncio.to_thread(
+                        self._spawn_segments_durable,
+                        batch_id=batch_id,
+                        preset_mode=preset_mode,
+                        segments=segments,
+                        assets=assets,
+                        canary_start_sec=canary_start_sec,
+                        cinema_finish_preset=cinema_finish_preset,
+                        cinema_finish_overrides=cinema_finish_overrides,
+                        trimmed_clip=trimmed_clip,
+                        cancelled=cancelled,
+                    )
+                )
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    detached = True
+
+                    def _on_detached_done(task: asyncio.Task[list[str]]) -> None:
+                        if not task.cancelled():
+                            with contextlib.suppress(Exception):
+                                task.exception()
+                        _cleanup_trim()
+
+                    worker.add_done_callback(_on_detached_done)
+                    raise
+                except Exception as exc:
+                    if attempt == 0 and self._is_app_not_found_error(exc):
+                        attempt += 1
+                        await self.ws_hub.emit_log(
+                            "SYSTEM",
+                            f"App Modal '{self.app_name}' no encontrada. "
+                            "Ejecutando redespliegue automatico con credenciales de boveda...",
+                        )
+                        await self.redeploy_modal_app(
+                            reason="actualizacion/redespliegue automatico tras App not found",
+                            exclude_batch_id=batch_id,
+                        )
+                        continue
+                    raise
+        finally:
+            if not detached:
+                _cleanup_trim()
 
     def _spawn_segments_durable(
         self,
@@ -1000,7 +1040,10 @@ class ModalOrchestrator:
                 return False
             with self.db.read_conn() as conn:
                 row = conn.execute("SELECT status FROM batches WHERE id = ?", (batch_id,)).fetchone()
-                return row is not None and row["status"] in ("queued", "running")
+                return (
+                    row is not None and row["status"] in ("queued", "running")
+                    and not self.db.is_deployment_active(conn)
+                )
 
         if not dispatch_allowed():
             return spawned
@@ -1090,7 +1133,11 @@ class ModalOrchestrator:
             for seg_id, seg_idx, width, height in segments:
                 # Commit each ID before a subsequent spawn can fail or the queue can freeze.
                 with self.db.write_tx() as conn:
-                    if (cancelled is not None and cancelled.is_set()) or self.db.is_kill_switch_frozen(conn):
+                    if (
+                        (cancelled is not None and cancelled.is_set())
+                        or self.db.is_kill_switch_frozen(conn)
+                        or self.db.is_deployment_active(conn)
+                    ):
                         return spawned
                     eligible = conn.execute(
                         """
@@ -1185,7 +1232,7 @@ class ModalOrchestrator:
                 """
                 UPDATE batches
                 SET status = 'failed', updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status IN ('queued', 'running', 'resuming')
                 """,
                 (now, batch_id),
             )
@@ -1200,6 +1247,82 @@ class ModalOrchestrator:
             res = fc.get(timeout=0)
             return res if isinstance(res, dict) else {"result": res}
 
+    @staticmethod
+    def _redact_modal_cli_output(output: str, env: dict[str, str]) -> str:
+        secrets = [env[key] for key in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET") if env.get(key)]
+        for secret in sorted(secrets, key=len, reverse=True):
+            output = output.replace(secret, "[REDACTED]")
+        return redact_secrets(output)
+
+    def _startup_log_detail(self, task_id: str) -> str:
+        if not task_id:
+            return ""
+        try:
+            env = {**os.environ, **self.vault.get_modal_subprocess_env()}
+            cmd = [self._modal_cli, "container", "logs", "--all", "--tail", "20", task_id]
+            if self._cmd_runner is not None:
+                rc, stdout, _ = self._cmd_runner(cmd, 5.0)
+            else:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env, check=False)
+                rc, stdout = proc.returncode, proc.stdout
+            if rc == 0:
+                lines = self._redact_modal_cli_output(stdout, env).splitlines()
+                return next((line.strip() for line in reversed(lines) if self._looks_like_container_error_line(line)), "")
+        except Exception:
+            pass
+        return ""
+
+    def _inspect_call_startup_error(self, call_id: str) -> str | None:
+        """Inspect Modal call graph for container initialization failures (avoids retry storms)."""
+        if self._call_health_cb is not None:
+            return self._call_health_cb(call_id)
+        if self._call_result_cb is not None:
+            return None
+        try:
+            with self.vault.modal_client() as client:
+                fc = modal.FunctionCall.from_id(call_id, client=client)
+                graph = fc.get_call_graph()
+        except Exception:
+            return None
+
+        bad_statuses = {
+            modal.types.InputStatus.INIT_FAILURE,
+            modal.types.InputStatus.FAILURE,
+            modal.types.InputStatus.TERMINATED,
+            modal.types.InputStatus.TIMEOUT,
+        }
+        nodes = list(graph or [])
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(getattr(node, "children", ()) or ())
+            status = getattr(node, "status", None)
+            status_name = getattr(status, "name", str(status or "")).upper()
+            if status in bad_statuses or "INIT_FAILURE" in status_name:
+                last_line = self._call_last_error.get(call_id) or self._startup_log_detail(getattr(node, "task_id", ""))
+                detail = f": {last_line}" if last_line else ""
+                return (
+                    f"Fallo de inicializacion/ejecucion de contenedor en Modal "
+                    f"({call_id}, estado={status_name}){detail}"
+                )
+        return None
+
+    @staticmethod
+    def _looks_like_container_error_line(line: str) -> bool:
+        low = line.lower()
+        return any(
+            marker in low
+            for marker in (
+                "cannot mount volume",
+                "init_failure",
+                "container failed",
+                "modulenotfounderror",
+                "traceback (most recent call last)",
+                "imagebuilderror",
+                "fatal:",
+                "error:",
+            )
+        )
+
     async def _forward_remote_logs(self, batch_id: str, call_id: str) -> None:
         """Best-effort remote log forwarder streaming container lines into WS tag ``GPU``."""
         try:
@@ -1208,6 +1331,8 @@ class ModalOrchestrator:
                     clean = redact_secrets(line.strip())
                     if not clean:
                         continue
+                    if self._looks_like_container_error_line(clean):
+                        self._call_last_error[call_id] = clean
                     for marker in ("[VAEEncode]", "[DiT]", "[VAEDecode]", "[Oklab+NVENC]"):
                         if marker in clean:
                             self._batch_phases[batch_id] = "INFERENCIA_VSR"
@@ -1232,6 +1357,8 @@ class ModalOrchestrator:
 
             for line in await asyncio.to_thread(_iter_sdk_logs):
                 clean = redact_secrets(line)
+                if self._looks_like_container_error_line(clean):
+                    self._call_last_error[call_id] = clean
                 for marker in ("[VAEEncode]", "[DiT]", "[VAEDecode]", "[Oklab+NVENC]"):
                     if marker in clean:
                         self._batch_phases[batch_id] = "INFERENCIA_VSR"
@@ -1271,16 +1398,164 @@ class ModalOrchestrator:
                 started.append(bid)
         return started
 
-    async def stop_all_watchers(self) -> None:
+    async def stop_all_watchers(self, *, exclude_batch_id: str | None = None) -> None:
         """Cancel and await every active batch watcher and dispatch task cleanly."""
-        tasks = list(self._batch_watchers.values()) + list(self._batch_dispatch_tasks.values())
-        self._batch_watchers.clear()
-        self._batch_dispatch_tasks.clear()
+        tasks: list[asyncio.Task[Any]] = []
+        for registry in (self._batch_watchers, self._batch_dispatch_tasks):
+            for bid in list(registry.keys()):
+                if exclude_batch_id is not None and bid == exclude_batch_id:
+                    continue
+                task = registry.pop(bid, None)
+                if task is not None:
+                    tasks.append(task)
         for task in tasks:
             if not task.done():
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop_and_drain_all_queues(
+        self,
+        reason: str,
+        *,
+        exclude_batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel local tasks, mark active SQLite queues canceled, and terminate active Modal calls."""
+        await self.stop_all_watchers(exclude_batch_id=exclude_batch_id)
+        drained = self.db.drain_all_active_queues(
+            reason=reason,
+            exclude_batch_id=exclude_batch_id,
+        )
+        canceled_batches: list[str] = list(drained["canceled_batches"])
+        call_ids: list[str] = list(drained["call_ids"])
+
+        cancelled_calls: list[str] = []
+        if call_ids:
+            cancelled_calls = await asyncio.to_thread(self._cancel_call_ids_best_effort, call_ids)
+
+        if cancelled_calls:
+            with self.db.write_tx() as conn:
+                conn.executemany(
+                    "UPDATE segments SET status = 'cancelled' "
+                    "WHERE modal_call_id = ? AND status = 'cancel_pending'",
+                    [(cid,) for cid in cancelled_calls],
+                )
+
+        for bid in canceled_batches:
+            self._batch_phases[bid] = "CANCELED"
+            self._batch_started_mono.pop(bid, None)
+        for cid in call_ids:
+            self._call_last_error.pop(cid, None)
+
+        safe_reason = redact_secrets(reason.strip() or "mantenimiento")
+        summary_msg = (
+            f"[SYSTEM] Cola detenida automaticamente ({safe_reason}): "
+            f"{len(canceled_batches)} lotes cancelados, {len(cancelled_calls)} llamadas Modal cortadas"
+        )
+        await self.ws_hub.emit_log("SYSTEM", summary_msg)
+        await self.ws_hub.emit(
+            "gpu.slots",
+            {
+                "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                "live_containers": self.active_gpu_count(),
+            },
+            tag="SYSTEM",
+        )
+        return {
+            "reason": safe_reason,
+            "canceled_batches": canceled_batches,
+            "canceled_batches_count": len(canceled_batches),
+            "modal_calls_found": len(call_ids),
+            "modal_calls_canceled": len(cancelled_calls),
+            "cancelled_call_ids": cancelled_calls,
+            "message": summary_msg,
+        }
+
+    def _is_app_not_found_error(self, exc: Exception) -> bool:
+        """Match a missing deployment for this app, excluding missing functions and volumes."""
+        name = re.escape(self.app_name.lower())
+        return re.search(rf"\bapp [\"']{name}[\"'] (?:was )?not found\b", str(exc).lower()) is not None
+
+    def _resolve_modal_app_script(self) -> Path:
+        return Path(__file__).resolve().parents[3] / "core" / "vsr_cloud" / "modal_app.py"
+
+    async def redeploy_modal_app(
+        self,
+        *,
+        reason: str = "actualizacion/redespliegue",
+        exclude_batch_id: str | None = None,
+        max_poll_attempts: int = 5,
+        poll_interval_s: float = 1.0,
+    ) -> dict[str, Any]:
+        """Pause dispatch, drain queues, verify zero containers, then deploy."""
+        with self.db.modal_deployment():
+            drain = await self.stop_and_drain_all_queues(reason, exclude_batch_id=exclude_batch_id)
+            if drain["modal_calls_found"] != drain["modal_calls_canceled"]:
+                raise RuntimeError("No se pudieron cancelar todas las llamadas Modal. Despliegue abortado.")
+
+            def run_deploy() -> str:
+                injected_env = self.vault.get_modal_subprocess_env()
+                env = {**os.environ, **injected_env}
+
+                def run_cli(args: list[str], timeout: float) -> tuple[int, str, str]:
+                    cmd = [self._modal_cli, *args]
+                    if self._cmd_runner is not None:
+                        return self._cmd_runner(cmd, timeout)
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
+                    return proc.returncode, proc.stdout, proc.stderr
+
+                def sanitized(output: str) -> str:
+                    return self._redact_modal_cli_output(output, env)
+
+                try:
+                    attempts = max(1, max_poll_attempts)
+                    for attempt in range(attempts + 1):
+                        rc, stdout, _ = run_cli(["container", "list", "--json"], 15.0)
+                        if rc != 0:
+                            raise RuntimeError(f"No se pudo verificar contenedores Modal (rc={rc}).")
+                        rows = json.loads(stdout)
+                        rows = rows.get("containers") if isinstance(rows, dict) else rows
+                        if isinstance(rows, list) and any(
+                            isinstance(row, dict) and not any(
+                                row.get(key) for key in ("App Name", "app_name", "App", "app")
+                            )
+                            for row in rows
+                        ):
+                            raise RuntimeError("Modal devolvio contenedores sin nombre de aplicacion.")
+                        containers = _parse_modal_containers(stdout, app_name=self.app_name)
+                        if not containers:
+                            break
+                        if attempt == attempts:
+                            raise RuntimeError("Persisten contenedores activos. Despliegue abortado.")
+                        for cid in containers:
+                            run_cli(["container", "stop", "-y", cid], 15.0)
+                        if poll_interval_s > 0:
+                            time.sleep(poll_interval_s)
+
+                    args = ["deploy", str(self._resolve_modal_app_script())]
+                    if self.app_name != APP_NAME:
+                        args.extend(["--name", self.app_name])
+                    rc, stdout, stderr = run_cli(args, 600.0)
+                    if rc != 0:
+                        detail = sanitized((stderr or stdout or "Fallo ejecutando modal deploy.").strip())
+                        raise RuntimeError(f"Redespliegue Modal fallido (rc={rc}): {detail}")
+                    return sanitized(stdout.strip())[-1000:]
+                except Exception as exc:
+                    raise RuntimeError(sanitized(str(exc))) from None
+
+            deploy = asyncio.create_task(asyncio.to_thread(run_deploy))
+            try:
+                output = await asyncio.shield(deploy)
+            except asyncio.CancelledError:
+                # Keep the SQLite lease until the subprocess has actually exited.
+                await asyncio.gather(deploy, return_exceptions=True)
+                raise
+
+        await self.ws_hub.emit_log("SYSTEM", f"Aplicacion Modal '{self.app_name}' redesplegada correctamente.")
+        return {
+            "deployed": True, "app_name": self.app_name, "drain": drain,
+            "live_containers_before_deploy": 0, "output": output,
+        }
 
     async def cancel_batch(self, batch_id: str) -> dict[str, Any]:
         """Immediately cancel local upload/watcher tasks, terminate live Modal calls, and mark canceled."""
@@ -1449,6 +1724,35 @@ class ModalOrchestrator:
                     try:
                         result = await asyncio.to_thread(self._poll_call_result_nonblocking, cid)
                     except TimeoutError:
+                        startup_err = await asyncio.to_thread(self._inspect_call_startup_error, cid)
+                        if startup_err is None:
+                            elapsed_now = time.monotonic() - started_mono
+                            captured_err = self._call_last_error.get(cid)
+                            if (
+                                captured_err
+                                and elapsed_now >= self._startup_fail_grace_s
+                                and self._batch_phases.get(batch_id) == "ARRANCANDO_GPU"
+                            ):
+                                startup_err = (
+                                    f"Contenedor Modal sin iniciar tras {elapsed_now:.0f}s "
+                                    f"({cid}): {captured_err}"
+                                )
+                        if startup_err is not None:
+                            safe_err = redact_secrets(startup_err)
+                            await self._fail_batch(batch_id, safe_err, terminal_call_id=None)
+                            await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
+                            await self.ws_hub.emit(
+                                "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
+                            )
+                            await self.ws_hub.emit(
+                                "gpu.slots",
+                                {
+                                    "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                                    "live_containers": self.active_gpu_count(),
+                                },
+                                tag="GPU",
+                            )
+                            return
                         any_running = True
                         continue
                     except asyncio.CancelledError:
@@ -1456,8 +1760,9 @@ class ModalOrchestrator:
                     except Exception as exc:
                         safe_err = redact_secrets(f"Fallo remoto en Modal ({cid}): {exc}")
                         # An SDK/transport error may leave the polled call live on Modal.
-                        terminal = None if isinstance(exc, modal.exception.Error) else cid
-                        await self._fail_batch(batch_id, safe_err, terminal_call_id=terminal)
+                        # Modal can raise the deserialized initialization exception directly.
+                        # A cancellation request is safe even when the call is already terminal.
+                        await self._fail_batch(batch_id, safe_err)
                         await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
                         await self.ws_hub.emit(
                             "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
@@ -1466,6 +1771,7 @@ class ModalOrchestrator:
                             "gpu.slots",
                             {
                                 "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                                "live_containers": self.active_gpu_count(),
                             },
                             tag="GPU",
                         )
@@ -1810,6 +2116,9 @@ class ModalOrchestrator:
                                 terminate_containers=True
                             )
                         cancelled.append(cid)
+                    except modal.exception.NotFoundError:
+                        # A call removed together with its app is already stopped.
+                        cancelled.append(cid)
                     except Exception:
                         continue
         except Exception:
@@ -1917,6 +2226,8 @@ class ModalOrchestrator:
 
         now = utc_now_iso()
         with self.db.write_tx() as conn:
+            if self.db.is_deployment_active(conn):
+                raise PermissionError("Hay un redespliegue Modal en curso.")
             if self.db.is_kill_switch_frozen(conn):
                 raise PermissionError("No se puede reintentar con la cola global congelada.")
             if conn.execute(
@@ -1989,7 +2300,7 @@ class ModalOrchestrator:
             err_msg = redact_secrets(f"[STAGE-1] [ERROR] Fallo de reintento Modal: {exc}")
             await self._fail_batch(batch_id, err_msg)
             await self.ws_hub.emit_log("STAGE-1", err_msg, level="ERROR")
-            raise RuntimeError("El reintento Modal no pudo completarse.") from None
+            raise RuntimeError(err_msg) from None
         finally:
             if self._batch_dispatch_tasks.get(batch_id) is dispatch_task:
                 self._batch_dispatch_tasks.pop(batch_id, None)

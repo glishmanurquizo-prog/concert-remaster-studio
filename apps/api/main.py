@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import secrets
 import subprocess
@@ -130,8 +131,23 @@ class MpvControlRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# FastAPI App Factory
+# Code Fingerprint & FastAPI App Factory
 # ---------------------------------------------------------------------------
+
+
+def compute_studio_code_fingerprint(repo_root: Path | None = None) -> str:
+    """Fingerprint the deployed source content independently of Git metadata."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    paths = (
+        "core/vsr_cloud/modal_app.py", "core/vsr_cloud/versions.lock.json",
+        "apps/api/main.py", "apps/api/services/modal_orchestrator.py",
+    )
+    hasher = hashlib.sha256()
+    for rel in paths:
+        fpath = root / rel
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(fpath.read_bytes().replace(b"\r\n", b"\n") if fpath.is_file() else b"<missing>")
+    return f"source-v1:{hasher.hexdigest()[:24]}"
 
 
 def create_app(
@@ -139,6 +155,7 @@ def create_app(
     *,
     orchestrator_kwargs: dict[str, Any] | None = None,
     drive_service_kwargs: dict[str, Any] | None = None,
+    code_fingerprint: str | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app bound to local SQLite WAL, DPAPI Vault, and WS Hub."""
     cfg = settings or StudioSettings()
@@ -169,6 +186,15 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        current_fp = code_fingerprint or compute_studio_code_fingerprint()
+        stored_fp = db.get_setting("code_fingerprint", "")
+        # Legacy Git-based fingerprints are migrated without disrupting a running batch.
+        legacy_fingerprint = current_fp.startswith("source-v1:") and not stored_fp.startswith("source-v1:")
+        if stored_fp and not legacy_fingerprint and stored_fp != current_fp:
+            await orchestrator.stop_and_drain_all_queues(
+                "actualizacion de version / reinicio limpio"
+            )
+        db.set_setting("code_fingerprint", current_fp)
         orchestrator.start_watchers_for_running_batches()
         try:
             yield
@@ -653,18 +679,28 @@ def create_app(
             return await orchestrator.retry_batch(batch_id)
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except RuntimeError:
-            raise HTTPException(status_code=502, detail="El reintento Modal no pudo completarse.") from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
-    # Cloud Status & 4-Stage Kill-Switch
+    # Cloud Status, Redeploy & 4-Stage Kill-Switch
     # ------------------------------------------------------------------
 
     @app.get("/api/cloud/status")
     async def get_cloud_status(live: bool = Query(default=False)) -> dict[str, Any]:
         return orchestrator.get_cloud_status(query_live_cli=live).model_dump()
+
+    @app.post("/api/cloud/redeploy")
+    async def post_cloud_redeploy() -> dict[str, Any]:
+        """Drain active queues cleanly and redeploy ``core/vsr_cloud/modal_app.py``."""
+        try:
+            return await orchestrator.redeploy_modal_app(reason="actualizacion/redespliegue")
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
 
     @app.post("/api/cloud/kill-switch")
     async def post_cloud_kill_switch() -> dict[str, Any]:

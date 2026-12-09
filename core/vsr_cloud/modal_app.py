@@ -30,6 +30,7 @@ import importlib.resources
 import inspect
 import json
 import os
+import posixpath
 import shlex
 import shutil
 import subprocess
@@ -60,7 +61,67 @@ CACHE_VOL_NAME = "seedvr2-cache-v2"
 WORK_VOL_NAME = "concert-remaster-work-v2"
 CACHE_MOUNT = "/cache"
 WORK_MOUNT = "/work"
-COMFYUI_DIR = "/opt/comfy"
+
+# Image code/artifact root. Volume mount points (/work, /cache) MUST stay absent or 100% empty
+# in every image layer: Modal refuses to mount a Volume on a non-empty path at container start
+# ("cannot mount volume on non-empty path"). Code, lockfile and WORKDIR therefore live in /app.
+APP_CODE_DIR = "/app"
+COMFYUI_DIR = f"{APP_CODE_DIR}/comfy"
+VOLUME_MOUNT_POINTS: tuple[str, ...] = (WORK_MOUNT, CACHE_MOUNT)
+RUNTIME_INDUCTOR_CACHE_DIR = f"{WORK_MOUNT}/.inductor_cache"
+RUNTIME_TRITON_CACHE_DIR = f"{WORK_MOUNT}/.triton_cache"
+
+# Build-time scratch caches: every torch/comfy import during image build writes here (never /work).
+BUILD_SCRATCH_ENV: dict[str, str] = {
+    "TORCHINDUCTOR_CACHE_DIR": "/tmp/build_inductor_cache",
+    "TRITON_CACHE_DIR": "/tmp/build_triton_cache",
+    "XDG_CACHE_HOME": "/tmp/build_xdg_cache",
+    "HF_HOME": "/tmp/build_hf_home",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+# Final build step of every image: leave both Volume mount points nonexistent.
+VOLUME_MOUNT_SANITIZE_COMMAND = (
+    f"rm -rf {WORK_MOUNT} {CACHE_MOUNT} && test ! -e {WORK_MOUNT} && test ! -e {CACHE_MOUNT}"
+)
+
+
+def path_targets_volume_mount(path: str) -> bool:
+    """Return True when ``path`` is a Volume mount point or lives underneath one."""
+    clean = str(path).strip().strip("'\"").replace("\\", "/")
+    if not clean.startswith("/"):
+        return False
+    normalized = posixpath.normpath("/" + clean.lstrip("/"))
+    return any(
+        normalized == mount or normalized.startswith(mount + "/") for mount in VOLUME_MOUNT_POINTS
+    )
+
+
+def with_build_scratch_env(command: str) -> str:
+    """Prefix a build command so torch/triton/HF caches resolve under ``/tmp`` (never ``/work``)."""
+    prefix = " ".join(f"{key}={shlex.quote(val)}" for key, val in BUILD_SCRATCH_ENV.items())
+    return f"env {prefix} {command}"
+
+
+def configure_runtime_cache_dirs(work_mount: Path = Path(WORK_MOUNT)) -> dict[str, str]:
+    """Point inductor/triton caches at the mounted work Volume, creating dirs at RUNTIME only.
+
+    Called from ``@modal.enter`` / function bodies; never at image build time. Falls back to
+    ``/tmp`` when the Volume is not mounted (e.g. CPU-only containers or local tests).
+    """
+    if work_mount.is_dir() and os.access(work_mount, os.W_OK):
+        inductor = work_mount / ".inductor_cache"
+        triton = work_mount / ".triton_cache"
+    else:
+        inductor = Path(BUILD_SCRATCH_ENV["TORCHINDUCTOR_CACHE_DIR"])
+        triton = Path(BUILD_SCRATCH_ENV["TRITON_CACHE_DIR"])
+    resolved: dict[str, str] = {}
+    for key, target in (("TORCHINDUCTOR_CACHE_DIR", inductor), ("TRITON_CACHE_DIR", triton)):
+        with contextlib.suppress(OSError):
+            target.mkdir(parents=True, exist_ok=True)
+        os.environ[key] = str(target)
+        resolved[key] = str(target)
+    return resolved
 
 NTSC_23976 = Fraction(24000, 1001)
 NTSC_2997 = Fraction(30000, 1001)
@@ -102,7 +163,10 @@ BLACKWELL_ENV: dict[str, str] = {
     "CUDNN_CUDA_GRAPH_RETENTION": "none",
     "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
     "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
-    "TORCHINDUCTOR_CACHE_DIR": f"{WORK_MOUNT}/.inductor_cache",
+    # Image-level default is build-safe scratch; configure_runtime_cache_dirs() re-points it to
+    # /work/.inductor_cache inside the running container once the Volume is mounted.
+    "TORCHINDUCTOR_CACHE_DIR": BUILD_SCRATCH_ENV["TORCHINDUCTOR_CACHE_DIR"],
+    "TRITON_CACHE_DIR": BUILD_SCRATCH_ENV["TRITON_CACHE_DIR"],
 }
 
 # Strict ADR-09 legal blacklist for model weights synced in Stage 0
@@ -216,6 +280,8 @@ def resolve_versions_lock_path(
     candidates = (
         base_dir / "versions.lock.json",
         base_dir / "core" / "vsr_cloud" / "versions.lock.json",
+        Path(f"{APP_CODE_DIR}/versions.lock.json"),
+        Path(f"{APP_CODE_DIR}/core/vsr_cloud/versions.lock.json"),
         Path("/root/core/vsr_cloud/versions.lock.json"),
         Path("/root/versions.lock.json"),
     )
@@ -587,7 +653,7 @@ def link_cache_models(
     comfy_dir: Path = Path(COMFYUI_DIR),
     lock: VersionsLock | None = None,
 ) -> dict[str, str]:
-    """Symlink ``/cache/models/{diffusion_models,vae}`` into ``/opt/comfy/models/``.
+    """Symlink ``/cache/models/{diffusion_models,vae}`` into ``/app/comfy/models/``.
 
     Also supports fallback symlinking if weights reside directly under ``cache_mount``.
     """
@@ -1949,6 +2015,7 @@ class ComfySeedVR2Session:
         if self._booted:
             return
 
+        configure_runtime_cache_dirs()
         self.sm_arch = apply_blackwell_silicon_guards()
         link_cache_models(Path(CACHE_MOUNT), self.comfy_dir, self.lock)
 
@@ -2396,12 +2463,33 @@ cache_vol = modal.Volume.from_name(CACHE_VOL_NAME, create_if_missing=True)
 work_vol = modal.Volume.from_name(WORK_VOL_NAME, create_if_missing=True, version=2)
 
 
+def _resolve_local_core_dir() -> Path:
+    """Local ``core`` package directory (falls back to ``/app/core`` when evaluated in-container)."""
+    candidate = Path(__file__).resolve().parents[1]
+    if (candidate / "vsr_cloud").is_dir() and candidate.name == "core":
+        return candidate
+    return Path(f"{APP_CODE_DIR}/core")
+
+
+IMAGE_CODE_IGNORE: tuple[str, ...] = ("**/__pycache__", "**/__pycache__/**", "**/*.pyc", "**/*.pyo")
+
+
 def _attach_core_and_lockfile(image: modal.Image, lock_source: Path) -> modal.Image:
-    """Attach ``core`` package and ``versions.lock.json`` at both Modal mount locations."""
+    """Finalize image layout: wipe Volume mount points, then attach code under ``/app`` only.
+
+    Order matters: ``run_commands``/``workdir``/``env`` are build layers and must precede the
+    runtime-attached ``add_local_*`` entries. Nothing here ever targets ``/work`` or ``/cache``.
+    """
     return (
-        image.add_local_python_source("core")
-        .add_local_file(lock_source, "/root/versions.lock.json")
-        .add_local_file(lock_source, "/root/core/vsr_cloud/versions.lock.json")
+        image.run_commands(VOLUME_MOUNT_SANITIZE_COMMAND)
+        .workdir(APP_CODE_DIR)
+        .env({"PYTHONPATH": APP_CODE_DIR})
+        .add_local_dir(
+            _resolve_local_core_dir(),
+            remote_path=f"{APP_CODE_DIR}/core",
+            ignore=list(IMAGE_CODE_IGNORE),
+        )
+        .add_local_file(lock_source, f"{APP_CODE_DIR}/versions.lock.json")
     )
 
 
@@ -2446,7 +2534,7 @@ def filter_comfy_requirements(
     req_text: str,
     comfy_kitchen_spec: str = "comfy-kitchen[cublas]>=0.2.42",
 ) -> list[str]:
-    """Filter ``/opt/comfy/requirements.txt`` preserving cu130 torch and enforcing cublas extras."""
+    """Filter ``/app/comfy/requirements.txt`` preserving cu130 torch and enforcing cublas extras."""
     import re
 
     filtered: list[str] = []
@@ -2755,8 +2843,9 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             f"python3 -c {shlex.quote(f'exec({filter_reqs_script!r})')}",
             "pip install --no-cache-dir -r /tmp/comfy_reqs.txt",
             "pip install --no-cache-dir huggingface_hub safetensors einops scipy psutil pydantic numpy",
-            f"python3 -c {shlex.quote(ast_check_script)}",
-            f"python3 -c {shlex.quote(f'exec({import_smoke_script!r})')}",
+            with_build_scratch_env(f"python3 -c {shlex.quote(ast_check_script)}"),
+            with_build_scratch_env(f"python3 -c {shlex.quote(f'exec({import_smoke_script!r})')}"),
+            "rm -rf /tmp/build_inductor_cache /tmp/build_triton_cache /tmp/build_xdg_cache /tmp/build_hf_home",
         )
     )
     return _attach_core_and_lockfile(base, lock_source)

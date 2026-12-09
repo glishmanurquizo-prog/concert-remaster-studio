@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -279,6 +280,30 @@ class StudioDatabase:
                 """,
                 (key, value, now),
             )
+
+    def is_deployment_active(self, conn: sqlite3.Connection) -> bool:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = 'modal_deployment'").fetchone()
+        if row is None:
+            return False
+        return float(row["value"].split(":", 1)[0]) > time.time()
+
+    @contextlib.contextmanager
+    def modal_deployment(self) -> Iterator[None]:
+        """Keep Studio dispatch paused across processes while a deployment is in progress."""
+        lease = f"{time.time() + 1800}:{uuid.uuid4().hex}"
+        with self.write_tx() as conn:
+            if self.is_deployment_active(conn):
+                raise PermissionError("Ya hay un redespliegue Modal en curso.")
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at) VALUES ('modal_deployment', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (lease, utc_now_iso()),
+            )
+        try:
+            yield
+        finally:
+            with self.write_tx() as conn:
+                conn.execute("DELETE FROM app_settings WHERE key = 'modal_deployment' AND value = ?", (lease,))
 
     def is_kill_switch_frozen(self, conn: sqlite3.Connection | None = None) -> bool:
         if conn is None:
@@ -753,6 +778,127 @@ class StudioDatabase:
                 (now, batch_id),
             )
             return True, call_ids
+
+    def list_active_batch_ids(self) -> list[str]:
+        """Return IDs of all batches currently in ``running``, ``queued``, or ``resuming`` state."""
+        placeholders = ",".join("?" for _ in self.ACTIVE_BATCH_STATUSES)
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                f"SELECT id FROM batches WHERE LOWER(status) IN ({placeholders}) ORDER BY created_at DESC",
+                self.ACTIVE_BATCH_STATUSES,
+            ).fetchall()
+        return [str(r["id"]) for r in rows]
+
+    def drain_all_active_queues(
+        self,
+        *,
+        reason: str = "actualizacion/redespliegue",
+        exclude_batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically mark active batches, songs, and segments as canceled and return active Modal calls."""
+        now = utc_now_iso()
+        placeholders = ",".join("?" for _ in self.ACTIVE_BATCH_STATUSES)
+        note = redact_secrets(f"Cola detenida automaticamente ({reason.strip() or 'mantenimiento'}).")
+        with self.write_tx() as conn:
+            if exclude_batch_id:
+                batch_rows = conn.execute(
+                    f"""
+                    SELECT id FROM batches
+                    WHERE LOWER(status) IN ({placeholders}) AND id != ?
+                    """,
+                    (*self.ACTIVE_BATCH_STATUSES, exclude_batch_id),
+                ).fetchall()
+            else:
+                batch_rows = conn.execute(
+                    f"SELECT id FROM batches WHERE LOWER(status) IN ({placeholders})",
+                    self.ACTIVE_BATCH_STATUSES,
+                ).fetchall()
+            canceled_batches = [str(r["id"]) for r in batch_rows]
+
+            if exclude_batch_id:
+                call_rows = conn.execute(
+                    """
+                    SELECT DISTINCT modal_call_id
+                    FROM segments
+                    WHERE modal_call_id IS NOT NULL
+                      AND modal_call_id != ''
+                      AND batch_id != ?
+                      AND LOWER(status) IN ('queued', 'running', 'resuming', 'cancel_pending')
+                    """,
+                    (exclude_batch_id,),
+                ).fetchall()
+                conn.execute(
+                    """
+                    UPDATE segments
+                    SET status = CASE WHEN COALESCE(modal_call_id, '') != ''
+                                      THEN 'cancel_pending' ELSE 'cancelled' END,
+                        finished_at = COALESCE(finished_at, ?),
+                        error_message = COALESCE(error_message, ?)
+                    WHERE batch_id != ?
+                      AND LOWER(status) IN ('queued', 'running', 'resuming', 'cancel_pending')
+                    """,
+                    (now, note, exclude_batch_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE songs
+                    SET status = 'canceled', updated_at = ?
+                    WHERE batch_id != ?
+                      AND LOWER(status) IN ('queued', 'running', 'resuming')
+                    """,
+                    (now, exclude_batch_id),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE batches
+                    SET status = 'canceled', updated_at = ?
+                    WHERE id != ? AND LOWER(status) IN ({placeholders})
+                    """,
+                    (now, exclude_batch_id, *self.ACTIVE_BATCH_STATUSES),
+                )
+            else:
+                call_rows = conn.execute(
+                    """
+                    SELECT DISTINCT modal_call_id
+                    FROM segments
+                    WHERE modal_call_id IS NOT NULL
+                      AND modal_call_id != ''
+                      AND LOWER(status) IN ('queued', 'running', 'resuming', 'cancel_pending')
+                    """
+                ).fetchall()
+                conn.execute(
+                    """
+                    UPDATE segments
+                    SET status = CASE WHEN COALESCE(modal_call_id, '') != ''
+                                      THEN 'cancel_pending' ELSE 'cancelled' END,
+                        finished_at = COALESCE(finished_at, ?),
+                        error_message = COALESCE(error_message, ?)
+                    WHERE LOWER(status) IN ('queued', 'running', 'resuming', 'cancel_pending')
+                    """,
+                    (now, note),
+                )
+                conn.execute(
+                    """
+                    UPDATE songs
+                    SET status = 'canceled', updated_at = ?
+                    WHERE LOWER(status) IN ('queued', 'running', 'resuming')
+                    """,
+                    (now,),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE batches
+                    SET status = 'canceled', updated_at = ?
+                    WHERE LOWER(status) IN ({placeholders})
+                    """,
+                    (now, *self.ACTIVE_BATCH_STATUSES),
+                )
+
+            call_ids = [str(r["modal_call_id"]) for r in call_rows if r["modal_call_id"]]
+        return {
+            "canceled_batches": canceled_batches,
+            "call_ids": call_ids,
+        }
 
     def delete_batch_safe(self, batch_id: str, *, force: bool = False) -> tuple[bool, str | None]:
         """Delete a batch (cascading songs/segments). Blocks active batches unless ``force=True``."""

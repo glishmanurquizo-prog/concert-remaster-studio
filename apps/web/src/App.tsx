@@ -544,6 +544,29 @@ export function App() {
     }
   };
 
+  const handleRedeployModal = async () => {
+    try {
+      const res = await apiRequest<{
+        deployed: boolean;
+        app_name: string;
+        drain?: { canceled_batches_count?: number; modal_calls_canceled?: number };
+      }>("/api/cloud/redeploy", { method: "POST" });
+      const canceledBatches = res.drain?.canceled_batches_count ?? 0;
+      const canceledCalls = res.drain?.modal_calls_canceled ?? 0;
+      pushToast(
+        "Modal redesplegado",
+        `${res.app_name} activo (${canceledBatches} lotes cortados, ${canceledCalls} calls canceladas).`
+      );
+    } catch (error) {
+      pushToast(
+        "Error redesplegando Modal",
+        error instanceof ApiError ? error.message : "No se pudo redesplegar Modal."
+      );
+    } finally {
+      await refreshAll();
+    }
+  };
+
   const handleDeleteQAEntry = async (songId: string) => {
     try {
       await apiRequest(`/api/qa/${encodeURIComponent(songId)}`, { method: "DELETE" });
@@ -756,6 +779,7 @@ export function App() {
                 onClearLogs={handleClearMonitorLogs}
                 onClearViewerCache={() => handleClearViewerCache()}
                 onRefreshCloudStatus={handleRefreshCloudStatus}
+                onRedeployModal={handleRedeployModal}
                 onRevealPath={handleRevealPath}
                 onOpenQA={(songId) => {
                   setQaSongId(songId);

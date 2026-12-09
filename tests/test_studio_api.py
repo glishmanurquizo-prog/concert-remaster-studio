@@ -339,6 +339,7 @@ def test_kill_switch_endpoint_and_batch_recovery(tmp_path: Path) -> None:
             "cmd_runner": fake_runner,
             "cancel_call_cb": lambda cid: cancelled_calls.append(cid),
             "spawn_canary_cb": fake_spawn_canary,
+            "auto_watch": False,
         },
     )
 
@@ -808,6 +809,7 @@ def test_volume_dedup_skips_reupload_and_retry_on_failed_batch(tmp_path: Path) -
             "volume_listdir_cb": lambda parent: remote_files.get(parent, []),
             "spawn_canary_cb": fake_spawn,
             "call_result_cb": fake_call_result,
+            "cancel_call_cb": lambda _cid: None,
             "download_stream_cb": lambda _rel: [b"mp4-sealed-content-ok"],
             "verify_mp4_cb": lambda p: 129 if p.is_file() else 0,
             "watch_poll_interval_s": 0.02,
@@ -1768,3 +1770,332 @@ def test_canary_viewer_samples_same_frames_at_original_offset_and_trim_zero(tmp_
                 clip.parent.rmdir()
     finally:
         extractor.close()
+
+
+def test_startup_version_change_drains_orphan_queues_and_cancels_modal_calls(tmp_path: Path) -> None:
+    """Changing code fingerprint on startup cancels orphan batches/calls cleanly."""
+    app_data = tmp_path / "app_data"
+    settings = StudioSettings(session_token="tok-v1", app_data_dir=app_data)
+    cancelled_calls: list[str] = []
+
+    app_v1 = create_app(
+        settings,
+        orchestrator_kwargs={
+            "spawn_canary_cb": lambda **_: "fc-orphan-99",
+            "auto_watch": False,
+        },
+        code_fingerprint="v1:aaaa",
+    )
+    headers = {"X-Studio-Session": "tok-v1"}
+    with TestClient(app_v1) as c1:
+        r = c1.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Lote Huerfano",
+                "asset_ids": [],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert r.status_code == 201
+        batch_id = r.json()["id"]
+        assert r.json()["status"] == "running"
+
+    # Restart with new code fingerprint -> must drain queues automatically on lifespan startup
+    app_v2 = create_app(
+        settings,
+        orchestrator_kwargs={
+            "cancel_call_cb": lambda cid: cancelled_calls.append(cid),
+            "auto_watch": False,
+        },
+        code_fingerprint="v2:bbbb",
+    )
+    with TestClient(app_v2) as c2:
+        detail = c2.get(f"/api/batches/{batch_id}", headers=headers).json()
+        assert detail["status"] == "canceled"
+        assert detail["songs"][0]["status"] == "canceled"
+        assert detail["songs"][0]["segments"][0]["status"] == "cancelled"
+        assert "fc-orphan-99" in cancelled_calls
+
+        events = app_v2.state.db.fetch_events_since(0)
+        assert any(
+            "Cola detenida automaticamente" in str(ev["payload"].get("message", ""))
+            for ev in events
+        )
+        assert app_v2.state.db.get_setting("code_fingerprint") == "v2:bbbb"
+
+
+def test_cloud_redeploy_endpoint_drains_queues_before_modal_deploy(tmp_path: Path) -> None:
+    """POST /api/cloud/redeploy must drain active queues/calls BEFORE running modal deploy."""
+    events_order: list[str] = []
+
+    def fake_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        if "list" in cmd:
+            events_order.append("verify-zero")
+            return 0, "[]", ""
+        events_order.append("deploy:" + " ".join(cmd[-2:]))
+        return 0, "Deployed concert-remaster-studio-v2", ""
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_canary_cb": lambda **_: "fc-pre-redeploy-1",
+            "cancel_call_cb": lambda cid: events_order.append(f"cancel:{cid}"),
+            "cmd_runner": fake_runner,
+            "auto_watch": False,
+        },
+    )
+    with client:
+        r = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Lote Pre-Redeploy",
+                "asset_ids": [],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert r.status_code == 201
+        batch_id = r.json()["id"]
+
+        dep = client.post("/api/cloud/redeploy", headers=headers)
+        assert dep.status_code == 200
+        body = dep.json()
+        assert body["deployed"] is True
+        assert body["drain"]["canceled_batches_count"] == 1
+        assert body["drain"]["modal_calls_canceled"] == 1
+        assert events_order[:2] == ["cancel:fc-pre-redeploy-1", "verify-zero"]
+        assert any(e.startswith("deploy:deploy ") and e.endswith("modal_app.py") for e in events_order)
+
+        detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+        assert detail["status"] == "canceled"
+
+
+def test_auto_redeploy_once_on_app_not_found_and_safe_deploy_script(tmp_path: Path) -> None:
+    """Dispatch auto-redeploys once on App not found; ops/safe_deploy.py drains, verifies 0, deploys."""
+    from ops.safe_deploy import run_safe_deploy
+
+    spawn_attempts = {"n": 0}
+    deploy_cmds: list[list[str]] = []
+
+    def spawn_with_initial_not_found(**_kwargs) -> str:
+        spawn_attempts["n"] += 1
+        if spawn_attempts["n"] == 1:
+            raise modal.exception.NotFoundError("App 'concert-remaster-studio-v2' not found")
+        return "fc-after-autoredeploy-01"
+
+    def fake_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        deploy_cmds.append(list(cmd))
+        if "list" in cmd:
+            return 0, "[]", ""
+        return 0, "Deployed OK", ""
+
+    client, settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_canary_cb": spawn_with_initial_not_found,
+            "cmd_runner": fake_runner,
+            "auto_watch": False,
+        },
+    )
+    with client:
+        r = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Auto-Redeploy",
+                "asset_ids": [],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert r.status_code == 201
+        assert spawn_attempts["n"] == 2
+        assert any("deploy" in c for c in deploy_cmds)
+
+    # Now run ops/safe_deploy.py against the same SQLite DB with an active batch -> drains + verifies 0 + deploys
+    safe_cancelled: list[str] = []
+    safe_cmds: list[list[str]] = []
+
+    def safe_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        safe_cmds.append(list(cmd))
+        if "list" in cmd:
+            return 0, "[]", ""
+        return 0, "Safe deploy OK", ""
+
+    report = asyncio.run(
+        run_safe_deploy(
+            settings=settings,
+            reason="actualizacion/redespliegue",
+            cmd_runner=safe_runner,
+            cancel_call_cb=lambda cid: safe_cancelled.append(cid),
+            poll_interval_s=0.0,
+        )
+    )
+    assert report["deployed"] is True
+    assert report["live_containers_before_deploy"] == 0
+    assert report["drain"]["canceled_batches_count"] == 1
+    assert "fc-after-autoredeploy-01" in safe_cancelled
+    assert any("list" in c for c in safe_cmds)
+    assert any("deploy" in c for c in safe_cmds)
+
+
+@pytest.mark.parametrize("raised_directly", [False, True])
+def test_watcher_cancels_call_immediately_on_modal_init_failure(tmp_path: Path, raised_directly: bool) -> None:
+    """Cancel both graph-reported and directly raised Modal startup failures."""
+    cancelled: list[str] = []
+    diagnostic = "cannot mount volume on non-empty path: '/work'"
+
+    def call_result(_cid):
+        if raised_directly:
+            raise RuntimeError(diagnostic)
+        raise TimeoutError("pending")
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_canary_cb": lambda **_: "fc-init-fail-1",
+            "call_result_cb": call_result,
+            "call_health_cb": lambda cid: f"{diagnostic} ({cid})",
+            "cancel_call_cb": lambda cid: cancelled.append(cid),
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+    with client:
+        r = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Init Fail",
+                "asset_ids": [],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert r.status_code == 201
+        batch_id = r.json()["id"]
+
+        deadline = time.monotonic() + 3.0
+        detail = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if detail["status"] == "failed":
+                break
+            time.sleep(0.03)
+
+        assert detail["status"] == "failed"
+        assert "cannot mount volume" in (detail.get("error_message") or "")
+        assert "fc-init-fail-1" in cancelled
+
+
+def test_cinema_finish_preset_propagates_in_estimate_and_batch_create(tmp_path: Path) -> None:
+    """Verify selected cinema_finish_preset propagates accurately to /estimate and POST /api/batches."""
+    client, _, headers = _make_test_client(tmp_path, orchestrator_kwargs={"auto_watch": False})
+    preset_name = "Micro-Detalle CAS + Cine"
+
+    est = client.post(
+        "/api/batches/estimate",
+        headers=headers,
+        json={
+            "asset_ids": [],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "cinema_finish_preset": preset_name,
+        },
+    )
+    assert est.status_code == 200
+    assert est.json()["cinema_finish_preset"] == preset_name
+    assert est.json()["cinema_finish_base_preset"] == preset_name
+
+    created = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Canario CAS",
+            "asset_ids": [],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "dispatch_cloud": False,
+            "cinema_finish_preset": preset_name,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["cinema_finish_preset"] == preset_name
+
+
+
+def test_redeploy_waits_for_zero_and_redacts_exact_vault_values(tmp_path: Path, monkeypatch) -> None:
+    commands = []
+    reports = iter([
+        '[{"Container ID":"ta-busy","App Name":"concert-remaster-studio-v2"}]', '[]',
+    ])
+    secret = "opaque fixture credential"
+
+    def run(cmd, timeout):
+        commands.append(cmd[1:])
+        if cmd[1:3] == ["container", "list"]:
+            return 0, next(reports), ""
+        if cmd[1] == "deploy":
+            return 1, "", f"Provider rejected {secret}"
+        return 0, "", ""
+
+    client, _, headers = _make_test_client(tmp_path, orchestrator_kwargs={"cmd_runner": run, "auto_watch": False})
+    monkeypatch.setattr(client.app.state.vault, "get_modal_subprocess_env", lambda: {"MODAL_TOKEN_SECRET": secret})
+    result = client.post("/api/cloud/redeploy", headers=headers)
+    assert result.status_code == 502
+    assert secret not in result.text
+    assert "Provider rejected [REDACTED]" in result.json()["detail"]
+    assert [cmd[:2] if cmd[0] == "container" else cmd[:1] for cmd in commands] == [
+        ["container", "list"], ["container", "stop"], ["container", "list"], ["deploy"],
+    ]
+    assert secret not in str(client.app.state.db.fetch_events_since(0))
+
+
+def test_normal_restart_preserves_running_batches(tmp_path: Path) -> None:
+    settings = StudioSettings(session_token="restart-test", app_data_dir=tmp_path / "data")
+    app = create_app(settings, code_fingerprint="same-build", orchestrator_kwargs={"auto_watch": False})
+    db = app.state.db
+    db.set_setting("code_fingerprint", "same-build")
+    with db.write_tx() as conn:
+        conn.execute(
+            "INSERT INTO batches (id, name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("bat-recover", "Recovery", "running", "2026-12-09", "2026-12-09"),
+        )
+    watcher = Mock()
+    app.state.orchestrator.start_watchers_for_running_batches = watcher
+    with TestClient(app):
+        watcher.assert_called_once()
+        with db.read_conn() as conn:
+            assert conn.execute("SELECT status FROM batches WHERE id = 'bat-recover'").fetchone()[0] == "running"
+
+
+@pytest.mark.parametrize(("message", "deploys", "spawns"), [
+    ("App 'concert-remaster-studio-v2' not found", 1, 2),
+    ("Function 'canary_129f' not found", 0, 1),
+])
+def test_autodeploy_has_one_attempt_and_requires_missing_app(
+    tmp_path: Path, message: str, deploys: int, spawns: int,
+) -> None:
+    spawn = Mock(side_effect=modal.exception.NotFoundError(message))
+
+    def run(cmd, timeout):
+        return (0, "[]", "") if "list" in cmd else (0, "Deployed", "")
+
+    cli = Mock(side_effect=run)
+    client, _, headers = _make_test_client(tmp_path, orchestrator_kwargs={
+        "spawn_canary_cb": spawn, "cmd_runner": cli, "auto_watch": False,
+    })
+    response = client.post("/api/batches", headers=headers, json={
+        "preset_id": "canary-129f", "max_usd_cap": 0.40, "dispatch_cloud": True,
+    })
+    assert response.status_code == 502, response.text
+    assert message in response.json()["detail"]
+    assert spawn.call_count == spawns
+    assert sum(call.args[0][1] == "deploy" for call in cli.call_args_list) == deploys

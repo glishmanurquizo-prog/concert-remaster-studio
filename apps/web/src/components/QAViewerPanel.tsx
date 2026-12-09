@@ -186,6 +186,9 @@ export function QAViewerPanel({
   const [labGrain, setLabGrain] = useState<number>(0.011);
   const [labHalation, setLabHalation] = useState<number>(0.05);
   const [labLutBlend, setLabLutBlend] = useState<number>(0);
+  const [labDehaze, setLabDehaze] = useState<number>(0);
+  const [labSkinRecovery, setLabSkinRecovery] = useState<number>(0);
+  const [labDepthSculpt, setLabDepthSculpt] = useState<number>(0);
   const [labBaseline, setLabBaseline] = useState({
     cas_sharpness: 0.48,
     soft_toe: 0.003,
@@ -195,6 +198,9 @@ export function QAViewerPanel({
     grain_strength_luma: 0.011,
     halation_strength: 0.05,
     lut_blend: 0.0,
+    dehaze_strength: 0.0,
+    skin_recovery: 0.0,
+    depth_sculpt: 0.0,
   });
   const [labDebugMask, setLabDebugMask] = useState<boolean>(false);
   const [labBusy, setLabBusy] = useState<boolean>(false);
@@ -217,7 +223,10 @@ export function QAViewerPanel({
       Math.abs(labVibrance - labBaseline.oklab_vibrance) > 1e-5 ||
       Math.abs(labGrain - labBaseline.grain_strength_luma) > 1e-6 ||
       Math.abs(labHalation - labBaseline.halation_strength) > 1e-5 ||
-      Math.abs(labLutBlend - labBaseline.lut_blend) > 1e-5
+      Math.abs(labLutBlend - labBaseline.lut_blend) > 1e-5 ||
+      Math.abs(labDehaze - labBaseline.dehaze_strength) > 1e-5 ||
+      Math.abs(labSkinRecovery - labBaseline.skin_recovery) > 1e-5 ||
+      Math.abs(labDepthSculpt - labBaseline.depth_sculpt) > 1e-5
     );
   }, [
     labCas,
@@ -228,6 +237,9 @@ export function QAViewerPanel({
     labGrain,
     labHalation,
     labLutBlend,
+    labDehaze,
+    labSkinRecovery,
+    labDepthSculpt,
     labBaseline,
   ]);
 
@@ -260,10 +272,16 @@ export function QAViewerPanel({
       setLabGrain(spec.defaults.grain_strength_luma);
       setLabHalation(hal);
       setLabLutBlend(lut);
+      setLabDehaze(0);
+      setLabSkinRecovery(0);
+      setLabDepthSculpt(0);
       setLabBaseline({
         ...spec.defaults,
         halation_strength: hal,
         lut_blend: lut,
+        dehaze_strength: 0,
+        skin_recovery: 0,
+        depth_sculpt: 0,
       });
       setSaveDialogOpen(false);
       setSaveError(null);
@@ -325,6 +343,24 @@ export function QAViewerPanel({
         halation_strength:
           typeof ov.halation_strength === "number" ? ov.halation_strength : defHal,
         lut_blend: typeof ov.lut_blend === "number" ? ov.lut_blend : defLut,
+        dehaze_strength:
+          typeof ov.dehaze_strength === "number"
+            ? ov.dehaze_strength
+            : typeof custom.dehaze_strength === "number"
+            ? custom.dehaze_strength
+            : 0,
+        skin_recovery:
+          typeof ov.skin_recovery === "number"
+            ? ov.skin_recovery
+            : typeof custom.skin_recovery === "number"
+            ? custom.skin_recovery
+            : 0,
+        depth_sculpt:
+          typeof ov.depth_sculpt === "number"
+            ? ov.depth_sculpt
+            : typeof custom.depth_sculpt === "number"
+            ? custom.depth_sculpt
+            : 0,
       };
       setLabPreset(baseSpec.name);
       setLabSelectedCustomId(custom.preset_id);
@@ -337,6 +373,9 @@ export function QAViewerPanel({
       setLabGrain(next.grain_strength_luma);
       setLabHalation(next.halation_strength);
       setLabLutBlend(next.lut_blend);
+      setLabDehaze(next.dehaze_strength);
+      setLabSkinRecovery(next.skin_recovery);
+      setLabDepthSculpt(next.depth_sculpt);
       setLabBaseline(next);
       setSaveDialogOpen(false);
       setSaveError(null);
@@ -352,6 +391,10 @@ export function QAViewerPanel({
       applyLabPreset("Micro-Detalle CAS + Cine", false);
     }
   }, [labSelectedCustomId, customFinishPresets, applyLabPreset]);
+
+  const labGlowShield = customFinishPresets.find(
+    (profile) => profile.preset_id === labSelectedCustomId
+  )?.overrides?.glow_shield;
 
   const handleSaveProfile = useCallback(
     async (explicitName?: string) => {
@@ -372,11 +415,14 @@ export function QAViewerPanel({
           grain_strength_luma: Number(labGrain.toFixed(4)),
           halation_strength: Number(labHalation.toFixed(4)),
           lut_blend: Number(labLutBlend.toFixed(4)),
+          dehaze_strength: Number(labDehaze.toFixed(4)),
+          skin_recovery: Number(labSkinRecovery.toFixed(4)),
+          depth_sculpt: Number(labDepthSculpt.toFixed(4)),
         };
         const saved = await onSaveCustomFinishPreset({
           name: targetName,
           base_preset: labPreset,
-          overrides: currentValues,
+          overrides: { ...currentValues, glow_shield: labGlowShield },
         });
         setLabSelectedCustomId(saved.preset_id);
         setLabSelectedLabel(saved.name);
@@ -393,6 +439,7 @@ export function QAViewerPanel({
     },
     [
       saveNameInput,
+      labGlowShield,
       labCas,
       labSoftToe,
       labContrast,
@@ -401,6 +448,9 @@ export function QAViewerPanel({
       labGrain,
       labHalation,
       labLutBlend,
+      labDehaze,
+      labSkinRecovery,
+      labDepthSculpt,
       labPreset,
       onSaveCustomFinishPreset,
     ]
@@ -764,14 +814,21 @@ export function QAViewerPanel({
         grain_strength_luma: labGrain.toFixed(4),
         halation_strength: labHalation.toFixed(4),
         lut_blend: labLutBlend.toFixed(4),
+        dehaze_strength: labDehaze.toFixed(4),
+        skin_recovery: labSkinRecovery.toFixed(4),
+        depth_sculpt: labDepthSculpt.toFixed(4),
         debug_mask: labDebugMask ? "true" : "false",
       });
+      if (typeof labGlowShield === "number") {
+        params.set("glow_shield", String(labGlowShield));
+      }
       return `/api/viewer/${encodeURIComponent(selectedSongId)}/preview-finish?${params.toString()}`;
     },
     [
       selectedSongId,
       activeFrame,
       labPreset,
+      labGlowShield,
       labCas,
       labSoftToe,
       labContrast,
@@ -780,6 +837,9 @@ export function QAViewerPanel({
       labGrain,
       labHalation,
       labLutBlend,
+      labDehaze,
+      labSkinRecovery,
+      labDepthSculpt,
       labDebugMask,
     ]
   );
@@ -1646,7 +1706,7 @@ export function QAViewerPanel({
                     >
                       Laboratorio de Acabado Cine (Vista Previa en Vivo $0.00)
                     </h2>
-                    <span className="gemini-gradient-badge">ADR-08 · EAGER FP32</span>
+                    <span className="gemini-gradient-badge">ADR-08/09 · EAGER FP32</span>
                     {labDirty && (
                       <span
                         className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
@@ -1956,6 +2016,36 @@ export function QAViewerPanel({
                     step: 0.01,
                     fmt: (v: number) => v.toFixed(2),
                     onChange: setLabLutBlend,
+                  },
+                  {
+                    id: "lab-dehaze",
+                    label: "Desempañado Humo (Dehaze Inteligente)",
+                    value: labDehaze,
+                    min: 0,
+                    max: 0.85,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabDehaze,
+                  },
+                  {
+                    id: "lab-skin",
+                    label: "Recuperación Piel (CAT16)",
+                    value: labSkinRecovery,
+                    min: 0,
+                    max: 0.75,
+                    step: 0.01,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabSkinRecovery,
+                  },
+                  {
+                    id: "lab-sculpt",
+                    label: "Escultura 3D (Sujeto/Fondo)",
+                    value: labDepthSculpt,
+                    min: 0,
+                    max: 1.0,
+                    step: 0.02,
+                    fmt: (v: number) => v.toFixed(2),
+                    onChange: setLabDepthSculpt,
                   },
                 ].map((slider) => (
                   <div key={slider.id} className="glass-card rounded-2xl px-3 py-2">

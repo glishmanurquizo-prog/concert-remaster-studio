@@ -49,9 +49,11 @@ from apps.api.services.ws_hub import StudioWebSocketHub
 from core.color_and_vfi.cinema_finish import (
     DEFAULT_CINEMA_FINISH_PRESET,
     list_studio_presets,
-    preview_single_frame,
-    resolve_cinema_finish_config,
-    scale_config_for_resolution,
+)
+from core.color_and_vfi.smart_cinema import (
+    preview_smart_single_frame,
+    resolve_smart_cinema_config,
+    scale_smart_config_for_resolution,
 )
 from core.qa_lab.frame_extractor import FrameExtractor, encode_rgb_chw_to_webp
 from core.qa_lab.mpv_ipc import MpvActionResult, MpvIpcController
@@ -402,11 +404,11 @@ def create_app(
             )
         for custom in db.list_custom_finish_presets():
             try:
-                resolved = resolve_cinema_finish_config(
+                resolved = resolve_smart_cinema_config(
                     custom["base_preset"], custom["overrides"] or None
                 ).to_dict()
             except ValueError:
-                resolved = resolve_cinema_finish_config(DEFAULT_CINEMA_FINISH_PRESET).to_dict()
+                resolved = resolve_smart_cinema_config(DEFAULT_CINEMA_FINISH_PRESET).to_dict()
             items.append(
                 {
                     **resolved,
@@ -429,7 +431,7 @@ def create_app(
         if not clean_name:
             raise HTTPException(status_code=400, detail="El nombre del perfil no puede estar vacio.")
         try:
-            resolve_cinema_finish_config(clean_name)
+            resolve_smart_cinema_config(clean_name)
         except ValueError:
             pass
         else:
@@ -446,6 +448,10 @@ def create_app(
             "grain_strength_luma": (0.0, 0.05),
             "halation_strength": (0.0, 0.5),
             "lut_blend": (0.0, 1.0),
+            "dehaze_strength": (0.0, 0.85),
+            "glow_shield": (0.0, 1.0),
+            "skin_recovery": (0.0, 0.75),
+            "depth_sculpt": (0.0, 1.0),
         }
         overrides = {}
         for key, value in body.overrides.items():
@@ -456,7 +462,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"{key} debe estar entre {low} y {high}.")
             overrides[key] = float(value)
         try:
-            resolved_cfg = resolve_cinema_finish_config(body.base_preset, overrides)
+            resolved_cfg = resolve_smart_cinema_config(body.base_preset, overrides)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -826,9 +832,13 @@ def create_app(
         grain: float | None = Query(default=None, ge=0.0, le=0.05),
         halation_strength: float | None = Query(default=None, ge=0.0, le=0.5),
         lut_blend: float | None = Query(default=None, ge=0.0, le=1.0),
+        dehaze_strength: float | None = Query(default=None, ge=0.0, le=0.85),
+        glow_shield: float | None = Query(default=None, ge=0.0, le=1.0),
+        skin_recovery: float | None = Query(default=None, ge=0.0, le=0.75),
+        depth_sculpt: float | None = Query(default=None, ge=0.0, le=1.0),
         debug_mask: bool = Query(default=False),
     ) -> Response:
-        """Apply ADR-08 Cinema Finish live on local GPU/CPU ($0.00 Modal) and return WebP.
+        """Apply ADR-08 + ADR-09 Level 1 Cinema Finish live on local GPU/CPU ($0.00 Modal).
 
         - ``quality="fast"`` (default): runs at max 900px width with proportionally scaled kernels
           and fast lossy WebP (q=90, method=0) for responsive <180 ms slider interaction.
@@ -860,16 +870,24 @@ def create_app(
             overrides["halation_strength"] = float(halation_strength)
         if lut_blend is not None:
             overrides["lut_blend"] = float(lut_blend)
+        if dehaze_strength is not None:
+            overrides["dehaze_strength"] = float(dehaze_strength)
+        if glow_shield is not None:
+            overrides["glow_shield"] = float(glow_shield)
+        if skin_recovery is not None:
+            overrides["skin_recovery"] = float(skin_recovery)
+        if depth_sculpt is not None:
+            overrides["depth_sculpt"] = float(depth_sculpt)
 
         try:
             custom_row = db.get_custom_finish_preset(preset)
             if custom_row is not None:
                 merged_ov = {**dict(custom_row.get("overrides") or {}), **overrides}
-                finish_cfg = resolve_cinema_finish_config(
+                finish_cfg = resolve_smart_cinema_config(
                     str(custom_row["base_preset"]), merged_ov or None
                 )
             else:
-                finish_cfg = resolve_cinema_finish_config(preset, overrides or None)
+                finish_cfg = resolve_smart_cinema_config(preset, overrides or None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -932,7 +950,7 @@ def create_app(
                 eff_cfg = finish_cfg
                 if quality == "fast" and target_w > 0:
                     scale_factor = float(frame_chw.shape[2]) / float(target_w)
-                    eff_cfg = scale_config_for_resolution(finish_cfg, scale_factor)
+                    eff_cfg = scale_smart_config_for_resolution(finish_cfg, scale_factor)
 
                 compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 frame_dev = (
@@ -940,7 +958,7 @@ def create_app(
                     if compute_device.type == "cuda"
                     else frame_chw
                 )
-                result = preview_single_frame(
+                result = preview_smart_single_frame(
                     frame_dev,
                     eff_cfg,
                     return_debug_mask=debug_mask,

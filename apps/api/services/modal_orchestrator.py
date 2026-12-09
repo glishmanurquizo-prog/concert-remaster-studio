@@ -35,8 +35,8 @@ from apps.api.services.ws_hub import StudioWebSocketHub
 from core.color_and_vfi.cinema_finish import (
     DEFAULT_CINEMA_FINISH_PRESET,
     STUDIO_PRESETS,
-    resolve_cinema_finish_config,
 )
+from core.color_and_vfi.smart_cinema import resolve_smart_cinema_config
 from core.vsr_cloud.budget_guard import (
     BudgetDecision,
     BudgetPolicy,
@@ -233,11 +233,11 @@ class ModalOrchestrator:
                 **dict(custom.get("overrides") or {}),
                 **dict(cinema_finish_overrides or {}),
             }
-            cfg = resolve_cinema_finish_config(str(custom["base_preset"]), merged or None)
+            cfg = resolve_smart_cinema_config(str(custom["base_preset"]), merged or None)
             return str(custom["name"]), cfg.preset_name, merged
 
         clean_ov = dict(cinema_finish_overrides or {})
-        cfg = resolve_cinema_finish_config(cinema_finish_preset, clean_ov or None)
+        cfg = resolve_smart_cinema_config(cinema_finish_preset, clean_ov or None)
         return cfg.preset_name, cfg.preset_name, clean_ov
 
     def estimate_batch(

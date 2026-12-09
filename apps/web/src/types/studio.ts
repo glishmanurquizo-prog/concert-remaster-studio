@@ -18,6 +18,10 @@ export interface CinemaFinishOverrides {
   grain_strength_luma?: number;
   halation_strength?: number;
   lut_blend?: number;
+  dehaze_strength?: number;
+  glow_shield?: number;
+  skin_recovery?: number;
+  depth_sculpt?: number;
 }
 
 export interface CinemaFinishApiPreset {
@@ -35,6 +39,10 @@ export interface CinemaFinishApiPreset {
   temperature?: number;
   oklab_vibrance?: number;
   grain_strength_luma?: number;
+  dehaze_strength?: number;
+  glow_shield?: number;
+  skin_recovery?: number;
+  depth_sculpt?: number;
 }
 
 export interface CustomCinemaFinishPreset extends CinemaFinishApiPreset {

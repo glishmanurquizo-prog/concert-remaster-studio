@@ -12,16 +12,34 @@ from core.color_and_vfi.cinema_finish import (
     preview_single_frame,
     resolve_cinema_finish_config,
 )
+from core.color_and_vfi.smart_cinema import (
+    DepthGuidedConcertDehazer,
+    EditorialTemporalStabilizer,
+    SmartCinemaConfig,
+    SmartCinemaPipeline,
+    Span2xDetailRefiner,
+    Span2xNet,
+    preview_smart_single_frame,
+    resolve_smart_cinema_config,
+)
 
 __all__ = [
     "CinemaFinishConfig",
     "CinemaFinishPipeline",
     "CubeLUT3D",
     "DEFAULT_CINEMA_FINISH_PRESET",
+    "DepthGuidedConcertDehazer",
+    "EditorialTemporalStabilizer",
     "RECOMMENDED_CINEMA_FINISH_PRESET",
     "STUDIO_PRESETS",
+    "SmartCinemaConfig",
+    "SmartCinemaPipeline",
+    "Span2xDetailRefiner",
+    "Span2xNet",
     "iter_cinema_finish_stream",
     "list_studio_presets",
     "preview_single_frame",
+    "preview_smart_single_frame",
     "resolve_cinema_finish_config",
+    "resolve_smart_cinema_config",
 ]

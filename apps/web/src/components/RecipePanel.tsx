@@ -546,6 +546,9 @@ export function RecipePanel({
                     const casVal = ov.cas_sharpness ?? custom.cas_sharpness;
                     const conVal = ov.filmic_contrast ?? custom.filmic_contrast;
                     const grnVal = ov.grain_strength_luma ?? custom.grain_strength_luma;
+                    const dhVal = ov.dehaze_strength ?? custom.dehaze_strength;
+                    const skVal = ov.skin_recovery ?? custom.skin_recovery;
+                    const scVal = ov.depth_sculpt ?? custom.depth_sculpt;
                     return (
                       <div
                         key={custom.preset_id}
@@ -592,6 +595,9 @@ export function RecipePanel({
                               {typeof casVal === "number" && <span>CAS {casVal.toFixed(2)}</span>}
                               {typeof conVal === "number" && <span>Ctr {conVal.toFixed(2)}x</span>}
                               {typeof grnVal === "number" && <span>Grano {grnVal.toFixed(3)}</span>}
+                              {typeof dhVal === "number" && dhVal > 0 && <span>Dehaze {dhVal.toFixed(2)}</span>}
+                              {typeof skVal === "number" && skVal > 0 && <span>Piel {skVal.toFixed(2)}</span>}
+                              {typeof scVal === "number" && scVal > 0 && <span>3D {scVal.toFixed(2)}</span>}
                             </div>
                           </button>
 

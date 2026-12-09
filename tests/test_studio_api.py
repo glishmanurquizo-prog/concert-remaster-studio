@@ -8,6 +8,7 @@ import logging
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -567,3 +568,200 @@ def test_canary_129f_uploads_real_video_and_downloads_mp4_atomically(tmp_path: P
     updated_batch = client.get(f"/api/batches/{batch['id']}", headers=headers).json()
     assert updated_batch["status"] == "done"
     assert updated_batch["songs"][0]["output_mp4_path"] == str(expected_local)
+
+
+def test_watcher_detects_remote_failure_and_marks_failed(tmp_path: Path) -> None:
+    """Background watcher transitions RUNNING -> FAILED, redacts secrets, and frees slot S01."""
+    poll_count = {"n": 0}
+
+    def failing_call_result(call_id: str) -> dict:
+        poll_count["n"] += 1
+        if poll_count["n"] == 1:
+            raise TimeoutError("still running")
+        raise RuntimeError("Modal crash-loop with leaked ak-SecretToken99999")
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_canary_cb": lambda **_: "fc-fail-01",
+            "call_result_cb": failing_call_result,
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+
+    with client:
+        resp = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Fail Watcher",
+                "asset_ids": [],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert resp.status_code == 201
+        batch_id = resp.json()["id"]
+
+        deadline = time.monotonic() + 3.0
+        detail = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if detail["status"] == "failed":
+                break
+            time.sleep(0.03)
+
+        assert detail["status"] == "failed"
+        assert detail["error_message"] is not None
+        assert "ak-SecretToken99999" not in detail["error_message"]
+        assert detail["songs"][0]["status"] == "failed"
+
+        # Slot S01 returned to idle
+        cloud = client.get("/api/cloud/status", headers=headers).json()
+        assert cloud["slots"][0]["status"] == "idle"
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed",
+)
+def test_watcher_detects_success_auto_downloads_and_uses_staged_local_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Watcher streams logs, uses staged_local_path for GDRIVE_RCLONE, downloads & verifies MP4."""
+    staged_clip = tmp_path / "staged_ssd" / "soda_premaster.mkv"
+    staged_clip.parent.mkdir(parents=True, exist_ok=True)
+    sealed_mp4 = tmp_path / "remote_sealed.mp4"
+
+    for out_p, codec in ((staged_clip, "ffv1"), (sealed_mp4, "mpeg4")):
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x96:rate=30000/1001",
+                "-frames:v",
+                "8",
+                "-c:v",
+                codec,
+                str(out_p),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0
+
+    sealed_bytes = sealed_mp4.read_bytes()
+    uploaded: list[tuple[Path, str]] = []
+    poll_count = {"n": 0}
+
+    def fake_call_result(call_id: str) -> dict:
+        poll_count["n"] += 1
+        if poll_count["n"] == 1:
+            raise TimeoutError("booting gpu")
+        return {
+            "status": "PASS",
+            "verified_frames": 8,
+            "remote_output_relpath": "canary/soda_premaster/soda_premaster_canary_129f.mp4",
+            "peak_host_ram_gib": 2.9,
+            "peak_vram_gb": 9.4,
+        }
+
+    async def fake_log_stream(call_id: str):
+        yield "[CANARY-HW] sm=sm_120 frames=129"
+        yield "[VAEEncode] fp16_conv3d=True starting..."
+
+    client, settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": lambda lp, rp: uploaded.append((lp, rp)),
+            "spawn_canary_cb": lambda **_: "fc-ok-01",
+            "call_result_cb": fake_call_result,
+            "download_stream_cb": lambda _rel: [sealed_bytes],
+            "log_stream_cb": fake_log_stream,
+            "verify_mp4_cb": lambda p: 8 if p.is_file() and p.stat().st_size > 0 else 0,
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+
+    # Seed GDRIVE_RCLONE asset where file_path is bogus but staged_local_path is the real SSD file
+    db: StudioDatabase = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json,
+                source_type, remote_path, staged_local_path, scanned_at
+            ) VALUES (
+                'ast_gdrive_01', 'C:\\nonexistent\\should_not_use.mkv', 'soda_premaster.mkv',
+                4.3, 128, 96, 30000, 1001, '1:1', '4:3', 'yuv420p', 'ffv1',
+                'none', 0, 8, 1, 'VERDE', 'Staged', '{}',
+                'GDRIVE_RCLONE', 'REMASTERS/soda_premaster.mkv', ?, '2026-12-08T00:00:00+00:00'
+            )
+            """,
+            (str(staged_clip),),
+        )
+
+    with client:
+        resp = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Staged Watcher",
+                "asset_ids": ["ast_gdrive_01"],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert resp.status_code == 201
+        batch_id = resp.json()["id"]
+
+        # Confirmed staged_local_path was uploaded directly (never nonexistent file_path)
+        assert len(uploaded) == 1
+        assert uploaded[0][0] == staged_clip
+
+        deadline = time.monotonic() + 3.0
+        detail = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if detail["status"] == "done":
+                break
+            time.sleep(0.03)
+
+        assert detail["status"] == "done"
+        expected_local = (
+            settings.resolved_outputs_dir / "canary" / "soda_premaster_canary_129f.mp4"
+        )
+        assert detail["songs"][0]["output_mp4_path"] == str(expected_local)
+        assert expected_local.is_file()
+
+        # Verify remote logs and cost.tick were emitted to app_events
+        events = db.fetch_events_since(0, limit=200)
+        assert any(
+            e["type"] == "log.line" and "[VAEEncode]" in str(e["payload"].get("message", ""))
+            for e in events
+        )
+        assert any(e["type"] == "cost.tick" for e in events)
+
+        # Verify POST /api/fs/reveal blocks paths outside outputs/staging and allows outputs_dir
+        forbidden = client.post("/api/fs/reveal", headers=headers, json={"path": str(tmp_path)})
+        assert forbidden.status_code == 403
+
+        monkeypatch.setattr(subprocess, "Popen", Mock())
+        allowed = client.post(
+            "/api/fs/reveal", headers=headers, json={"path": str(expected_local)}
+        )
+        assert allowed.status_code == 200
+        assert allowed.json()["revealed"] is True

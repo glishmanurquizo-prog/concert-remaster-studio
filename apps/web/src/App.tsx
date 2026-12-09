@@ -163,7 +163,40 @@ export function App() {
             });
           } else if (msg.type === "gpu.slots") {
             const slots = (msg.payload.slots ?? []) as CloudStatusSnapshot["slots"];
-            setCloud((prev) => (prev ? { ...prev, slots } : prev));
+            const liveContainers =
+              typeof msg.payload.live_containers === "number"
+                ? msg.payload.live_containers
+                : undefined;
+            setCloud((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    slots,
+                    live_containers:
+                      liveContainers !== undefined ? liveContainers : prev.live_containers,
+                  }
+                : prev
+            );
+          } else if (msg.type === "cost.tick") {
+            const liveContainers =
+              typeof msg.payload.live_containers === "number"
+                ? msg.payload.live_containers
+                : undefined;
+            const spentToday =
+              typeof msg.payload.spent_today_usd === "number"
+                ? msg.payload.spent_today_usd
+                : undefined;
+            setCloud((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    live_containers:
+                      liveContainers !== undefined ? liveContainers : prev.live_containers,
+                    spent_today_usd:
+                      spentToday !== undefined ? spentToday : prev.spent_today_usd,
+                  }
+                : prev
+            );
           } else if (msg.type === "drive.stage.progress") {
             setDriveStageProgress(msg.payload as unknown as DriveStageProgress);
           } else if (msg.type === "killswitch.status") {
@@ -340,6 +373,20 @@ export function App() {
     pushToast("Reconciliacion completada", `Lote ${batchId} sincronizado con Modal.`);
   };
 
+  const handleRevealPath = async (localPath: string) => {
+    try {
+      await apiRequest("/api/fs/reveal", {
+        method: "POST",
+        body: JSON.stringify({ path: localPath }),
+      });
+    } catch (error) {
+      pushToast(
+        "No se pudo abrir carpeta",
+        error instanceof ApiError ? error.message : "Ruta inaccesible."
+      );
+    }
+  };
+
   const handleResetKillSwitch = async () => {
     setKillResetError("");
     try {
@@ -375,8 +422,8 @@ export function App() {
         aria-hidden="true"
       />
 
-      {/* Studio Cabin Shell: Glass Sidebar + Floating TopBar + Focused View */}
-      <div className="relative z-10 mx-auto flex min-h-screen max-w-[1680px] gap-4 p-3">
+      {/* Studio Cabin Shell: Fixed Viewport Height + Contained Scroll Below TopBar */}
+      <div className="relative z-10 mx-auto flex h-screen max-w-[1680px] gap-4 overflow-hidden p-3">
         <Sidebar
           activeSection={activeSection}
           assetCount={assets.length}
@@ -387,7 +434,7 @@ export function App() {
           onCloseMobile={() => setMobileNavOpen(false)}
         />
 
-        <div className="flex min-w-0 flex-1 flex-col gap-4">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-hidden">
           <TopBar
             health={health}
             cloud={cloud}
@@ -401,7 +448,7 @@ export function App() {
             onTriggerKillSwitch={handleTriggerKillSwitch}
           />
 
-          <main className="min-w-0 flex-1 px-0.5 pt-1">
+          <main className="min-h-0 flex-1 overflow-y-auto px-0.5 pt-1 pr-1 pb-6">
             {activeSection === "library" && (
               <LibraryPanel
                 key="section-library"
@@ -444,6 +491,7 @@ export function App() {
                 logs={logs}
                 killSwitchFrozen={isFrozen}
                 onResumeBatch={handleResumeBatch}
+                onRevealPath={handleRevealPath}
               />
             )}
           </main>

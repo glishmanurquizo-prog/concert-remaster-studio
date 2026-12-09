@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import secrets
+import subprocess
+import sys
 import time
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -52,6 +56,10 @@ class PickRequest(BaseModel):
     title: str = ""
 
 
+class RevealPathRequest(BaseModel):
+    path: str
+
+
 class LibraryScanRequest(BaseModel):
     paths: list[str] = Field(default_factory=list)
 
@@ -80,6 +88,7 @@ class BatchEstimateRequest(BaseModel):
 class BatchCreateRequest(BatchEstimateRequest):
     name: str = ""
     dispatch_cloud: bool = False
+    dispatch_modal: bool | None = None
 
 
 class VaultUpdateRequest(BaseModel):
@@ -128,11 +137,20 @@ def create_app(
         **(drive_service_kwargs or {}),
     )
 
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        orchestrator.start_watchers_for_running_batches()
+        try:
+            yield
+        finally:
+            await orchestrator.stop_all_watchers()
+
     app = FastAPI(
         title="Concert Remaster Studio v2.0",
         version="2.0.0",
         docs_url=None,
         redoc_url=None,
+        lifespan=lifespan,
     )
     app.state.settings = cfg
     app.state.db = db
@@ -191,6 +209,29 @@ def create_app(
         except Exception as exc:
             logger.error("Fallo en selector nativo: %s", exc)
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/fs/reveal")
+    async def post_fs_reveal(body: RevealPathRequest) -> dict[str, Any]:
+        """Open Windows Explorer strictly inside ``outputs_dir`` or ``staging_dir``."""
+        target = Path(body.path).resolve()
+        allowed_roots = (
+            cfg.resolved_outputs_dir.resolve(),
+            cfg.resolved_staging_dir.resolve(),
+        )
+        if not any(target == root or root in target.parents for root in allowed_roots):
+            raise HTTPException(
+                status_code=403,
+                detail="Ruta fuera de directorios permitidos (outputs / staging).",
+            )
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Archivo o carpeta no encontrado.")
+
+        if sys.platform == "win32":
+            if target.is_file():
+                subprocess.Popen(["explorer.exe", f"/select,{target}"])
+            else:
+                subprocess.Popen(["explorer.exe", str(target)])
+        return {"revealed": True, "path": str(target)}
 
     # ------------------------------------------------------------------
     # Media Library (ffprobe + Local AI Traffic Light)
@@ -342,7 +383,7 @@ def create_app(
                 max_daily_usd=body.max_daily_usd,
                 current_volume_gib=body.current_volume_gib,
                 budget_override_ack=body.budget_override_ack,
-                dispatch_cloud=body.dispatch_cloud,
+                dispatch_cloud=(body.dispatch_cloud or bool(body.dispatch_modal)),
             )
             return JSONResponse(status_code=status_code, content=payload)
         except (ValueError, KeyError) as exc:

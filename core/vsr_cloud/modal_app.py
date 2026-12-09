@@ -25,6 +25,7 @@ import ast
 import asyncio
 import contextlib
 import gc
+import importlib.resources
 import inspect
 import json
 import os
@@ -150,10 +151,54 @@ class VersionsLock(BaseModel):
     silicon_profiles: dict[str, SiliconProfile]
 
 
-def load_versions_lock(lock_path: Path | None = None) -> VersionsLock:
-    """Load and validate ``versions.lock.json``."""
-    path = lock_path or VERSIONS_LOCK_PATH
-    data = json.loads(path.read_text(encoding="utf-8"))
+def resolve_versions_lock_path(
+    lock_path: Path | None = None,
+    *,
+    module_file: Path | None = None,
+) -> Path:
+    """Resolve ``versions.lock.json`` reliably both locally and inside Modal ``/root/modal_app.py``."""
+    if lock_path is not None:
+        return lock_path
+
+    base_dir = (module_file or Path(__file__)).resolve().parent
+    candidates = (
+        base_dir / "versions.lock.json",
+        base_dir / "core" / "vsr_cloud" / "versions.lock.json",
+        Path("/root/core/vsr_cloud/versions.lock.json"),
+        Path("/root/versions.lock.json"),
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    try:
+        resource = importlib.resources.files("core.vsr_cloud").joinpath("versions.lock.json")
+        if resource.is_file():
+            return Path(str(resource))
+    except Exception:
+        pass
+
+    return candidates[0]
+
+
+def load_versions_lock(
+    lock_path: Path | None = None,
+    *,
+    module_file: Path | None = None,
+) -> VersionsLock:
+    """Load and validate ``versions.lock.json`` using multi-path + importlib.resources fallback."""
+    if lock_path is not None:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        return VersionsLock.model_validate(data)
+
+    resolved = resolve_versions_lock_path(None, module_file=module_file)
+    if resolved.is_file():
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+        return VersionsLock.model_validate(data)
+
+    # Final fallback reading directly from package resources (e.g. zipped/mounted package)
+    resource = importlib.resources.files("core.vsr_cloud").joinpath("versions.lock.json")
+    data = json.loads(resource.read_text(encoding="utf-8"))
     return VersionsLock.model_validate(data)
 
 
@@ -1558,6 +1603,12 @@ def run_seedvr2_video_inference(
     encode_fp16 = should_enable_vae_fp16_conv3d("encode", backend.sm_arch, cfg)
     decode_fp16 = should_enable_vae_fp16_conv3d("decode", backend.sm_arch, cfg)
     max_slice = resolve_vae_slice_latents(backend.sm_arch, cfg)
+    print(
+        f"[CANARY-HW] sm={backend.sm_arch} frames={n_in} target={target_w}x{target_h} "
+        f"tiles=2x2({tiles[0].height}x{tiles[0].width}) slice={max_slice}",
+        flush=True,
+    )
+    print(f"[VAEEncode] fp16_conv3d={encode_fp16} starting...", flush=True)
 
     encoded_latents = backend.vae_encode_tiled(
         preprocessed,
@@ -1572,6 +1623,7 @@ def run_seedvr2_video_inference(
     # 4. DiT 3B MXFP8 in 317f (80 latents, overlap 5) windows with FP32 linear crossfade
     dit_passes = plan_dit_passes(n_in)
     total_latents = int(encoded_latents.shape[2])
+    print(f"[DiT] passes={len(dit_passes)} latents={total_latents}", flush=True)
     window_outputs: list[tuple[DitPassSpec, Tensor]] = []
     for spec in dit_passes:
         lat_slice = encoded_latents[:, :, spec.latent_start : spec.latent_end]
@@ -1585,6 +1637,7 @@ def run_seedvr2_video_inference(
     mem.sample()
 
     # 5. VAEDecodeTiled -> crop to (n_in, target_h, target_w, 3) -> FP16 CPU rest_ext
+    print(f"[VAEDecode] fp16_conv3d={decode_fp16} starting...", flush=True)
     decoded = backend.vae_decode_tiled(
         stitched_latents,
         tiles,
@@ -1604,6 +1657,7 @@ def run_seedvr2_video_inference(
     visual_report = verify_visual_sanity_gate(rest_ext)
 
     # 7. Stream rest_ext & ref_ext (FP16) through Oklab P010LE (8-frame batches) -> hevc_nvenc
+    print(f"[Oklab+NVENC] streaming p010le fps={format_rational_fps(fps)}", flush=True)
     stream_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
     _stream_stage2_nvenc(
         output_stage2_path,
@@ -1694,8 +1748,50 @@ cache_vol = modal.Volume.from_name(CACHE_VOL_NAME, create_if_missing=True)
 work_vol = modal.Volume.from_name(WORK_VOL_NAME, create_if_missing=True)
 
 
+def _attach_core_and_lockfile(image: modal.Image, lock_source: Path) -> modal.Image:
+    """Attach ``core`` package and ``versions.lock.json`` at both Modal mount locations."""
+    return (
+        image.add_local_python_source("core")
+        .add_local_file(lock_source, "/root/versions.lock.json")
+        .add_local_file(lock_source, "/root/core/vsr_cloud/versions.lock.json")
+    )
+
+
+def _build_cpu_image(lock: VersionsLock) -> modal.Image:
+    """Lightweight CPU image for Stage 0 weight sync and Stage 1 lossless chunking."""
+    lock_source = resolve_versions_lock_path()
+    base = (
+        modal.Image.debian_slim(python_version=lock.runtime.python_version)
+        .apt_install("ffmpeg")
+        .pip_install(
+            "psutil>=6.0.0",
+            "pydantic>=2.10.0",
+            "numpy>=2.1.0",
+            "huggingface_hub>=0.29.0",
+        )
+    )
+    return _attach_core_and_lockfile(base, lock_source)
+
+
+def _build_nvenc_fallback_image(lock: VersionsLock) -> modal.Image:
+    """Lightweight NVENC image for Stage 3 multi-GPU fallback (L4/A10/T4/L40S)."""
+    lock_source = resolve_versions_lock_path()
+    base = (
+        modal.Image.debian_slim(python_version=lock.runtime.python_version)
+        .apt_install("ffmpeg")
+        .env({"NVIDIA_DRIVER_CAPABILITIES": lock.runtime.nvidia_driver_capabilities})
+        .pip_install(
+            "psutil>=6.0.0",
+            "pydantic>=2.10.0",
+            "numpy>=2.1.0",
+        )
+    )
+    return _attach_core_and_lockfile(base, lock_source)
+
+
 def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
-    """Build Modal container image pinned to exact ComfyUI SHA + PyTorch cu130 + AST check."""
+    """Build Modal GPU container image pinned to exact ComfyUI SHA + PyTorch cu130 + AST check."""
+    lock_source = resolve_versions_lock_path()
     sha = lock.comfyui.commit_sha
     vae_rel = lock.comfyui.vae_module_relpath
     ast_check_script = (
@@ -1711,7 +1807,7 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
         f"print(\"AST_SMOKE_OK\", req)"
     )
 
-    return (
+    base = (
         modal.Image.debian_slim(python_version=lock.runtime.python_version)
         .apt_install("git", "ffmpeg", "libgl1", "libglib2.0-0")
         .env(BLACKWELL_ENV)
@@ -1751,12 +1847,14 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             f"cd {COMFYUI_DIR} && test \"$(git rev-parse HEAD)\" = \"{sha}\"",
             f"python3 -c {shlex.quote(ast_check_script)}",
         )
-        .add_local_python_source("core")
-        .add_local_file(VERSIONS_LOCK_PATH, "/root/core/vsr_cloud/versions.lock.json")
     )
+    return _attach_core_and_lockfile(base, lock_source)
 
 
-blackwell_image = _build_blackwell_image(_LOCK)
+cpu_image = _build_cpu_image(_LOCK)
+gpu_image = _build_blackwell_image(_LOCK)
+nvenc_fallback_image = _build_nvenc_fallback_image(_LOCK)
+blackwell_image = gpu_image
 
 
 # ---------------------------------------------------------------------------
@@ -1765,7 +1863,7 @@ blackwell_image = _build_blackwell_image(_LOCK)
 
 
 @app.function(
-    image=blackwell_image,
+    image=cpu_image,
     cpu=2.0,
     memory=4096,
     scaledown_window=5,
@@ -1810,7 +1908,7 @@ def stage0_sync_weights(hf_repo_id: str = "Comfy-Org/SeedVR2_repackaged") -> dic
 
 
 @app.function(
-    image=blackwell_image,
+    image=cpu_image,
     cpu=(2.0, 4.0),
     memory=(4096, 8192),
     scaledown_window=5,
@@ -1895,7 +1993,7 @@ def stage1_prepare_chunks(
 
 
 @app.cls(
-    image=blackwell_image,
+    image=gpu_image,
     gpu="RTX-PRO-6000",
     cpu=(2.0, 4.0),
     memory=(16384, 32768),
@@ -2085,7 +2183,7 @@ def _execute_stage3_seal(
 
 
 @app.function(
-    image=blackwell_image,
+    image=nvenc_fallback_image,
     gpu=STAGE3_FALLBACK_GPUS,
     cpu=(2.0, 4.0),
     memory=(8192, 16384),
@@ -2120,7 +2218,7 @@ def stage3_fallback_seal(
 
 
 @app.function(
-    image=blackwell_image,
+    image=gpu_image,
     gpu="RTX-PRO-6000",
     cpu=(2.0, 4.0),
     memory=(16384, 32768),

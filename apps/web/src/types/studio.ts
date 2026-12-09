@@ -152,6 +152,9 @@ export interface SongRecord {
   completed_segments: number;
   estimated_usd: number;
   actual_usd: number;
+  output_mkv_path?: string | null;
+  output_mp4_path?: string | null;
+  error_message?: string | null;
   segments: SegmentRecord[];
 }
 
@@ -167,6 +170,9 @@ export interface BatchDetail {
   budget_override_ack: number;
   kill_switch_frozen: number;
   created_at: string;
+  live_phase?: string | null;
+  elapsed_sec?: number;
+  error_message?: string | null;
   songs: SongRecord[];
 }
 
@@ -179,6 +185,8 @@ export interface GpuSlotSnapshot {
   song_id: string | null;
   segment_index: number | null;
   modal_call_id: string | null;
+  phase?: string | null;
+  elapsed_sec?: number;
 }
 
 export interface CloudStatusSnapshot {

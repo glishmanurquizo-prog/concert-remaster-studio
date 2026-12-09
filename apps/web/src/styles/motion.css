@@ -247,6 +247,30 @@
   will-change: transform, opacity;
 }
 
+/* Cool Shimmer Progress Bar for RUNNING jobs */
+@keyframes coolProgressShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.running-shimmer-bar {
+  background: linear-gradient(
+    90deg,
+    #2563eb 0%,
+    #6366f1 30%,
+    #7dd3fc 50%,
+    #3b82f6 70%,
+    #2563eb 100%
+  );
+  background-size: 220% 100%;
+  animation: coolProgressShimmer 2.2s linear infinite;
+  will-change: background-position;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

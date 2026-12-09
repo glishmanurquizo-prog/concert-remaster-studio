@@ -36,6 +36,7 @@ from core.vsr_cloud.modal_app import (
     plan_dit_passes,
     plan_stage1_chunks,
     resolve_vae_slice_latents,
+    resolve_versions_lock_path,
     run_seedvr2_video_inference,
     safe_reflection_pad_mod16,
     should_enable_vae_fp16_conv3d,
@@ -511,3 +512,30 @@ def test_end_to_end_real_video_inference_without_pt_files(
     assert telemetry["vae_encode_fp16_conv3d"] is True
     assert telemetry["vae_decode_fp16_conv3d"] is True
     assert out_mkv.is_file()
+
+
+def test_load_versions_lock_from_modal_root_entrypoint_simulation(tmp_path: Path) -> None:
+    """Simulate Modal running entrypoint at /root/modal_app.py with lockfile only in core/vsr_cloud."""
+    fake_root = tmp_path / "root"
+    nested_lock = fake_root / "core" / "vsr_cloud" / "versions.lock.json"
+    nested_lock.parent.mkdir(parents=True, exist_ok=True)
+    real_lock_text = resolve_versions_lock_path().read_text(encoding="utf-8")
+    nested_lock.write_text(real_lock_text, encoding="utf-8")
+
+    # /root/versions.lock.json intentionally absent; only /root/core/vsr_cloud/versions.lock.json exists
+    fake_entrypoint = fake_root / "modal_app.py"
+    fake_entrypoint.write_text("# modal entrypoint\n", encoding="utf-8")
+    assert not (fake_root / "versions.lock.json").exists()
+
+    resolved = resolve_versions_lock_path(module_file=fake_entrypoint)
+    assert resolved == nested_lock.resolve()
+
+    loaded = load_versions_lock(module_file=fake_entrypoint)
+    assert loaded.comfyui.commit_sha == "4c2b826d74a1827f5cc4a706608fc4653ed12972"
+
+    # All 3 Modal images must be defined and stage3_fallback_seal must never include A10G
+    assert modal_app.cpu_image is not None
+    assert modal_app.gpu_image is not None
+    assert modal_app.nvenc_fallback_image is not None
+    assert STAGE3_FALLBACK_GPUS == ["L4", "A10", "T4", "L40S"]
+    assert "A10G" not in STAGE3_FALLBACK_GPUS

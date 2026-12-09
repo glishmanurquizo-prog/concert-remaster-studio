@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   BatchDetail,
   GpuSlotSnapshot,
@@ -12,9 +12,22 @@ interface MonitorPanelProps {
   logs: LogEntry[];
   killSwitchFrozen: boolean;
   onResumeBatch: (batchId: string) => Promise<void>;
+  onRevealPath: (localPath: string) => Promise<void>;
 }
 
 const LOG_TAGS: LogTag[] = ["TODOS", "STAGE-1", "GPU", "STAGE-3", "QA", "KILLSWITCH"];
+
+function formatChrono(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function phaseDisplay(phase?: string | null): string {
+  if (!phase) return "EN COLA";
+  return phase.replace(/_/g, " ");
+}
 
 export function MonitorPanel({
   slots,
@@ -22,15 +35,25 @@ export function MonitorPanel({
   logs,
   killSwitchFrozen,
   onResumeBatch,
+  onRevealPath,
 }: MonitorPanelProps) {
   const [activeTag, setActiveTag] = useState<LogTag>("TODOS");
   const [resumingId, setResumingId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const consoleEndRef = useRef<HTMLDivElement | null>(null);
 
   const activeSlotsCount = slots.filter(
     (s) => s.status === "running" || s.status === "sealing"
   ).length;
   const activeBatch = batches[0] ?? null;
   const isRunning = activeSlotsCount > 0 || activeBatch?.status === "running";
+
+  // 1-second live chronometer tick while jobs are running
+  useEffect(() => {
+    if (!isRunning) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isRunning]);
 
   const filteredLogs = useMemo(() => {
     const base =
@@ -39,6 +62,21 @@ export function MonitorPanel({
         : logs.filter((l) => l.tag.toUpperCase() === activeTag);
     return base.slice(-250);
   }, [logs, activeTag]);
+
+  // Smooth auto-scroll on telemetry console when new WebSocket lines arrive
+  useEffect(() => {
+    consoleEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [filteredLogs.length]);
+
+  const computeBatchElapsed = (batch: BatchDetail): number => {
+    if (typeof batch.elapsed_sec === "number" && batch.elapsed_sec > 0) {
+      return batch.elapsed_sec;
+    }
+    if (batch.status !== "running") return 0;
+    const createdMs = Date.parse(batch.created_at);
+    if (Number.isNaN(createdMs)) return 0;
+    return Math.max(0, (nowMs - createdMs) / 1000);
+  };
 
   const handleResume = async (batchId: string) => {
     setResumingId(batchId);
@@ -79,7 +117,6 @@ export function MonitorPanel({
                   </linearGradient>
                 </defs>
 
-                {/* Outer Orbital Ring (26s) */}
                 <g className="orbital-ring-3">
                   <circle
                     cx="60"
@@ -93,7 +130,6 @@ export function MonitorPanel({
                   />
                 </g>
 
-                {/* Middle Orbital Ring (18s) */}
                 <g className="orbital-ring-2">
                   <ellipse
                     cx="60"
@@ -108,7 +144,6 @@ export function MonitorPanel({
                   />
                 </g>
 
-                {/* Inner Orbital Ring (12s) */}
                 <g className="orbital-ring-1">
                   <ellipse
                     cx="60"
@@ -122,7 +157,6 @@ export function MonitorPanel({
                   />
                 </g>
 
-                {/* Luminous Center Core */}
                 <circle
                   cx="60"
                   cy="60"
@@ -147,11 +181,26 @@ export function MonitorPanel({
                   <span style={{ color: "var(--text-strong)" }}>
                     {killSwitchFrozen
                       ? "COLA CONGELADA"
+                      : activeBatch?.status === "failed"
+                      ? "FAILED"
                       : isRunning
-                      ? "INFERENCIA ACTIVA"
+                      ? phaseDisplay(activeBatch?.live_phase || "INFERENCIA_VSR")
+                      : activeBatch?.status === "done"
+                      ? "COMPLETADO"
                       : "EN REPOSO"}
                   </span>
                 </span>
+                {activeBatch && activeBatch.status === "running" && (
+                  <span
+                    className="rounded-full px-2.5 py-0.5 font-mono-tabular text-xs font-semibold"
+                    style={{
+                      background: "var(--accent-soft-bg)",
+                      color: "var(--accent-cyan)",
+                    }}
+                  >
+                    {formatChrono(computeBatchElapsed(activeBatch))}
+                  </span>
+                )}
               </div>
 
               <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
@@ -194,7 +243,7 @@ export function MonitorPanel({
             Cuadricula GPU Modal Starter (9 VSR + 1 Hot Seal)
           </h2>
           <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
-            RTX-PRO-6000 Blackwell · scaledown 5s
+            RTX-PRO-6000 Blackwell · sondeo automatico 3s
           </span>
         </div>
 
@@ -219,13 +268,17 @@ export function MonitorPanel({
                 </div>
                 <div
                   className="mt-1.5 truncate text-[10px] font-medium"
-                  style={{ color: "var(--text-secondary)" }}
+                  style={{ color: busy ? "var(--accent-cyan)" : "var(--text-secondary)" }}
                 >
-                  {slot.slot_index === 10 ? "Hot Seal" : "VSR 3B"}
+                  {busy
+                    ? phaseDisplay(slot.phase || (slot.slot_index === 10 ? "SEAL" : "VSR 3B"))
+                    : slot.slot_index === 10
+                    ? "Hot Seal"
+                    : "VSR 3B"}
                 </div>
                 <div className="mt-0.5 truncate text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  {slot.segment_index !== null
-                    ? `seg_${String(slot.segment_index).padStart(4, "0")}`
+                  {busy
+                    ? `${formatChrono(slot.elapsed_sec || 0)} · s${slot.segment_index ?? 0}`
                     : slot.status}
                 </div>
               </div>
@@ -255,100 +308,172 @@ export function MonitorPanel({
               No hay lotes registrados todavia.
             </div>
           ) : (
-            <div className="max-h-[360px] space-y-3 overflow-y-auto pr-1">
-              {batches.map((batch) => (
-                <div key={batch.id} className="glass-card rounded-2xl p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div
-                        className="font-display truncate text-sm font-semibold"
-                        style={{ color: "var(--text-strong)" }}
-                      >
-                        {batch.name}
-                      </div>
-                      <div
-                        className="font-mono-tabular text-[10px]"
-                        style={{ color: "var(--text-muted)" }}
-                      >
-                        {batch.id} · Est ${batch.estimated_usd.toFixed(4)} · Real $
-                        {batch.actual_usd.toFixed(4)}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold uppercase"
-                        style={{
-                          background: "var(--accent-soft-bg)",
-                          color: "var(--accent-blue)",
-                        }}
-                      >
-                        {batch.status}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={killSwitchFrozen || resumingId === batch.id}
-                        onClick={() => handleResume(batch.id)}
-                        className="btn-expressive h-7 px-2.5 text-[11px]"
-                      >
-                        {resumingId === batch.id ? "..." : "Reanudar"}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 space-y-2">
-                    {batch.songs.map((song) => {
-                      const pct =
-                        song.total_segments > 0
-                          ? Math.round((song.completed_segments / song.total_segments) * 100)
-                          : 0;
-                      return (
+            <div className="max-h-[380px] space-y-3 overflow-y-auto pr-1">
+              {batches.map((batch) => {
+                const batchRunning = batch.status === "running";
+                const batchFailed = batch.status === "failed";
+                return (
+                  <div
+                    key={batch.id}
+                    className={`rounded-2xl p-4 ${
+                      batchRunning ? "glass-card-active" : "glass-card"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className="font-display truncate text-sm font-semibold"
+                            style={{ color: "var(--text-strong)" }}
+                          >
+                            {batch.name}
+                          </span>
+                          {batchRunning && (
+                            <span
+                              className="rounded-full px-2 py-0.5 font-mono-tabular text-[10px] font-semibold"
+                              style={{
+                                background: "var(--accent-cyan-soft-bg)",
+                                color: "var(--accent-cyan)",
+                              }}
+                            >
+                              {phaseDisplay(batch.live_phase)} ·{" "}
+                              {formatChrono(computeBatchElapsed(batch))}
+                            </span>
+                          )}
+                        </div>
                         <div
-                          key={song.id}
-                          className="rounded-xl p-2.5"
+                          className="font-mono-tabular text-[10px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {batch.id} · Est ${batch.estimated_usd.toFixed(4)} · Real $
+                          {batch.actual_usd.toFixed(4)}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold uppercase"
                           style={{
-                            background: "var(--glass-track-bg)",
-                            border: "1px solid var(--border-subtle)",
+                            background: batchFailed
+                              ? "var(--accent-indigo-soft-bg)"
+                              : "var(--accent-soft-bg)",
+                            color: batchFailed ? "var(--accent-indigo)" : "var(--accent-blue)",
+                            border: batchFailed ? "1px solid var(--border-accent)" : "none",
                           }}
                         >
-                          <div className="flex items-center justify-between gap-2 text-xs">
-                            <span
-                              className="truncate font-medium"
-                              style={{ color: "var(--text-strong)" }}
-                            >
-                              {song.filename || song.asset_id}
-                            </span>
-                            <span
-                              className="shrink-0 font-mono-tabular text-[11px]"
-                              style={{ color: "var(--accent-cyan)" }}
-                            >
-                              {song.completed_segments}/{song.total_segments} ({pct}%)
-                            </span>
-                          </div>
+                          {batch.status}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={killSwitchFrozen || resumingId === batch.id}
+                          onClick={() => handleResume(batch.id)}
+                          className="btn-expressive h-7 px-2.5 text-[11px]"
+                        >
+                          {resumingId === batch.id ? "..." : "Reanudar"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {batchFailed && batch.error_message && (
+                      <div
+                        className="mt-2.5 rounded-xl p-2.5 font-mono-tabular text-[11px]"
+                        style={{
+                          background: "var(--accent-indigo-soft-bg)",
+                          border: "1px solid var(--border-accent)",
+                          color: "var(--text-strong)",
+                        }}
+                      >
+                        {batch.error_message}
+                      </div>
+                    )}
+
+                    <div className="mt-3 space-y-2">
+                      {batch.songs.map((song) => {
+                        const pct =
+                          song.total_segments > 0
+                            ? Math.round((song.completed_segments / song.total_segments) * 100)
+                            : 0;
+                        const songRunning = song.status === "running" || batchRunning;
+                        return (
                           <div
-                            className="mt-2 h-1.5 w-full overflow-hidden rounded-full"
-                            style={{ background: "var(--border-subtle)" }}
+                            key={song.id}
+                            className="rounded-xl p-2.5"
+                            style={{
+                              background: "var(--glass-track-bg)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
                           >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span
+                                className="truncate font-medium"
+                                style={{ color: "var(--text-strong)" }}
+                              >
+                                {song.filename || song.asset_id}
+                              </span>
+                              <span
+                                className="shrink-0 font-mono-tabular text-[11px]"
+                                style={{ color: "var(--accent-cyan)" }}
+                              >
+                                {song.completed_segments}/{song.total_segments} ({pct}%)
+                              </span>
+                            </div>
                             <div
-                              className="h-full rounded-full transition-all duration-300"
-                              style={{
-                                width: `${pct}%`,
-                                background:
-                                  "linear-gradient(90deg, #3b82f6 0%, #6366f1 55%, #38bdf8 100%)",
-                              }}
-                            />
+                              className="mt-2 h-1.5 w-full overflow-hidden rounded-full"
+                              style={{ background: "var(--border-subtle)" }}
+                            >
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  songRunning && pct < 100 ? "running-shimmer-bar" : ""
+                                }`}
+                                style={{
+                                  width: `${songRunning && pct === 0 ? 35 : pct}%`,
+                                  background:
+                                    songRunning && pct < 100
+                                      ? undefined
+                                      : "linear-gradient(90deg, #3b82f6 0%, #6366f1 55%, #38bdf8 100%)",
+                                }}
+                              />
+                            </div>
+
+                            {song.status === "done" && song.output_mp4_path && (
+                              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                                <span
+                                  className="min-w-0 flex-1 truncate font-mono-tabular text-[10px]"
+                                  style={{ color: "var(--accent-cyan)" }}
+                                  title={song.output_mp4_path}
+                                >
+                                  {song.output_mp4_path}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void onRevealPath(song.output_mp4_path!)}
+                                  className="btn-expressive h-7 shrink-0 px-2.5 text-[11px]"
+                                >
+                                  Abrir carpeta
+                                </button>
+                              </div>
+                            )}
+
+                            {song.status === "failed" && song.error_message && !batch.error_message && (
+                              <p
+                                className="mt-2 font-mono-tabular text-[10px]"
+                                style={{ color: "var(--accent-indigo)" }}
+                              >
+                                {song.error_message}
+                              </p>
+                            )}
                           </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
 
-        {/* Filterable Live WebSocket Telemetry Console */}
+        {/* Filterable Live WebSocket Telemetry Console with Smooth Auto-Scroll */}
         <div className="glass-panel flex flex-col rounded-3xl p-5 lg:col-span-6">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2
@@ -374,39 +499,42 @@ export function MonitorPanel({
             </div>
           </div>
 
-          <div className="console-surface h-[360px] overflow-y-auto rounded-2xl p-3 font-mono-tabular text-[11px] leading-relaxed">
+          <div className="console-surface h-[380px] overflow-y-auto rounded-2xl p-3 font-mono-tabular text-[11px] leading-relaxed">
             {filteredLogs.length === 0 ? (
               <div className="py-12 text-center" style={{ color: "var(--text-muted)" }}>
                 Sin eventos registrados para el filtro {activeTag}.
               </div>
             ) : (
-              filteredLogs.map((entry) => (
-                <div
-                  key={entry.seq}
-                  className="flex gap-2 border-b py-1"
-                  style={{ borderColor: "var(--border-subtle)" }}
-                >
-                  <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
-                    #{String(entry.seq).padStart(4, "0")}
-                  </span>
-                  <span
-                    className="shrink-0 font-semibold"
-                    style={{
-                      color:
-                        entry.tag === "GPU"
-                          ? "var(--accent-cyan)"
-                          : entry.tag === "KILLSWITCH"
-                          ? "var(--accent-indigo)"
-                          : "var(--accent-blue)",
-                    }}
+              <>
+                {filteredLogs.map((entry) => (
+                  <div
+                    key={entry.seq}
+                    className="flex gap-2 border-b py-1"
+                    style={{ borderColor: "var(--border-subtle)" }}
                   >
-                    [{entry.tag}]
-                  </span>
-                  <span className="break-all" style={{ color: "var(--text-primary)" }}>
-                    {entry.message}
-                  </span>
-                </div>
-              ))
+                    <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                      #{String(entry.seq).padStart(4, "0")}
+                    </span>
+                    <span
+                      className="shrink-0 font-semibold"
+                      style={{
+                        color:
+                          entry.tag === "GPU"
+                            ? "var(--accent-cyan)"
+                            : entry.tag === "KILLSWITCH"
+                            ? "var(--accent-indigo)"
+                            : "var(--accent-blue)",
+                      }}
+                    >
+                      [{entry.tag}]
+                    </span>
+                    <span className="break-all" style={{ color: "var(--text-primary)" }}>
+                      {entry.message}
+                    </span>
+                  </div>
+                ))}
+                <div ref={consoleEndRef} />
+              </>
             )}
           </div>
         </div>

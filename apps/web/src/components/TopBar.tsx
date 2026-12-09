@@ -33,7 +33,7 @@ export function TopBar({
   const apiReady = health?.status === "ok";
 
   return (
-    <header className="glass-nav sticky top-3 z-30 flex flex-wrap items-center justify-between gap-3 rounded-3xl px-4 py-2.5">
+    <header className="glass-nav z-30 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-3xl px-4 py-2.5">
       {/* Left: Mobile Nav Toggle + Compact Live Telemetry Pills */}
       <div className="flex flex-wrap items-center gap-2">
         <button

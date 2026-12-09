@@ -982,7 +982,7 @@ def format_rational_fps(fps: Fraction) -> str:
     return f"{fps.numerator}/{fps.denominator}"
 
 
-def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
+def probe_video_stream_metadata(video_path: Path, *, concat: bool = False) -> dict[str, Any]:
     """Probe resolution, SAR/DAR, FPS, duration, and packet count using ``ffprobe -count_packets``."""
     proc = subprocess.run(
         [
@@ -991,7 +991,7 @@ def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
             "error",
             "-select_streams",
             "v:0",
-            "-count_packets",
+            *(["-f", "concat", "-safe", "0", "-read_intervals", "%+#1"] if concat else ["-count_packets"]),
             "-show_entries",
             "stream=nb_read_packets,width,height,sample_aspect_ratio,display_aspect_ratio,r_frame_rate,pix_fmt,duration:format=duration",
             "-of",
@@ -1014,8 +1014,10 @@ def probe_video_stream_metadata(video_path: Path) -> dict[str, Any]:
     if sar in ("0:1", "N/A", ""):
         sar = "1:1"
     dar = str(s.get("display_aspect_ratio") or "")
+    if not _parse_ratio_fraction(dar) and s.get("width") and s.get("height"):
+        _, dar = resolve_output_sar_dar(int(s["width"]), int(s["height"]), sar=sar)
     r_fps_str = str(s.get("r_frame_rate") or "30000/1001")
-    nb_packets = int(s.get("nb_read_packets") or 0)
+    nb_packets = int(s.get("nb_read_packets") or 0) if not concat else 0
     duration_s = 0.0
     for candidate in (s.get("duration"), fmt.get("duration")):
         if candidate is not None and str(candidate) not in ("", "N/A"):
@@ -1129,6 +1131,55 @@ def build_stage1_segment_mkv_cmd(
     ]
 
 
+def _parse_ratio_fraction(raw: str | None) -> Fraction | None:
+    """Parse ``num:den`` or ``num/den`` positive aspect ratio into a reduced ``Fraction``."""
+    if not raw:
+        return None
+    cleaned = str(raw).strip()
+    if cleaned in ("", "N/A", "0:1", "0/1", "0:0", "0/0"):
+        return None
+    norm = cleaned.replace(":", "/")
+    if "/" in norm:
+        parts = norm.split("/", 1)
+        try:
+            num, den = int(parts[0]), int(parts[1])
+            if num > 0 and den > 0:
+                return Fraction(num, den)
+        except ValueError:
+            return None
+    return None
+
+
+def resolve_output_sar_dar(
+    target_w: int,
+    target_h: int,
+    *,
+    sar: str | None = None,
+    dar: str | None = None,
+    source_sar: str | None = None,
+    source_dar: str | None = None,
+) -> tuple[str, str]:
+    """Resolve coherent ``(sar, dar)`` for a ``target_w x target_h`` Master canvas.
+
+    - Prefers explicit non-1:1 ``sar`` or ``source_sar`` when available;
+    - When ``dar`` / ``source_dar`` is declared, computes the exact output ``SAR`` satisfying
+      ``(target_w / target_h) * SAR == DAR`` so ``ffprobe`` reports the exact original ``DAR``
+      on ``1800x1200`` (e.g. DVD NTSC ``720x480`` 4:3 -> ``SAR=8:9, DAR=4:3``).
+    - Falls back cleanly to ``("1:1", reduced(target_w:target_h))`` when undeclared.
+    """
+    canvas_ratio = Fraction(max(1, int(target_w)), max(1, int(target_h)))
+    declared_dar = _parse_ratio_fraction(dar) or _parse_ratio_fraction(source_dar)
+    if declared_dar is None:
+        output_sar = _parse_ratio_fraction(sar) or _parse_ratio_fraction(source_sar) or Fraction(1)
+        declared_dar = canvas_ratio * output_sar
+    else:
+        output_sar = declared_dar / canvas_ratio
+    return (
+        f"{output_sar.numerator}:{output_sar.denominator}",
+        f"{declared_dar.numerator}:{declared_dar.denominator}",
+    )
+
+
 def _normalize_aspect_rational(raw: str | None, default: str = "1/1") -> str:
     """Normalize ``num:den`` or ``num/den`` aspect ratio string to ``num/den``."""
     if not raw:
@@ -1176,9 +1227,10 @@ def build_stage2_nvenc_cmd(
     2. ``-bsf:v hevc_metadata=...`` (with optional ``sample_aspect_ratio``)
     3. ``-movflags +write_colr+faststart``
     """
+    sar, dar = resolve_output_sar_dar(width, height, sar=sar, dar=dar)
     sar_rat = _normalize_aspect_rational(sar, default="1/1")
     vf = (
-        f"setsar={sar_rat},"
+        f"setsar={sar_rat}:max=65535,"
         "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     )
     cmd = [
@@ -1345,7 +1397,7 @@ def build_stage3_master_nvenc_cmd(
 
     sar_rat = _normalize_aspect_rational(sar, default="1/1")
     vf = (
-        f"setsar={sar_rat},"
+        f"setsar={sar_rat}:max=65535,"
         "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
     )
     clean_dar = _normalize_aspect_rational(dar, default="")
@@ -2874,6 +2926,15 @@ def _execute_stage3_seal(
     tmp_mkv = Path(f"/tmp/{job_id}_master.mkv.tmp")
     tmp_mp4 = Path(f"/tmp/{job_id}_master.mp4.tmp")
 
+    input_meta = probe_video_stream_metadata(concat_list_path, concat=True)
+    sar, dar = resolve_output_sar_dar(
+        input_meta["width"],
+        input_meta["height"],
+        sar=sar,
+        dar=dar,
+        source_sar=input_meta["sar"],
+        source_dar=input_meta["dar"] if not _parse_ratio_fraction(sar) or sar == "1:1" else None,
+    )
     v_cmd = build_stage3_master_nvenc_cmd(
         str(concat_list_path),
         str(tmp_video),
@@ -2997,8 +3058,14 @@ def canary_129f(
         raise ValueError(
             f"canary_129f start_sec={start_sec:.3f}s exceeds video duration {duration_s:.3f}s."
         )
-    effective_sar = sar or str(source_meta.get("sar") or "1:1")
-    effective_dar = dar or str(source_meta.get("dar") or "")
+    effective_sar, effective_dar = resolve_output_sar_dar(
+        target_w,
+        target_h,
+        sar=sar,
+        dar=dar,
+        source_sar=str(source_meta.get("sar") or ""),
+        source_dar=str(source_meta.get("dar") or ""),
+    )
     fps = Fraction(fps_num, fps_den)
 
     session = ComfySeedVR2Session(lock=lock, comfy_dir=Path(COMFYUI_DIR))

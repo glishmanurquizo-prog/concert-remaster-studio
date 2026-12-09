@@ -12,9 +12,11 @@ import { ApiError, apiRequest, buildWebSocketUrl, initSessionToken } from "./lib
 import type {
   BatchDetail,
   BatchEstimateResponse,
+  CinemaFinishApiPreset,
   CinemaFinishOverrides,
   CinemaFinishPresetName,
   CloudStatusSnapshot,
+  CustomCinemaFinishPreset,
   DriveStageProgress,
   DriveStageResponse,
   HealthStatus,
@@ -45,6 +47,7 @@ export function App() {
   const [assets, setAssets] = useState<MediaAsset[]>([]);
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([]);
   const [presets, setPresets] = useState<PresetRecord[]>([]);
+  const [customFinishPresets, setCustomFinishPresets] = useState<CustomCinemaFinishPreset[]>([]);
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
@@ -92,13 +95,14 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, c, a, p, b, v] = await Promise.all([
+      const [h, c, a, p, b, v, fp] = await Promise.all([
         apiRequest<HealthStatus>("/api/health"),
         apiRequest<CloudStatusSnapshot>("/api/cloud/status"),
         apiRequest<MediaAsset[]>("/api/library/assets"),
         apiRequest<PresetRecord[]>("/api/presets"),
         apiRequest<BatchDetail[]>("/api/batches"),
         apiRequest<VaultStatusResponse>("/api/vault/credentials"),
+        apiRequest<CinemaFinishApiPreset[]>("/api/cinema-finish/presets"),
       ]);
       setHealth(h);
       setCloud(c);
@@ -106,10 +110,44 @@ export function App() {
       setPresets(p);
       setBatches(b);
       setVaultStatus(v);
+      setCustomFinishPresets(
+        fp.filter((item): item is CustomCinemaFinishPreset => Boolean(item.is_custom && item.preset_id))
+      );
     } catch {
       // Backend still starting or unreachable
     }
   }, []);
+
+  const handleSaveCustomFinishPreset = useCallback(
+    async (payload: {
+      name: string;
+      base_preset: CinemaFinishPresetName;
+      overrides: CinemaFinishOverrides;
+    }): Promise<CustomCinemaFinishPreset> => {
+      const saved = await apiRequest<CustomCinemaFinishPreset>("/api/cinema-finish/presets", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setCustomFinishPresets((items) => [saved, ...items.filter((item) => item.preset_id !== saved.preset_id)]);
+      pushToast(
+        "Perfil de Acabado Cine guardado",
+        `"${saved.name}" disponible en Visor A/B y Masterizacion.`
+      );
+      return saved;
+    },
+    [pushToast]
+  );
+
+  const handleDeleteCustomFinishPreset = useCallback(
+    async (presetId: string): Promise<void> => {
+      await apiRequest(`/api/cinema-finish/presets/${encodeURIComponent(presetId)}`, {
+        method: "DELETE",
+      });
+      setCustomFinishPresets((items) => items.filter((item) => item.preset_id !== presetId));
+      pushToast("Perfil eliminado", "Perfil personalizado removido de SQLite.");
+    },
+    [pushToast]
+  );
 
   // Boot token capture + initial data load
   useEffect(() => {
@@ -341,7 +379,7 @@ export function App() {
       temporal_policy: TemporalPolicy;
       enable_rife_vfi: boolean;
       max_usd_cap: number;
-      cinema_finish_preset: CinemaFinishPresetName;
+      cinema_finish_preset: string;
       cinema_finish_overrides?: CinemaFinishOverrides;
     }) => {
       return apiRequest<BatchEstimateResponse>("/api/batches/estimate", {
@@ -362,7 +400,7 @@ export function App() {
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
     canary_start_sec: number;
-    cinema_finish_preset: CinemaFinishPresetName;
+    cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
@@ -499,11 +537,13 @@ export function App() {
               <RecipePanel
                 key="section-mastering"
                 presets={presets}
+                customFinishPresets={customFinishPresets}
                 assets={assets}
                 selectedAssetIds={selectedAssetIds}
                 killSwitchFrozen={isFrozen}
                 onEstimate={handleEstimate}
                 onLaunchBatch={handleLaunchBatch}
+                onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}
                 onGoToLibrary={() => setActiveSection("library")}
               />
             )}
@@ -530,6 +570,9 @@ export function App() {
                 key="section-qa"
                 batches={batches}
                 initialSongId={qaSongId}
+                customFinishPresets={customFinishPresets}
+                onSaveCustomFinishPreset={handleSaveCustomFinishPreset}
+                onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}
                 onRevealPath={handleRevealPath}
                 onGoToMonitor={() => setActiveSection("monitor")}
               />

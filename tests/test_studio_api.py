@@ -951,3 +951,227 @@ def test_partial_dispatch_blocks_retry_until_previous_calls_cancel(tmp_path: Pat
         assert retry.result(timeout=5).status_code == 200
     assert cancelled == ["fc-1"]
     assert launches == [0, 1, 0, 1]
+
+
+def test_custom_cinema_finish_presets_crud_dispatch_and_brand_assets(tmp_path: Path) -> None:
+    """CRUD custom finish presets, resolve base_preset + overrides on Modal dispatch, and serve studio icon/logo."""
+    canary_calls: list[dict[str, object]] = []
+    segment_calls: list[dict[str, object]] = []
+
+    def _spawn_canary(**kwargs: object) -> str:
+        canary_calls.append(dict(kwargs))
+        return "fc-custom-canary-01"
+
+    def _spawn_segment(
+        batch_id: str,
+        seg_idx: int,
+        width: int,
+        height: int,
+        *,
+        cinema_finish_preset: str = "",
+        cinema_finish_overrides: dict | None = None,
+    ) -> str:
+        segment_calls.append(
+            {
+                "batch_id": batch_id,
+                "seg_idx": seg_idx,
+                "width": width,
+                "height": height,
+                "cinema_finish_preset": cinema_finish_preset,
+                "cinema_finish_overrides": cinema_finish_overrides,
+            }
+        )
+        return f"fc-custom-seg-{seg_idx}"
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_canary_cb": _spawn_canary,
+            "spawn_segment_cb": _spawn_segment,
+            "upload_file_cb": lambda _src, _dst: None,
+            "prepare_stage1_cb": lambda *_a: {},
+            "auto_watch": False,
+        },
+    )
+
+    # 1. Initial GET returns 5 factory presets
+    init_resp = client.get("/api/cinema-finish/presets", headers=headers)
+    assert init_resp.status_code == 200
+    assert len(init_resp.json()) == 5
+    assert all(item["is_custom"] is False for item in init_resp.json())
+
+    # 2. Reject overwriting a built-in factory preset name
+    bad_resp = client.post(
+        "/api/cinema-finish/presets",
+        headers=headers,
+        json={
+            "name": "Micro-Detalle CAS + Cine",
+            "base_preset": "Micro-Detalle CAS + Cine",
+            "overrides": {"cas_sharpness": 0.65},
+        },
+    )
+    assert bad_resp.status_code == 400
+
+    # 3. Create custom preset "Soda Live Cine"
+    create_resp = client.post(
+        "/api/cinema-finish/presets",
+        headers=headers,
+        json={
+            "name": "Soda Live Cine",
+            "base_preset": "Micro-Detalle CAS + Cine",
+            "overrides": {
+                "cas_sharpness": 0.56,
+                "soft_toe": 0.004,
+                "filmic_contrast": 1.11,
+                "temperature": 0.08,
+                "oklab_vibrance": 0.16,
+                "grain_strength_luma": 0.014,
+            },
+        },
+    )
+    assert create_resp.status_code == 201
+    created = create_resp.json()
+    preset_id = created["preset_id"]
+    assert preset_id.startswith("cfp_")
+    assert created["is_custom"] is True
+    assert created["name"] == "Soda Live Cine"
+    assert created["base_preset"] == "Micro-Detalle CAS + Cine"
+
+    # 4. Upsert same name updates in place with HTTP 200
+    update_resp = client.post(
+        "/api/cinema-finish/presets",
+        headers=headers,
+        json={
+            "name": "Soda Live Cine",
+            "base_preset": "Cine Orgánico + Grano 35mm",
+            "overrides": {"filmic_contrast": 1.14, "grain_strength_luma": 0.018},
+        },
+    )
+    assert update_resp.status_code == 200
+    updated = update_resp.json()
+    assert updated["preset_id"] == preset_id
+    assert updated["base_preset"] == "Cine Orgánico + Grano 35mm"
+    assert updated["overrides"] == {"filmic_contrast": 1.14, "grain_strength_luma": 0.018}
+
+    # 5. GET lists 5 factory + 1 custom preset
+    list_resp = client.get("/api/cinema-finish/presets", headers=headers)
+    assert list_resp.status_code == 200
+    items = list_resp.json()
+    assert len(items) == 6
+    custom_items = [i for i in items if i["is_custom"]]
+    assert len(custom_items) == 1
+    assert custom_items[0]["name"] == "Soda Live Cine"
+
+    # 6. Register dummy local clip and launch both Canary & Production using custom preset name
+    clip = tmp_path / "soda_live.mkv"
+    clip.write_bytes(b"fake-video")
+    db: StudioDatabase = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (id, file_path, filename, total_frames, duration_s, sar, dar, scanned_at)
+            VALUES ('ast-soda', ?, 'soda_live.mkv', 300, 10.0, '8:9', '4:3', '2026-12-09')
+            """,
+            (str(clip),),
+        )
+
+    est_resp = client.post(
+        "/api/batches/estimate",
+        headers=headers,
+        json={
+            "asset_ids": ["ast-soda"],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "cinema_finish_preset": "Soda Live Cine",
+        },
+    )
+    assert est_resp.status_code == 200
+    assert est_resp.json()["cinema_finish_preset"] == "Soda Live Cine"
+    assert est_resp.json()["cinema_finish_base_preset"] == "Cine Orgánico + Grano 35mm"
+    assert est_resp.json()["cinema_finish_overrides"] == {
+        "filmic_contrast": 1.14,
+        "grain_strength_luma": 0.018,
+    }
+
+    canary_launch = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Canario Soda Custom",
+            "asset_ids": ["ast-soda"],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "dispatch_cloud": True,
+            "cinema_finish_preset": "Soda Live Cine",
+        },
+    )
+    assert canary_launch.status_code == 201
+    assert len(canary_calls) == 1
+    assert canary_calls[0]["cinema_finish_preset"] == "Cine Orgánico + Grano 35mm"
+    assert canary_calls[0]["cinema_finish_overrides"] == {
+        "filmic_contrast": 1.14,
+        "grain_strength_luma": 0.018,
+    }
+    assert canary_calls[0]["sar"] == "8:9"
+    assert canary_calls[0]["dar"] == "4:3"
+
+    prod_launch = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Produccion Soda Custom",
+            "asset_ids": ["ast-soda"],
+            "preset_id": "archival-45m-oklab-10bit",
+            "max_usd_cap": 10.0,
+            "dispatch_cloud": True,
+            "cinema_finish_preset": "Soda Live Cine",
+        },
+    )
+    assert prod_launch.status_code == 201
+    assert len(segment_calls) == 1
+    assert segment_calls[0]["cinema_finish_preset"] == "Cine Orgánico + Grano 35mm"
+    assert segment_calls[0]["cinema_finish_overrides"] == {
+        "filmic_contrast": 1.14,
+        "grain_strength_luma": 0.018,
+    }
+
+    for invalid in (
+        {"name": "  "},
+        {"name": "Cine Organico + Grano 35mm"},
+        {"name": "Invalid", "overrides": {"cas_sharpness": 1.2}},
+        {"name": "Invalid", "overrides": {"lut_blend": "0.4"}},
+        {"name": "Invalid", "overrides": {"lut_path": "custom.cube"}},
+    ):
+        assert client.post("/api/cinema-finish/presets", headers=headers, json=invalid).status_code == 400
+
+    batch_id = prod_launch.json()["id"]
+    changed = client.post(
+        "/api/cinema-finish/presets",
+        headers=headers,
+        json={"name": "Soda Live Cine", "overrides": {"lut_blend": 1.0}},
+    )
+    assert changed.status_code == 200
+
+    # 7. DELETE removes custom preset cleanly
+    del_resp = client.delete(f"/api/cinema-finish/presets/{preset_id}", headers=headers)
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] is True
+    assert client.delete(f"/api/cinema-finish/presets/{preset_id}", headers=headers).status_code == 404
+    assert len(client.get("/api/cinema-finish/presets", headers=headers).json()) == 5
+
+    with client.app.state.db.write_tx() as conn:
+        conn.execute("UPDATE batches SET status = 'failed' WHERE id = ?", (batch_id,))
+        conn.execute("UPDATE segments SET status = 'failed' WHERE song_id IN (SELECT id FROM songs WHERE batch_id = ?)", (batch_id,))
+    retried = client.post(f"/api/batches/{batch_id}/retry", headers=headers)
+    assert retried.status_code == 200, retried.text
+    assert len(segment_calls) == 2
+    assert segment_calls[1]["cinema_finish_preset"] == segment_calls[0]["cinema_finish_preset"]
+    assert segment_calls[1]["cinema_finish_overrides"] == segment_calls[0]["cinema_finish_overrides"]
+
+    # 8. Brand assets served cleanly for Edge --app taskbar/titlebar icon
+    ico_resp = client.get("/favicon.ico")
+    assert ico_resp.status_code == 200
+    assert ico_resp.content[:4] == b"\x00\x00\x01\x00"
+    svg_resp = client.get("/studio-logo.svg")
+    assert svg_resp.status_code == 200
+    assert b"<svg" in svg_resp.content

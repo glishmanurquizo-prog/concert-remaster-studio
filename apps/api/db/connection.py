@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -81,6 +82,7 @@ class StudioDatabase:
             isolation_level=None,  # explicit BEGIN IMMEDIATE control
         )
         conn.row_factory = sqlite3.Row
+        conn.create_function("casefold", 1, str.casefold, deterministic=True)
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
@@ -122,8 +124,31 @@ class StudioDatabase:
             self._ensure_media_asset_columns(conn)
             self._ensure_batch_columns(conn)
             self._ensure_song_columns(conn)
+            self._ensure_custom_finish_presets_table(conn)
         finally:
             conn.close()
+
+    def _ensure_custom_finish_presets_table(self, conn: sqlite3.Connection) -> None:
+        """Idempotently ensure ``custom_finish_presets`` table exists on pre-existing SQLite DBs."""
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS custom_finish_presets (
+                    preset_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    base_preset TEXT NOT NULL,
+                    overrides_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     def _ensure_batch_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add ADR-08 Cinema Finish columns for pre-existing SQLite DBs."""
@@ -133,6 +158,7 @@ class StudioDatabase:
         }
         additions = (
             ("cinema_finish_preset", "TEXT NOT NULL DEFAULT 'Archival Puro (Bypass 100%)'"),
+            ("cinema_finish_base_preset", "TEXT"),
             ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
         )
         missing = [(col, ddl) for col, ddl in additions if col not in existing]
@@ -475,3 +501,124 @@ class StudioDatabase:
                     (round(duration_s, 3), segment_id),
                 )
         return True
+
+    # ------------------------------------------------------------------
+    # Custom Cinema Finish Presets (ADR-08 / Hito 2.1D)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_custom_finish_preset(row: sqlite3.Row) -> dict[str, Any]:
+        overrides: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            loaded = json.loads(str(row["overrides_json"] or "{}"))
+            if isinstance(loaded, dict):
+                overrides = loaded
+        return {
+            "preset_id": str(row["preset_id"]),
+            "name": str(row["name"]),
+            "base_preset": str(row["base_preset"]),
+            "overrides": overrides,
+            "is_custom": True,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_custom_finish_presets(self) -> list[dict[str, Any]]:
+        """Return all user-saved custom Cinema Finish presets ordered by most recently updated."""
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT preset_id, name, base_preset, overrides_json, created_at, updated_at
+                FROM custom_finish_presets
+                ORDER BY updated_at DESC, name ASC
+                """
+            ).fetchall()
+        return [self._row_to_custom_finish_preset(r) for r in rows]
+
+    def get_custom_finish_preset(self, name_or_id: str) -> dict[str, Any] | None:
+        """Find a custom Cinema Finish preset by ``preset_id`` or case-insensitive ``name``."""
+        key = (name_or_id or "").strip()
+        if not key:
+            return None
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT preset_id, name, base_preset, overrides_json, created_at, updated_at
+                FROM custom_finish_presets
+                WHERE preset_id = ? OR casefold(name) = casefold(?)
+                LIMIT 1
+                """,
+                (key, key),
+            ).fetchone()
+        return self._row_to_custom_finish_preset(row) if row else None
+
+    def upsert_custom_finish_preset(
+        self,
+        *,
+        name: str,
+        base_preset: str,
+        overrides: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert or update a custom Cinema Finish preset by unique ``name`` under ``BEGIN IMMEDIATE``.
+
+        Returns ``(record, created)``.
+        """
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("El nombre del perfil personalizado no puede estar vacio.")
+        now = utc_now_iso()
+        overrides_json = json.dumps(overrides or {}, ensure_ascii=False)
+        with self.write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT preset_id, created_at FROM custom_finish_presets
+                WHERE casefold(name) = casefold(?)
+                LIMIT 1
+                """,
+                (clean_name,),
+            ).fetchone()
+            if existing is not None:
+                pid = str(existing["preset_id"])
+                created_at = str(existing["created_at"])
+                conn.execute(
+                    """
+                    UPDATE custom_finish_presets
+                    SET name = ?, base_preset = ?, overrides_json = ?, updated_at = ?
+                    WHERE preset_id = ?
+                    """,
+                    (clean_name, base_preset, overrides_json, now, pid),
+                )
+                created = False
+            else:
+                pid = f"cfp_{uuid.uuid4().hex[:10]}"
+                created_at = now
+                conn.execute(
+                    """
+                    INSERT INTO custom_finish_presets
+                        (preset_id, name, base_preset, overrides_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, clean_name, base_preset, overrides_json, created_at, now),
+                )
+                created = True
+        return (
+            {
+                "preset_id": pid,
+                "name": clean_name,
+                "base_preset": base_preset,
+                "overrides": dict(overrides or {}),
+                "is_custom": True,
+                "created_at": created_at,
+                "updated_at": now,
+            },
+            created,
+        )
+
+    def delete_custom_finish_preset(self, preset_id: str) -> bool:
+        """Delete a custom Cinema Finish preset by ``preset_id``; returns True if deleted."""
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM custom_finish_presets WHERE preset_id = ?",
+                (preset_id,),
+            )
+            return cur.rowcount > 0

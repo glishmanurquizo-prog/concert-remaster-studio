@@ -692,3 +692,113 @@ def test_mp4_atoms_passes_bt709_vui_nclc_and_sar_dar_8_9_with_3layers(tmp_path: 
     assert rep.sar == "8:9"
     assert rep.dar == "4:3"
     assert rep.status == "PASS"
+    from core.vsr_cloud.modal_app import probe_video_stream_metadata
+
+    concat = tmp_path / "segment-list.txt"
+    concat.write_text(f"file '{sealed.as_posix()}'\n", encoding="utf-8")
+    metadata = probe_video_stream_metadata(concat, concat=True)
+    assert (metadata["width"], metadata["height"], metadata["sar"], metadata["dar"]) == (
+        1800, 1200, "8:9", "4:3",
+    )
+
+
+
+@pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg/ffprobe not installed")
+def test_sar_dar_pass_for_rescaled_canvas_and_undeclared_source_sar(tmp_path: Path) -> None:
+    """resolve_output_sar_dar and audit_mp4_atoms must PASS coherent SAR/DAR and avoid false WARN."""
+    from core.vsr_cloud.modal_app import build_hevc_bt709_metadata_bsf, resolve_output_sar_dar
+
+    # 1. Coherent SAR/DAR resolution across DVD NTSC, square-pixel 4:3, and undeclared SAR
+    assert resolve_output_sar_dar(1800, 1200, sar="1:1", dar="4:3", source_sar="8:9", source_dar="4:3") == ("8:9", "4:3")
+    assert resolve_output_sar_dar(1800, 1200, sar="1:1", dar="4:3") == ("8:9", "4:3")
+    assert resolve_output_sar_dar(1800, 1200, sar="0:1", dar="720:480") == ("1:1", "3:2")
+    assert resolve_output_sar_dar(1800, 1200, sar="", dar="") == ("1:1", "3:2")
+
+    assert resolve_output_sar_dar(1800, 1200, dar="3:2", source_sar="8:9") == ("1:1", "3:2")
+    assert resolve_output_sar_dar(1800, 1200, sar="N/A", dar="4:3") == ("8:9", "4:3")
+    assert resolve_output_sar_dar(1800, 1200, sar="89:100", dar="4:3") == ("8:9", "4:3")
+
+    # 2. 1800x1200 sealed at 1:1 / 3:2 must PASS against unreduced "720:480" & undeclared "0:1"
+    mp4_3_2 = tmp_path / "sealed_3_2.mp4"
+    _encode_bt709_10bit_mp4(mp4_3_2, width=1800, height=1200, frames=4)
+    rep_unreduced = audit_mp4_atoms(
+        mp4_3_2,
+        expected_width=1800,
+        expected_height=1200,
+        expected_frames=4,
+        expected_sar="0:1",
+        expected_dar="720:480",
+    )
+    checks_unreduced = {c.name: c for c in rep_unreduced.checks}
+    assert checks_unreduced["sar_dar"].status == "PASS"
+    assert rep_unreduced.status == "PASS"
+
+    # 3. 1800x1200 sealed at 8:9 / 4:3 must PASS against square-pixel 640x480 (SAR=1:1, DAR=4:3)
+    mp4_4_3 = tmp_path / "sealed_4_3.mp4"
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1800x1200:rate=30000/1001",
+            "-frames:v",
+            "4",
+            "-vf",
+            "setsar=8/9,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=yuv420p10le",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "26",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-bsf:v",
+            build_hevc_bt709_metadata_bsf("8:9"),
+            "-aspect",
+            "4:3",
+            "-tag:v",
+            "hvc1",
+            "-movflags",
+            "+write_colr+faststart",
+            str(mp4_4_3),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    rep_rescaled = audit_mp4_atoms(
+        mp4_4_3,
+        expected_width=1800,
+        expected_height=1200,
+        expected_frames=4,
+        expected_sar="1:1",
+        expected_dar="4:3",
+    )
+    assert {c.name: c for c in rep_rescaled.checks}["sar_dar"].status == "PASS"
+    assert rep_rescaled.status == "PASS"
+
+    # 4. Genuine DAR mismatch (3:2 output when expected_dar is 4:3) still triggers WARN
+    rep_mismatch = audit_mp4_atoms(
+        mp4_3_2,
+        expected_width=1800,
+        expected_height=1200,
+        expected_frames=4,
+        expected_sar="1:1",
+        expected_dar="4:3",
+    )
+    assert {c.name: c for c in rep_mismatch.checks}["sar_dar"].status == "WARN"

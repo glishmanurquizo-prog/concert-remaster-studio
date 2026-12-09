@@ -3,7 +3,9 @@ import { ApiError, apiFetchBlob, apiRequest } from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
   type BatchDetail,
+  type CinemaFinishOverrides,
   type CinemaFinishPresetName,
+  type CustomCinemaFinishPreset,
   type MpvActionResult,
   type QAClickableAlert,
   type QAReport,
@@ -33,6 +35,13 @@ interface CompletedSongOption {
 interface QAViewerPanelProps {
   batches: BatchDetail[];
   initialSongId?: string | null;
+  customFinishPresets: CustomCinemaFinishPreset[];
+  onSaveCustomFinishPreset: (payload: {
+    name: string;
+    base_preset: CinemaFinishPresetName;
+    overrides: CinemaFinishOverrides;
+  }) => Promise<CustomCinemaFinishPreset>;
+  onDeleteCustomFinishPreset: (presetId: string) => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
   onGoToMonitor: () => void;
 }
@@ -93,6 +102,9 @@ function formatBytes(bytes: number): string {
 export function QAViewerPanel({
   batches,
   initialSongId,
+  customFinishPresets,
+  onSaveCustomFinishPreset,
+  onDeleteCustomFinishPreset,
   onRevealPath,
   onGoToMonitor,
 }: QAViewerPanelProps) {
@@ -164,6 +176,8 @@ export function QAViewerPanel({
   const [labPreset, setLabPreset] = useState<CinemaFinishPresetName>(
     "Micro-Detalle CAS + Cine"
   );
+  const [labSelectedCustomId, setLabSelectedCustomId] = useState<string | null>(null);
+  const [labSelectedLabel, setLabSelectedLabel] = useState<string>("Micro-Detalle CAS + Cine");
   const [labCas, setLabCas] = useState<number>(0.48);
   const [labSoftToe, setLabSoftToe] = useState<number>(0.003);
   const [labContrast, setLabContrast] = useState<number>(1.07);
@@ -172,11 +186,50 @@ export function QAViewerPanel({
   const [labGrain, setLabGrain] = useState<number>(0.011);
   const [labHalation, setLabHalation] = useState<number>(0.05);
   const [labLutBlend, setLabLutBlend] = useState<number>(0);
+  const [labBaseline, setLabBaseline] = useState({
+    cas_sharpness: 0.48,
+    soft_toe: 0.003,
+    filmic_contrast: 1.07,
+    temperature: 0.0,
+    oklab_vibrance: 0.12,
+    grain_strength_luma: 0.011,
+    halation_strength: 0.05,
+    lut_blend: 0.0,
+  });
   const [labDebugMask, setLabDebugMask] = useState<boolean>(false);
   const [labBusy, setLabBusy] = useState<boolean>(false);
   const [labError, setLabError] = useState<string | null>(null);
   const [labRenderedQuality, setLabRenderedQuality] = useState<PreviewQuality>("fast");
   const [labRenderMs, setLabRenderMs] = useState<number | null>(null);
+
+  // Inline custom preset save state
+  const [saveDialogOpen, setSaveDialogOpen] = useState<boolean>(false);
+  const [saveNameInput, setSaveNameInput] = useState<string>("");
+  const [saveBusy, setSaveBusy] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const labDirty = useMemo(() => {
+    return (
+      Math.abs(labCas - labBaseline.cas_sharpness) > 1e-5 ||
+      Math.abs(labSoftToe - labBaseline.soft_toe) > 1e-6 ||
+      Math.abs(labContrast - labBaseline.filmic_contrast) > 1e-5 ||
+      Math.abs(labTemperature - labBaseline.temperature) > 1e-5 ||
+      Math.abs(labVibrance - labBaseline.oklab_vibrance) > 1e-5 ||
+      Math.abs(labGrain - labBaseline.grain_strength_luma) > 1e-6 ||
+      Math.abs(labHalation - labBaseline.halation_strength) > 1e-5 ||
+      Math.abs(labLutBlend - labBaseline.lut_blend) > 1e-5
+    );
+  }, [
+    labCas,
+    labSoftToe,
+    labContrast,
+    labTemperature,
+    labVibrance,
+    labGrain,
+    labHalation,
+    labLutBlend,
+    labBaseline,
+  ]);
 
   const cinemaTrackVisible = trackA === "cinema_finish" || trackB === "cinema_finish";
 
@@ -191,22 +244,166 @@ export function QAViewerPanel({
     (presetName: CinemaFinishPresetName, autoShow = true) => {
       const spec =
         CINEMA_FINISH_PRESETS.find((p) => p.name === presetName) ?? CINEMA_FINISH_PRESETS[0];
+      const organic = spec.name === "Cine Orgánico + Grano 35mm";
+      const microDetail =
+        spec.name === "Micro-Detalle CAS + Cine" || spec.name === "Remate IA SPAN + Cine";
+      const hal = organic ? 0.1 : microDetail ? 0.05 : 0;
+      const lut = organic ? 0.35 : 0;
       setLabPreset(spec.name);
+      setLabSelectedCustomId(null);
+      setLabSelectedLabel(spec.name);
       setLabCas(spec.defaults.cas_sharpness);
       setLabSoftToe(spec.defaults.soft_toe);
       setLabContrast(spec.defaults.filmic_contrast);
       setLabTemperature(spec.defaults.temperature);
       setLabVibrance(spec.defaults.oklab_vibrance);
       setLabGrain(spec.defaults.grain_strength_luma);
-      const organic = spec.name === "Cine Orgánico + Grano 35mm";
-      const microDetail = spec.name === "Micro-Detalle CAS + Cine" || spec.name === "Remate IA SPAN + Cine";
-      setLabHalation(organic ? 0.10 : microDetail ? 0.05 : 0);
-      setLabLutBlend(organic ? 0.35 : 0);
+      setLabHalation(hal);
+      setLabLutBlend(lut);
+      setLabBaseline({
+        ...spec.defaults,
+        halation_strength: hal,
+        lut_blend: lut,
+      });
+      setSaveDialogOpen(false);
+      setSaveError(null);
       if (autoShow) {
         ensureCinemaTrackVisible();
       }
     },
     [ensureCinemaTrackVisible]
+  );
+
+  const applyCustomPreset = useCallback(
+    (custom: CustomCinemaFinishPreset, autoShow = true) => {
+      const baseSpec =
+        CINEMA_FINISH_PRESETS.find((p) => p.name === custom.base_preset) ??
+        CINEMA_FINISH_PRESETS[2];
+      const organic = baseSpec.name === "Cine Orgánico + Grano 35mm";
+      const microDetail =
+        baseSpec.name === "Micro-Detalle CAS + Cine" || baseSpec.name === "Remate IA SPAN + Cine";
+      const defHal = organic ? 0.1 : microDetail ? 0.05 : 0;
+      const defLut = organic ? 0.35 : 0;
+      const ov = custom.overrides || {};
+      const next = {
+        cas_sharpness:
+          typeof ov.cas_sharpness === "number"
+            ? ov.cas_sharpness
+            : typeof custom.cas_sharpness === "number"
+            ? custom.cas_sharpness
+            : baseSpec.defaults.cas_sharpness,
+        soft_toe:
+          typeof ov.soft_toe === "number"
+            ? ov.soft_toe
+            : typeof custom.soft_toe === "number"
+            ? custom.soft_toe
+            : baseSpec.defaults.soft_toe,
+        filmic_contrast:
+          typeof ov.filmic_contrast === "number"
+            ? ov.filmic_contrast
+            : typeof custom.filmic_contrast === "number"
+            ? custom.filmic_contrast
+            : baseSpec.defaults.filmic_contrast,
+        temperature:
+          typeof ov.temperature === "number"
+            ? ov.temperature
+            : typeof custom.temperature === "number"
+            ? custom.temperature
+            : baseSpec.defaults.temperature,
+        oklab_vibrance:
+          typeof ov.oklab_vibrance === "number"
+            ? ov.oklab_vibrance
+            : typeof custom.oklab_vibrance === "number"
+            ? custom.oklab_vibrance
+            : baseSpec.defaults.oklab_vibrance,
+        grain_strength_luma:
+          typeof ov.grain_strength_luma === "number"
+            ? ov.grain_strength_luma
+            : typeof custom.grain_strength_luma === "number"
+            ? custom.grain_strength_luma
+            : baseSpec.defaults.grain_strength_luma,
+        halation_strength:
+          typeof ov.halation_strength === "number" ? ov.halation_strength : defHal,
+        lut_blend: typeof ov.lut_blend === "number" ? ov.lut_blend : defLut,
+      };
+      setLabPreset(baseSpec.name);
+      setLabSelectedCustomId(custom.preset_id);
+      setLabSelectedLabel(custom.name);
+      setLabCas(next.cas_sharpness);
+      setLabSoftToe(next.soft_toe);
+      setLabContrast(next.filmic_contrast);
+      setLabTemperature(next.temperature);
+      setLabVibrance(next.oklab_vibrance);
+      setLabGrain(next.grain_strength_luma);
+      setLabHalation(next.halation_strength);
+      setLabLutBlend(next.lut_blend);
+      setLabBaseline(next);
+      setSaveDialogOpen(false);
+      setSaveError(null);
+      if (autoShow) {
+        ensureCinemaTrackVisible();
+      }
+    },
+    [ensureCinemaTrackVisible]
+  );
+
+  useEffect(() => {
+    if (labSelectedCustomId && !customFinishPresets.some((p) => p.preset_id === labSelectedCustomId)) {
+      applyLabPreset("Micro-Detalle CAS + Cine", false);
+    }
+  }, [labSelectedCustomId, customFinishPresets, applyLabPreset]);
+
+  const handleSaveProfile = useCallback(
+    async (explicitName?: string) => {
+      const targetName = (explicitName ?? saveNameInput).trim();
+      if (!targetName) {
+        setSaveError("Escribe un nombre para el perfil (ej. Soda Live Cine).");
+        return;
+      }
+      setSaveBusy(true);
+      setSaveError(null);
+      try {
+        const currentValues = {
+          cas_sharpness: Number(labCas.toFixed(4)),
+          soft_toe: Number(labSoftToe.toFixed(5)),
+          filmic_contrast: Number(labContrast.toFixed(4)),
+          temperature: Number(labTemperature.toFixed(4)),
+          oklab_vibrance: Number(labVibrance.toFixed(4)),
+          grain_strength_luma: Number(labGrain.toFixed(4)),
+          halation_strength: Number(labHalation.toFixed(4)),
+          lut_blend: Number(labLutBlend.toFixed(4)),
+        };
+        const saved = await onSaveCustomFinishPreset({
+          name: targetName,
+          base_preset: labPreset,
+          overrides: currentValues,
+        });
+        setLabSelectedCustomId(saved.preset_id);
+        setLabSelectedLabel(saved.name);
+        setLabBaseline(currentValues);
+        setSaveDialogOpen(false);
+        setSaveNameInput("");
+      } catch (err) {
+        setSaveError(
+          err instanceof Error ? err.message : "No se pudo guardar el perfil personalizado."
+        );
+      } finally {
+        setSaveBusy(false);
+      }
+    },
+    [
+      saveNameInput,
+      labCas,
+      labSoftToe,
+      labContrast,
+      labTemperature,
+      labVibrance,
+      labGrain,
+      labHalation,
+      labLutBlend,
+      labPreset,
+      onSaveCustomFinishPreset,
+    ]
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -358,9 +555,10 @@ export function QAViewerPanel({
         return `${side} · Mascara Dual C1 ($0.00)`;
       }
       const qualTag = labRenderedQuality === "full" ? "1:1" : "900px";
-      return `${side} · Acabado Cine ($0.00 · ${qualTag}) · ${labPreset}`;
+      const profileTag = labDirty ? "Personalizado · Sin guardar" : labSelectedLabel;
+      return `${side} · Acabado Cine ($0.00 · ${qualTag}) · ${profileTag}`;
     },
-    [premasterMissing, labDebugMask, labRenderedQuality, labPreset]
+    [premasterMissing, labDebugMask, labRenderedQuality, labDirty, labSelectedLabel]
   );
 
   const renderMainCanvas = useCallback(() => {
@@ -1449,13 +1647,39 @@ export function QAViewerPanel({
                       Laboratorio de Acabado Cine (Vista Previa en Vivo $0.00)
                     </h2>
                     <span className="gemini-gradient-badge">ADR-08 · EAGER FP32</span>
+                    {labDirty && (
+                      <span
+                        className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
+                        style={{
+                          background: "var(--accent-indigo-soft-bg)",
+                          color: "var(--accent-indigo)",
+                          border: "1px solid var(--border-accent)",
+                        }}
+                      >
+                        Personalizado · Sin guardar
+                      </span>
+                    )}
                   </div>
                   <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    Simula los 5 perfiles cerrados y sliders sobre el fotograma actual en CPU/GPU local sin gastar en Modal.
+                    Simula los 5 perfiles cerrados o guarda tus propios ajustes personalizados en SQLite para Masterizacion.
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {labDirty && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSaveNameInput(labSelectedCustomId ? labSelectedLabel : "");
+                        setSaveDialogOpen((prev) => !prev);
+                        setSaveError(null);
+                      }}
+                      className="btn-gemini-shimmer h-8 px-3 text-[11px] font-semibold"
+                    >
+                      Guardar perfil...
+                    </button>
+                  )}
+
                   <div className="flex items-center gap-2 rounded-2xl px-3 py-1.5" style={{ background: "var(--glass-card-bg)", border: "1px solid var(--border-subtle)" }}>
                     <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
                       Ver Mascara Dual
@@ -1482,7 +1706,14 @@ export function QAViewerPanel({
                   <button
                     type="button"
                     onClick={() => {
-                      applyLabPreset(labPreset, true);
+                      const activeCustom = labSelectedCustomId
+                        ? customFinishPresets.find((c) => c.preset_id === labSelectedCustomId)
+                        : null;
+                      if (activeCustom) {
+                        applyCustomPreset(activeCustom, true);
+                      } else {
+                        applyLabPreset(labPreset, true);
+                      }
                       setLabDebugMask(false);
                     }}
                     className="btn-expressive h-8 px-3 text-[11px]"
@@ -1494,17 +1725,81 @@ export function QAViewerPanel({
                     type="button"
                     disabled={labBusy || !cinemaTrackVisible}
                     onClick={() => schedulePreviewFetch("full", true)}
-                    className="btn-gemini-shimmer h-8 px-3 text-[11px]"
+                    className="btn-expressive h-8 px-3 text-[11px] font-semibold"
                   >
                     Refinar 1:1
                   </button>
                 </div>
               </div>
 
-              {/* 5 Closed Presets Selector Pills */}
-              <div className="mt-3 flex flex-wrap gap-1.5">
+              {/* Inline Custom Profile Save Bar */}
+              {saveDialogOpen && (
+                <div
+                  className="mt-3 rounded-2xl p-3"
+                  style={{
+                    background: "var(--glass-card-active-bg)",
+                    border: "1px solid var(--glass-card-active-border)",
+                  }}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label="Nombre del perfil personalizado"
+                      value={saveNameInput}
+                      onChange={(e) => setSaveNameInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveProfile();
+                        }
+                      }}
+                      placeholder="Nombre del perfil (ej. Soda Live Cine)"
+                      className="studio-input h-8 min-w-[200px] flex-1 text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={saveBusy}
+                      onClick={() => void handleSaveProfile()}
+                      className="btn-gemini-shimmer h-8 px-3 text-[11px]"
+                    >
+                      {saveBusy ? "Guardando..." : "Guardar"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saveBusy}
+                      onClick={() => void handleSaveProfile("Personalizado")}
+                      className="btn-expressive h-8 px-2.5 text-[11px]"
+                    >
+                      Guardar como &quot;Personalizado&quot;
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saveBusy}
+                      onClick={() => {
+                        setSaveDialogOpen(false);
+                        setSaveError(null);
+                      }}
+                      className="btn-expressive h-8 px-2.5 text-[11px]"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                  {saveError && (
+                    <p
+                      className="mt-1.5 font-mono-tabular text-[11px]"
+                      style={{ color: "var(--accent-indigo)" }}
+                    >
+                      {saveError}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* 5 Closed Factory Presets + Saved Custom Profiles + Personalizado Pill */}
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
                 {CINEMA_FINISH_PRESETS.map((profile) => {
-                  const selected = labPreset === profile.name;
+                  const selected =
+                    !labDirty && !labSelectedCustomId && labPreset === profile.name;
                   return (
                     <button
                       key={profile.name}
@@ -1518,6 +1813,65 @@ export function QAViewerPanel({
                     </button>
                   );
                 })}
+
+                {customFinishPresets.map((custom) => {
+                  const selected = !labDirty && labSelectedCustomId === custom.preset_id;
+                  return (
+                    <div key={custom.preset_id} className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => applyCustomPreset(custom, true)}
+                        className={`cursor-pointer rounded-xl px-2.5 py-1 text-[11px] font-medium transition-all ${
+                          selected ? "btn-gemini-shimmer" : "btn-expressive"
+                        }`}
+                        title={`Perfil guardado (base: ${custom.base_preset})`}
+                      >
+                        {custom.name}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Eliminar perfil ${custom.name}`}
+                        title={`Eliminar ${custom.name}`}
+                        onClick={async () => {
+                          try {
+                            await onDeleteCustomFinishPreset(custom.preset_id);
+                          } catch (err) {
+                            setLabError(err instanceof Error ? err.message : "No se pudo eliminar el perfil.");
+                          }
+                        }}
+                        className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg font-mono-tabular text-[10px]"
+                        style={{
+                          background: "var(--glass-card-bg)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        x
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {/* Dedicated Personalizado Pill */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const savedPersonalizado = customFinishPresets.find(
+                      (c) => c.name.toLowerCase() === "personalizado"
+                    );
+                    if (!labDirty && savedPersonalizado) {
+                      applyCustomPreset(savedPersonalizado, true);
+                    } else {
+                      ensureCinemaTrackVisible();
+                      setSaveDialogOpen((prev) => !prev);
+                    }
+                  }}
+                  className={`cursor-pointer rounded-xl px-2.5 py-1 text-[11px] font-semibold transition-all ${
+                    labDirty ? "btn-gemini-shimmer" : "btn-expressive"
+                  }`}
+                >
+                  {labDirty ? "Personalizado *" : "Personalizado"}
+                </button>
               </div>
 
               {/* 6 Live Calibration Sliders — Compact 3x2 Grid */}

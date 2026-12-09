@@ -24,6 +24,15 @@ CREATE TABLE IF NOT EXISTS presets (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS custom_finish_presets (
+    preset_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    base_preset TEXT NOT NULL,
+    overrides_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS media_assets (
     id TEXT PRIMARY KEY,
     file_path TEXT NOT NULL UNIQUE,
@@ -63,6 +72,7 @@ CREATE TABLE IF NOT EXISTS batches (
     budget_override_ack INTEGER NOT NULL DEFAULT 0,
     kill_switch_frozen INTEGER NOT NULL DEFAULT 0,
     cinema_finish_preset TEXT NOT NULL DEFAULT 'Archival Puro (Bypass 100%)',
+    cinema_finish_base_preset TEXT,
     cinema_finish_overrides_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,

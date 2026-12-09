@@ -42,48 +42,19 @@ export function Sidebar({
         }`}
       >
         <div className="space-y-6">
-          {/* Brand Header + Mini Spinning Orbital Orb */}
+          {/* Brand Header + Custom Optical Studio Emblem */}
           <div className="flex items-center gap-3 px-1 pt-1">
-            <div className="relative flex h-10 w-10 shrink-0 items-center justify-center">
-              <svg
-                viewBox="0 0 48 48"
-                className="orb-aura-spin h-10 w-10"
-                aria-hidden="true"
-              >
-                <defs>
-                  <linearGradient id="brandOrbGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#3b82f6" />
-                    <stop offset="50%" stopColor="#6366f1" />
-                    <stop offset="100%" stopColor="#38bdf8" />
-                  </linearGradient>
-                </defs>
-                <circle
-                  cx="24"
-                  cy="24"
-                  r="19"
-                  fill="none"
-                  stroke="url(#brandOrbGrad)"
-                  strokeWidth="1.75"
-                  strokeDasharray="64 26"
-                  strokeLinecap="round"
-                />
-                <circle
-                  cx="24"
-                  cy="24"
-                  r="13"
-                  fill="none"
-                  stroke="url(#brandOrbGrad)"
-                  strokeOpacity="0.45"
-                  strokeWidth="1.25"
-                  strokeDasharray="32 18"
-                />
-              </svg>
-              <div
-                className="absolute h-4 w-4 rounded-full"
-                style={{
-                  background: "linear-gradient(135deg, #38bdf8 0%, #3b82f6 55%, #6366f1 100%)",
-                  boxShadow: "0 0 14px rgba(56, 189, 248, 0.55)",
-                }}
+            <div
+              className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl"
+              style={{
+                boxShadow: "0 0 18px rgba(56, 189, 248, 0.30)",
+              }}
+            >
+              <img
+                src="/studio-logo.svg"
+                alt="Concert Remaster Studio v2.0"
+                className="h-10 w-10 select-none"
+                draggable={false}
               />
             </div>
 

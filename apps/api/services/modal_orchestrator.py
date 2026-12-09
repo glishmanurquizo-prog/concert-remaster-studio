@@ -34,6 +34,7 @@ from apps.api.services.vault import CredentialVault
 from apps.api.services.ws_hub import StudioWebSocketHub
 from core.color_and_vfi.cinema_finish import (
     DEFAULT_CINEMA_FINISH_PRESET,
+    STUDIO_PRESETS,
     resolve_cinema_finish_config,
 )
 from core.vsr_cloud.budget_guard import (
@@ -217,6 +218,28 @@ class ModalOrchestrator:
             )
         return inputs, ordered_assets
 
+    def _resolve_finish_preset(
+        self,
+        cinema_finish_preset: str,
+        cinema_finish_overrides: dict[str, Any] | None = None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Resolve factory or user-saved custom Cinema Finish preset for Modal dispatch.
+
+        Returns ``(selected_name, modal_base_preset, merged_overrides)``.
+        """
+        custom = self.db.get_custom_finish_preset(cinema_finish_preset)
+        if custom is not None:
+            merged: dict[str, Any] = {
+                **dict(custom.get("overrides") or {}),
+                **dict(cinema_finish_overrides or {}),
+            }
+            cfg = resolve_cinema_finish_config(str(custom["base_preset"]), merged or None)
+            return str(custom["name"]), cfg.preset_name, merged
+
+        clean_ov = dict(cinema_finish_overrides or {})
+        cfg = resolve_cinema_finish_config(cinema_finish_preset, clean_ov or None)
+        return cfg.preset_name, cfg.preset_name, clean_ov
+
     def estimate_batch(
         self,
         asset_ids: list[str],
@@ -231,7 +254,9 @@ class ModalOrchestrator:
         cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET,
         cinema_finish_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        finish_cfg = resolve_cinema_finish_config(cinema_finish_preset, cinema_finish_overrides)
+        selected_name, modal_base_preset, merged_overrides = self._resolve_finish_preset(
+            cinema_finish_preset, cinema_finish_overrides
+        )
         preset = self._get_preset(preset_id)
         preset_mode = str(preset["config"].get("mode", "production"))
         inputs, _ = self._build_estimate_inputs(
@@ -271,8 +296,9 @@ class ModalOrchestrator:
             "max_daily_usd": daily_cap,
             "eta_seconds": eta_s,
             "preset_mode": preset_mode,
-            "cinema_finish_preset": finish_cfg.preset_name,
-            "cinema_finish_overrides": dict(cinema_finish_overrides or {}),
+            "cinema_finish_preset": selected_name,
+            "cinema_finish_base_preset": modal_base_preset,
+            "cinema_finish_overrides": merged_overrides,
         }
 
     def _get_preset(self, preset_id: str) -> dict[str, Any]:
@@ -311,8 +337,9 @@ class ModalOrchestrator:
         """Validate Kill-Switch & FinOps budget guard (409 on block) and persist batch atomically."""
         if canary_start_sec < 0.0:
             raise ValueError("canary_start_sec debe ser mayor o igual a 0.0.")
-        finish_cfg = resolve_cinema_finish_config(cinema_finish_preset, cinema_finish_overrides)
-        clean_overrides = dict(cinema_finish_overrides or {})
+        selected_finish_name, modal_base_preset, clean_overrides = self._resolve_finish_preset(
+            cinema_finish_preset, cinema_finish_overrides
+        )
         frozen_response = {
             "detail": "Cola local congelada por Kill-Switch activo.",
             "code": "KILL_SWITCH_FROZEN",
@@ -329,7 +356,7 @@ class ModalOrchestrator:
             max_daily_usd=max_daily_usd,
             current_volume_gib=current_volume_gib,
             budget_override_ack=budget_override_ack,
-            cinema_finish_preset=finish_cfg.preset_name,
+            cinema_finish_preset=modal_base_preset,
             cinema_finish_overrides=clean_overrides or None,
         )
         if not est_payload["allowed"]:
@@ -370,9 +397,9 @@ class ModalOrchestrator:
                 INSERT INTO batches (
                     id, name, preset_id, status, max_usd_cap, max_daily_usd,
                     estimated_usd, buffered_usd, actual_usd, budget_override_ack,
-                    kill_switch_frozen, cinema_finish_preset, cinema_finish_overrides_json,
+                    kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset, cinema_finish_overrides_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -384,7 +411,8 @@ class ModalOrchestrator:
                     est["estimated_usd"],
                     est["buffered_usd"],
                     1 if budget_override_ack else 0,
-                    finish_cfg.preset_name,
+                    selected_finish_name,
+                    modal_base_preset,
                     json.dumps(clean_overrides, ensure_ascii=False),
                     now,
                     now,
@@ -505,7 +533,7 @@ class ModalOrchestrator:
                     segments=created_segments,
                     assets=assets,
                     canary_start_sec=canary_start_sec,
-                    cinema_finish_preset=finish_cfg.preset_name,
+                    cinema_finish_preset=modal_base_preset,
                     cinema_finish_overrides=clean_overrides or None,
                 )
             except Exception as exc:
@@ -704,6 +732,10 @@ class ModalOrchestrator:
                     self._upload_local_video_to_volume(src_path, remote_input, client=client)
                 elif injected is None:
                     raise FileNotFoundError("No se encontro el video local del canario.")
+                raw_sar = str(src.get("sar") or "").strip()
+                clean_sar = "" if raw_sar in ("", "N/A", "0:1", "0/1") else raw_sar
+                raw_dar = str(src.get("dar") or "").strip()
+                clean_dar = "" if raw_dar in ("", "N/A", "0:1", "0/1") else raw_dar
                 canary_kwargs = {
                     "input_relpath": remote_input,
                     "stem": safe_stem,
@@ -711,8 +743,8 @@ class ModalOrchestrator:
                     "target_w": 1800,
                     "fps_num": int(src.get("fps_num") or 30000),
                     "fps_den": int(src.get("fps_den") or 1001),
-                    "sar": str(src.get("sar") or "1:1"),
-                    "dar": str(src.get("dar") or ""),
+                    "sar": clean_sar,
+                    "dar": clean_dar,
                     "start_sec": float(canary_start_sec),
                     "cinema_finish_preset": cinema_finish_preset,
                     "cinema_finish_overrides": cinema_finish_overrides,
@@ -1398,7 +1430,7 @@ class ModalOrchestrator:
             batch_row = conn.execute(
                 """
                 SELECT id, name, preset_id, status, cinema_finish_preset,
-                       cinema_finish_overrides_json
+                       cinema_finish_base_preset, cinema_finish_overrides_json
                 FROM batches WHERE id = ?
                 """,
                 (batch_id,),
@@ -1415,6 +1447,10 @@ class ModalOrchestrator:
                 parsed = json.loads(str(batch_row["cinema_finish_overrides_json"] or "{}"))
                 if isinstance(parsed, dict):
                     saved_finish_overrides = parsed
+            modal_retry_preset = str(batch_row["cinema_finish_base_preset"] or saved_finish_preset)
+            if modal_retry_preset not in STUDIO_PRESETS:
+                raise PermissionError("El lote antiguo no conserva el preset base necesario para reintentar.")
+            modal_retry_overrides = saved_finish_overrides
             preset_id = str(batch_row["preset_id"] or "archival-45m-oklab-10bit")
             preset_mode = (
                 "canary_129f"
@@ -1514,8 +1550,8 @@ class ModalOrchestrator:
                 segments=seg_tuples,
                 assets=assets,
                 canary_start_sec=saved_canary_start_sec,
-                cinema_finish_preset=saved_finish_preset,
-                cinema_finish_overrides=saved_finish_overrides or None,
+                cinema_finish_preset=modal_retry_preset,
+                cinema_finish_overrides=modal_retry_overrides or None,
             )
         except Exception as exc:
             await self._fail_batch(batch_id, redact_secrets(f"Fallo de reintento Modal: {exc}"))

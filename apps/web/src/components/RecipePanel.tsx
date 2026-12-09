@@ -4,7 +4,7 @@ import {
   CINEMA_FINISH_PRESETS,
   type BatchEstimateResponse,
   type CinemaFinishOverrides,
-  type CinemaFinishPresetName,
+  type CustomCinemaFinishPreset,
   type MediaAsset,
   type PresetRecord,
   type TemporalPolicy,
@@ -12,6 +12,7 @@ import {
 
 interface RecipePanelProps {
   presets: PresetRecord[];
+  customFinishPresets: CustomCinemaFinishPreset[];
   assets: MediaAsset[];
   selectedAssetIds: string[];
   killSwitchFrozen: boolean;
@@ -21,7 +22,7 @@ interface RecipePanelProps {
     temporal_policy: TemporalPolicy;
     enable_rife_vfi: boolean;
     max_usd_cap: number;
-    cinema_finish_preset: CinemaFinishPresetName;
+    cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
   }) => Promise<BatchEstimateResponse>;
   onLaunchBatch: (payload: {
@@ -34,9 +35,10 @@ interface RecipePanelProps {
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
     canary_start_sec: number;
-    cinema_finish_preset: CinemaFinishPresetName;
+    cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
   }) => Promise<void>;
+  onDeleteCustomFinishPreset: (presetId: string) => Promise<void>;
   onGoToLibrary: () => void;
 }
 
@@ -105,17 +107,23 @@ const TEMPORAL_OPTIONS: { value: TemporalPolicy; label: string; hint: string }[]
 
 export function RecipePanel({
   presets,
+  customFinishPresets,
   assets,
   selectedAssetIds,
   killSwitchFrozen,
   onEstimate,
   onLaunchBatch,
+  onDeleteCustomFinishPreset,
   onGoToLibrary,
 }: RecipePanelProps) {
   const [presetId, setPresetId] = useState("archival-45m-oklab-10bit");
-  const [cinemaFinishPreset, setCinemaFinishPreset] = useState<CinemaFinishPresetName>(
+  const [cinemaFinishPreset, setCinemaFinishPreset] = useState<string>(
     "Micro-Detalle CAS + Cine"
   );
+  const [cinemaFinishOverrides, setCinemaFinishOverrides] = useState<
+    CinemaFinishOverrides | undefined
+  >(undefined);
+  const [deletingCustomId, setDeletingCustomId] = useState<string | null>(null);
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
   const [enableRife, setEnableRife] = useState(false);
@@ -135,6 +143,16 @@ export function RecipePanel({
     requiresAck: boolean;
   } | null>(null);
 
+  useEffect(() => {
+    const exists = CINEMA_FINISH_PRESETS.some((p) => p.name === cinemaFinishPreset)
+      || customFinishPresets.some((p) => p.preset_id === cinemaFinishPreset);
+    if (!exists) {
+      setCinemaFinishPreset("Micro-Detalle CAS + Cine");
+      setCinemaFinishOverrides(undefined);
+    }
+  }, [cinemaFinishPreset, customFinishPresets]);
+
+  const finishLabel = customFinishPresets.find((p) => p.preset_id === cinemaFinishPreset)?.name ?? cinemaFinishPreset;
   const selectedPreset = presets.find((p) => p.id === presetId);
   const isCanary = selectedPreset?.config?.mode === "canary_129f";
   const selectedAssets = assets.filter((a) => selectedAssetIds.includes(a.id));
@@ -173,6 +191,7 @@ export function RecipePanel({
       enable_rife_vfi: enableRife,
       max_usd_cap: maxUsdCap,
       cinema_finish_preset: cinemaFinishPreset,
+      cinema_finish_overrides: cinemaFinishOverrides,
     })
       .then((res) => {
         if (!active) return;
@@ -194,6 +213,7 @@ export function RecipePanel({
     enableRife,
     maxUsdCap,
     cinemaFinishPreset,
+    cinemaFinishOverrides,
     isCanary,
     onEstimate,
   ]);
@@ -213,6 +233,7 @@ export function RecipePanel({
         dispatch_cloud: dispatchCloud,
         canary_start_sec: isCanary ? canaryStartSec : 0,
         cinema_finish_preset: cinemaFinishPreset,
+        cinema_finish_overrides: cinemaFinishOverrides,
       });
       setOverrideModal(null);
     } catch (err) {
@@ -442,7 +463,10 @@ export function RecipePanel({
                   <button
                     key={profile.name}
                     type="button"
-                    onClick={() => setCinemaFinishPreset(profile.name)}
+                    onClick={() => {
+                      setCinemaFinishPreset(profile.name);
+                      setCinemaFinishOverrides(undefined);
+                    }}
                     className={`cursor-pointer rounded-2xl p-3.5 text-left transition-all ${
                       active ? "glass-card-active" : "glass-card"
                     }`}
@@ -481,6 +505,120 @@ export function RecipePanel({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Saved User Custom Cinema Finish Presets */}
+            <div
+              className="mt-4 border-t pt-4"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <span
+                  className="font-display text-xs font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Mis Perfiles Personalizados
+                </span>
+                <span
+                  className="font-mono-tabular text-[10px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {customFinishPresets.length} guardados
+                </span>
+              </div>
+
+              {customFinishPresets.length === 0 ? (
+                <p
+                  className="rounded-2xl px-3.5 py-2.5 text-[11px]"
+                  style={{
+                    background: "var(--glass-card-bg)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  Ajusta cualquier slider en el Laboratorio de Acabado Cine del Visor A/B y pulsa Guardar perfil para reutilizarlo aqui en 1 clic.
+                </p>
+              ) : (
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {customFinishPresets.map((custom) => {
+                    const active = cinemaFinishPreset === custom.preset_id;
+                    const ov = custom.overrides || {};
+                    const casVal = ov.cas_sharpness ?? custom.cas_sharpness;
+                    const conVal = ov.filmic_contrast ?? custom.filmic_contrast;
+                    const grnVal = ov.grain_strength_luma ?? custom.grain_strength_luma;
+                    return (
+                      <div
+                        key={custom.preset_id}
+                        className={`rounded-2xl p-3.5 transition-all ${
+                          active ? "glass-card-active" : "glass-card"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCinemaFinishPreset(custom.preset_id);
+                              setCinemaFinishOverrides(undefined);
+                            }}
+                            className="min-w-0 flex-1 cursor-pointer text-left"
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="font-display truncate text-xs font-semibold"
+                                style={{ color: "var(--text-strong)" }}
+                              >
+                                {custom.name}
+                              </span>
+                              <span
+                                className="shrink-0 rounded-full px-1.5 py-0.5 font-mono-tabular text-[9px] font-semibold"
+                                style={{
+                                  background: "var(--accent-cyan-soft-bg)",
+                                  color: "var(--accent-cyan)",
+                                }}
+                              >
+                                PERSONALIZADO
+                              </span>
+                            </div>
+                            <p
+                              className="mt-1 truncate text-[10px]"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              Base: {custom.base_preset}
+                            </p>
+                            <div
+                              className="mt-1.5 flex flex-wrap gap-2 font-mono-tabular text-[10px]"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {typeof casVal === "number" && <span>CAS {casVal.toFixed(2)}</span>}
+                              {typeof conVal === "number" && <span>Ctr {conVal.toFixed(2)}x</span>}
+                              {typeof grnVal === "number" && <span>Grano {grnVal.toFixed(3)}</span>}
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={deletingCustomId === custom.preset_id}
+                            onClick={async () => {
+                              setDeletingCustomId(custom.preset_id);
+                              try {
+                                await onDeleteCustomFinishPreset(custom.preset_id);
+                              } catch (err) {
+                                setEstError(err instanceof Error ? err.message : "No se pudo eliminar el perfil.");
+                              } finally {
+                                setDeletingCustomId(null);
+                              }
+                            }}
+                            title="Eliminar perfil personalizado"
+                            className="btn-expressive h-7 shrink-0 px-2 text-[10px]"
+                          >
+                            {deletingCustomId === custom.preset_id ? "..." : "Eliminar"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
@@ -816,9 +954,9 @@ export function RecipePanel({
                       <span
                         className="truncate text-right"
                         style={{ color: "var(--accent-cyan)" }}
-                        title={cinemaFinishPreset}
+                        title={finishLabel}
                       >
-                        {cinemaFinishPreset}
+                        {finishLabel}
                       </span>
                     </div>
                   </div>

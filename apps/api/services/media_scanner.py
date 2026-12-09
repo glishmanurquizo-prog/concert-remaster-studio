@@ -186,8 +186,17 @@ def probe_media_file(file_path: Path) -> MediaAssetRecord:
     else:
         total_frames = 0
 
-    sar = str(v_stream.get("sample_aspect_ratio") or "1:1")
-    dar = str(v_stream.get("display_aspect_ratio") or (f"{width}:{height}" if width else "N/A"))
+    raw_sar = str(v_stream.get("sample_aspect_ratio") or "").strip()
+    sar_frac = _parse_fraction(raw_sar.replace(":", "/"), fallback=Fraction(1))
+    sar = f"{sar_frac.numerator}:{sar_frac.denominator}"
+    raw_dar = str(v_stream.get("display_aspect_ratio") or "").strip()
+    if raw_dar and raw_dar not in ("N/A", "0:1", "0/1"):
+        dar = raw_dar
+    elif width > 0 and height > 0:
+        dar_frac = Fraction(width, height) * sar_frac
+        dar = f"{dar_frac.numerator}:{dar_frac.denominator}"
+    else:
+        dar = "N/A"
     pix_fmt = str(v_stream.get("pix_fmt") or "unknown")
     codec_name = str(v_stream.get("codec_name") or "unknown")
     field_order = str(v_stream.get("field_order") or "progressive")

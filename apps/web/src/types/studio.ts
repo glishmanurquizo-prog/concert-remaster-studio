@@ -16,6 +16,30 @@ export interface CinemaFinishOverrides {
   temperature?: number;
   oklab_vibrance?: number;
   grain_strength_luma?: number;
+  halation_strength?: number;
+  lut_blend?: number;
+}
+
+export interface CinemaFinishApiPreset {
+  preset_id: string | null;
+  name: string;
+  preset_name: string;
+  base_preset: CinemaFinishPresetName;
+  overrides: CinemaFinishOverrides;
+  is_custom: boolean;
+  created_at?: string;
+  updated_at?: string;
+  cas_sharpness?: number;
+  soft_toe?: number;
+  filmic_contrast?: number;
+  temperature?: number;
+  oklab_vibrance?: number;
+  grain_strength_luma?: number;
+}
+
+export interface CustomCinemaFinishPreset extends CinemaFinishApiPreset {
+  preset_id: string;
+  is_custom: true;
 }
 
 export interface CinemaFinishPresetSpec {
@@ -226,7 +250,8 @@ export interface BatchEstimateResponse {
   max_daily_usd: number;
   eta_seconds: number;
   preset_mode: string;
-  cinema_finish_preset?: CinemaFinishPresetName;
+  cinema_finish_preset?: string;
+  cinema_finish_base_preset?: CinemaFinishPresetName;
   cinema_finish_overrides?: CinemaFinishOverrides;
 }
 
@@ -277,7 +302,7 @@ export interface BatchDetail {
   live_phase?: string | null;
   elapsed_sec?: number;
   error_message?: string | null;
-  cinema_finish_preset?: CinemaFinishPresetName;
+  cinema_finish_preset?: string;
   cinema_finish_overrides?: CinemaFinishOverrides;
   songs: SongRecord[];
 }

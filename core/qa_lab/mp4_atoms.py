@@ -205,6 +205,25 @@ def _scan_video_packet_integrity(video_path: Path) -> tuple[int, int, int]:
     return pkt_count, corrupt, zero_size
 
 
+def _parse_aspect_fraction(raw: str | None) -> Fraction | None:
+    """Parse ``num:den`` or ``num/den`` aspect ratio into a positive reduced ``Fraction``."""
+    if not raw:
+        return None
+    cleaned = str(raw).strip()
+    if cleaned in ("", "N/A", "0:1", "0/1", "0:0", "0/0"):
+        return None
+    norm = cleaned.replace(":", "/")
+    if "/" in norm:
+        parts = norm.split("/", 1)
+        try:
+            num, den = int(parts[0]), int(parts[1])
+            if num > 0 and den > 0:
+                return Fraction(num, den)
+        except ValueError:
+            return None
+    return None
+
+
 def _worst_status(statuses: list[QAStatus]) -> QAStatus:
     if "FAIL" in statuses:
         return "FAIL"
@@ -398,11 +417,25 @@ def audit_mp4_atoms(
         )
     )
 
-    # 6. SAR / DAR validity & cloning
-    sar_invalid = sar in ("", "N/A", "0:1")
-    sar_mismatch = bool(expected_sar and expected_sar not in ("", "N/A") and sar != expected_sar)
-    dar_mismatch = bool(expected_dar and expected_dar not in ("", "N/A") and dar and dar != expected_dar)
-    sar_status: QAStatus = "FAIL" if sar_invalid else ("WARN" if (sar_mismatch or dar_mismatch) else "PASS")
+    # 6. SAR / DAR validity & rational cloning check
+    actual_sar_f = _parse_aspect_fraction(sar)
+    derived_dar = (
+        Fraction(width, height) * actual_sar_f
+        if width > 0 and height > 0 and actual_sar_f is not None
+        else None
+    )
+    declared_dar = _parse_aspect_fraction(dar)
+    actual_dar_f = declared_dar or derived_dar
+    exp_sar_f = _parse_aspect_fraction(expected_sar)
+    exp_dar_f = _parse_aspect_fraction(expected_dar)
+
+    inconsistent = declared_dar is not None and derived_dar is not None and declared_dar != derived_dar
+    if actual_sar_f is None or actual_dar_f is None or inconsistent:
+        sar_status: QAStatus = "FAIL"
+    elif exp_dar_f is not None:
+        sar_status = "PASS" if actual_dar_f == exp_dar_f else "WARN"
+    else:
+        sar_status = "WARN" if exp_sar_f is not None and actual_sar_f != exp_sar_f else "PASS"
     checks.append(
         AtomCheck(
             name="sar_dar",

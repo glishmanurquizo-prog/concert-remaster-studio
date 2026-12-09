@@ -86,6 +86,12 @@ class PresetCreateRequest(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class CustomFinishPresetUpsertRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    base_preset: str = DEFAULT_CINEMA_FINISH_PRESET
+    overrides: dict[str, Any] = Field(default_factory=dict)
+
+
 class BatchEstimateRequest(BaseModel):
     asset_ids: list[str] = Field(default_factory=list)
     preset_id: str = "archival-45m-oklab-10bit"
@@ -381,8 +387,102 @@ def create_app(
 
     @app.get("/api/cinema-finish/presets")
     async def get_cinema_finish_presets() -> list[dict[str, Any]]:
-        """Return the 5 closed ADR-08 Cinema Finish studio presets."""
-        return list_studio_presets()
+        """Return the 5 closed ADR-08 factory presets plus all saved custom SQLite presets."""
+        items: list[dict[str, Any]] = []
+        for factory in list_studio_presets():
+            items.append(
+                {
+                    **factory,
+                    "preset_id": None,
+                    "name": factory["preset_name"],
+                    "base_preset": factory["preset_name"],
+                    "overrides": {},
+                    "is_custom": False,
+                }
+            )
+        for custom in db.list_custom_finish_presets():
+            try:
+                resolved = resolve_cinema_finish_config(
+                    custom["base_preset"], custom["overrides"] or None
+                ).to_dict()
+            except ValueError:
+                resolved = resolve_cinema_finish_config(DEFAULT_CINEMA_FINISH_PRESET).to_dict()
+            items.append(
+                {
+                    **resolved,
+                    "preset_name": custom["name"],
+                    "preset_id": custom["preset_id"],
+                    "name": custom["name"],
+                    "base_preset": custom["base_preset"],
+                    "overrides": custom["overrides"],
+                    "is_custom": True,
+                    "created_at": custom["created_at"],
+                    "updated_at": custom["updated_at"],
+                }
+            )
+        return items
+
+    @app.post("/api/cinema-finish/presets")
+    async def post_cinema_finish_preset(body: CustomFinishPresetUpsertRequest) -> JSONResponse:
+        """Create or update a user custom Cinema Finish preset persisted in SQLite WAL."""
+        clean_name = body.name.strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="El nombre del perfil no puede estar vacio.")
+        try:
+            resolve_cinema_finish_config(clean_name)
+        except ValueError:
+            pass
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede sobrescribir un perfil de fabrica; elige un nombre personalizado.",
+            )
+        limits = {
+            "cas_sharpness": (0.0, 1.0),
+            "soft_toe": (0.0, 0.02),
+            "filmic_contrast": (0.5, 1.6),
+            "temperature": (-1.0, 1.0),
+            "oklab_vibrance": (-0.5, 0.6),
+            "grain_strength_luma": (0.0, 0.05),
+            "halation_strength": (0.0, 0.5),
+            "lut_blend": (0.0, 1.0),
+        }
+        overrides = {}
+        for key, value in body.overrides.items():
+            if key not in limits:
+                raise HTTPException(status_code=400, detail=f"Ajuste de perfil no admitido: {key}.")
+            low, high = limits[key]
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise HTTPException(status_code=400, detail=f"{key} debe estar entre {low} y {high}.")
+            overrides[key] = float(value)
+        try:
+            resolved_cfg = resolve_cinema_finish_config(body.base_preset, overrides)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        record, created = db.upsert_custom_finish_preset(
+            name=clean_name,
+            base_preset=resolved_cfg.preset_name,
+            overrides=overrides,
+        )
+        payload = {
+            **resolved_cfg.to_dict(),
+            "preset_name": record["name"],
+            **record,
+        }
+        await ws_hub.emit_log(
+            "SYSTEM",
+            f"Perfil personalizado de Acabado Cine {'guardado' if created else 'actualizado'}: '{record['name']}' (base: {record['base_preset']}).",
+        )
+        return JSONResponse(status_code=201 if created else 200, content=payload)
+
+    @app.delete("/api/cinema-finish/presets/{preset_id}")
+    async def delete_cinema_finish_preset(preset_id: str) -> dict[str, Any]:
+        """Delete a user-saved custom Cinema Finish preset from SQLite."""
+        deleted = db.delete_custom_finish_preset(preset_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Perfil personalizado no encontrado.")
+        return {"deleted": True, "preset_id": preset_id}
 
     # ------------------------------------------------------------------
     # Batches & FinOps Pre-Calculator / Budget Guard (409 Conflict)
@@ -762,7 +862,14 @@ def create_app(
             overrides["lut_blend"] = float(lut_blend)
 
         try:
-            finish_cfg = resolve_cinema_finish_config(preset, overrides or None)
+            custom_row = db.get_custom_finish_preset(preset)
+            if custom_row is not None:
+                merged_ov = {**dict(custom_row.get("overrides") or {}), **overrides}
+                finish_cfg = resolve_cinema_finish_config(
+                    str(custom_row["base_preset"]), merged_ov or None
+                )
+            else:
+                finish_cfg = resolve_cinema_finish_config(preset, overrides or None)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -951,9 +1058,31 @@ def create_app(
     # ------------------------------------------------------------------
 
     dist_dir = Path(cfg.web_dist_dir)
+    public_fallback_dir = dist_dir.parent / "public"
     assets_dir = dist_dir / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web-assets")
+
+    def _find_brand_asset(filename: str) -> Path | None:
+        for base in (dist_dir, public_fallback_dir):
+            cand = base / filename
+            if cand.is_file():
+                return cand
+        return None
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon_ico() -> Any:
+        ico = _find_brand_asset("favicon.ico")
+        if ico is not None:
+            return FileResponse(str(ico), media_type="image/x-icon")
+        raise HTTPException(status_code=404, detail="favicon.ico no encontrado.")
+
+    @app.get("/studio-logo.svg", include_in_schema=False)
+    async def serve_studio_logo_svg() -> Any:
+        svg = _find_brand_asset("studio-logo.svg")
+        if svg is not None:
+            return FileResponse(str(svg), media_type="image/svg+xml")
+        raise HTTPException(status_code=404, detail="studio-logo.svg no encontrado.")
 
     @app.get("/", include_in_schema=False)
     async def serve_spa_root() -> Any:

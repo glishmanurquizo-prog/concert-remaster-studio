@@ -36,6 +36,18 @@ def redact_secrets(text: str) -> str:
     return _SECRET_PATTERN.sub("[REDACTED]", text)
 
 
+def redact_modal_cli_output(text: str, extra_env: dict[str, str] | None = None) -> str:
+    """Remove the exact Modal credentials given to the CLI, then apply general redaction."""
+    overrides = extra_env or {}
+    credentials = {
+        overrides.get(key, os.environ.get(key))
+        for key in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
+    }
+    for secret in sorted(filter(None, credentials), key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    return redact_secrets(text)
+
+
 class StageResult(BaseModel):
     """Execution record for a single Kill-Switch containment stage."""
 
@@ -70,10 +82,14 @@ def _default_cmd_runner(
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     completed = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout_s,
         check=False,
         env=env,
@@ -166,6 +182,9 @@ class KillSwitchExecutor:
         cancelled_call_ids: list[str] = []
         stopped_container_ids: list[str] = []
 
+        def redacted(detail: str) -> str:
+            return redact_modal_cli_output(detail, self.modal_env)
+
         # Stage 1: Freeze local queue
         try:
             if self.freeze_queue_cb is not None:
@@ -182,7 +201,7 @@ class KillSwitchExecutor:
                     stage=1,
                     name="freeze_local_queue",
                     status="error",
-                    detail=redact_secrets(f"Fallo al congelar cola local: {exc}"),
+                    detail=redacted(f"Fallo al congelar cola local: {exc}"),
                 )
             )
 
@@ -193,7 +212,7 @@ class KillSwitchExecutor:
                 self.cancel_call_cb(call_id)
                 cancelled_call_ids.append(call_id)
             except Exception as exc:
-                cancel_errors.append(redact_secrets(f"{call_id}: {exc}"))
+                cancel_errors.append(redacted(f"{call_id}: {exc}"))
 
         if cancel_errors:
             stages.append(
@@ -229,16 +248,16 @@ class KillSwitchExecutor:
                 )
                 if rc != 0 and "not found" not in stderr.lower():
                     stop_errors.append(
-                        redact_secrets(f"modal app stop rc={rc}: {stderr.strip()}")
+                        redacted(f"modal app stop rc={rc}: {stderr.strip()}")
                     )
         except Exception as exc:
-            stop_errors.append(redact_secrets(f"app.stop error: {exc}"))
+            stop_errors.append(redacted(f"app.stop error: {exc}"))
 
         for provider_name, stop_cb in self.secondary_stop_cbs:
             try:
                 stop_cb()
             except Exception as exc:
-                stop_errors.append(redact_secrets(f"{provider_name}: {exc}"))
+                stop_errors.append(redacted(f"{provider_name}: {exc}"))
 
         stages.append(
             StageResult(
@@ -246,7 +265,7 @@ class KillSwitchExecutor:
                 name="stop_app_and_providers",
                 status="warn" if stop_errors else "ok",
                 detail=(
-                    redact_secrets(f"Detencion con alertas: {'; '.join(stop_errors)}")
+                    redacted(f"Detencion con alertas: {'; '.join(stop_errors)}")
                     if stop_errors
                     else f"App '{self.app_name}' y proveedores secundarios detenidos."
                 ),
@@ -266,7 +285,7 @@ class KillSwitchExecutor:
                 )
                 if rc != 0:
                     stage4_errors.append(
-                        redact_secrets(f"poll #{attempt} rc={rc}: {stderr.strip()}")
+                        redacted(f"poll #{attempt} rc={rc}: {stderr.strip()}")
                     )
                     if attempt < self.max_poll_attempts:
                         self.sleep_fn(self.poll_interval_s)
@@ -274,7 +293,7 @@ class KillSwitchExecutor:
 
                 remaining = _parse_modal_containers(stdout, app_name=self.app_name)
             except Exception as exc:
-                stage4_errors.append(redact_secrets(f"poll #{attempt} parse/exec error: {exc}"))
+                stage4_errors.append(redacted(f"poll #{attempt} parse/exec error: {exc}"))
                 if attempt < self.max_poll_attempts:
                     self.sleep_fn(self.poll_interval_s)
                 continue
@@ -295,10 +314,10 @@ class KillSwitchExecutor:
                             stopped_container_ids.append(cid)
                     else:
                         stage4_errors.append(
-                            redact_secrets(f"stop {cid} rc={stop_rc}: {stop_err.strip()}")
+                            redacted(f"stop {cid} rc={stop_rc}: {stop_err.strip()}")
                         )
                 except Exception as exc:
-                    stage4_errors.append(redact_secrets(f"stop {cid} error: {exc}"))
+                    stage4_errors.append(redacted(f"stop {cid} error: {exc}"))
 
             if attempt < self.max_poll_attempts:
                 self.sleep_fn(self.poll_interval_s)
@@ -312,7 +331,7 @@ class KillSwitchExecutor:
             )
         else:
             s4_status = "error"
-            s4_detail = redact_secrets(
+            s4_detail = redacted(
                 f"NO se pudo confirmar live_containers == 0 "
                 f"(restantes={live_count}, errores={'; '.join(stage4_errors)})."
             )
@@ -342,5 +361,5 @@ class KillSwitchExecutor:
             stopped_container_ids=stopped_container_ids,
             stages=stages,
             elapsed_s=elapsed_s,
-            telemetry_message=redact_secrets(telemetry),
+            telemetry_message=redacted(telemetry),
         )

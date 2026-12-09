@@ -2099,3 +2099,129 @@ def test_autodeploy_has_one_attempt_and_requires_missing_app(
     assert message in response.json()["detail"]
     assert spawn.call_count == spawns
     assert sum(call.args[0][1] == "deploy" for call in cli.call_args_list) == deploys
+
+
+def test_modal_cli_subprocesses_inject_utf8_env_and_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from core.vsr_cloud import kill_switch as ks_mod
+    from ops.safe_deploy import run_safe_deploy
+
+    captured_calls: list[dict] = []
+    spawn = Mock(side_effect=[
+        modal.exception.NotFoundError("App 'concert-remaster-studio-v2' not found"), "fc-utf8-after-deploy",
+    ])
+
+    def fake_subprocess_run(cmd, **kwargs):
+        captured_calls.append({"cmd": list(cmd), **kwargs})
+        stdout = "[]"
+        if cmd[1:3] == ["container", "logs"]:
+            stdout = "Error: inicialización falló ✓"
+        elif cmd[1] == "deploy":
+            stdout = "Despliegue terminado ✓"
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    monkeypatch.setattr(ks_mod.subprocess, "run", fake_subprocess_run)
+    client, settings, headers = _make_test_client(tmp_path, orchestrator_kwargs={
+        "auto_watch": False, "spawn_canary_cb": spawn, "cancel_call_cb": lambda _cid: None,
+    })
+    orch: ModalOrchestrator = client.app.state.orchestrator
+
+    deployment = client.post("/api/cloud/redeploy", headers=headers)
+    assert deployment.status_code == 200
+    assert deployment.json()["output"] == "Despliegue terminado ✓"
+    assert orch.poll_live_container_count() == 0
+    assert orch._startup_log_detail("ta-utf8") == "Error: inicialización falló ✓"
+
+    auto_deployment = client.post("/api/batches", headers=headers, json={
+        "preset_id": "canary-129f", "max_usd_cap": 0.40, "dispatch_cloud": True,
+    })
+    assert auto_deployment.status_code == 201
+    assert spawn.call_count == 2
+
+    stopped = client.post("/api/cloud/kill-switch", headers=headers)
+    assert stopped.status_code == 200
+    assert stopped.json()["verified_zero"] is True
+    report = asyncio.run(run_safe_deploy(settings=settings, poll_interval_s=0))
+    assert report["deployed"] is True
+
+    assert sum(call["cmd"][1] == "deploy" for call in captured_calls) == 3
+    assert any(call["cmd"][1:3] == ["app", "stop"] for call in captured_calls)
+    assert any(call["cmd"][1:3] == ["container", "logs"] for call in captured_calls)
+    for call in captured_calls:
+        assert call["env"]["PYTHONUTF8"] == "1"
+        assert call["env"]["PYTHONIOENCODING"] == "utf-8"
+        assert call["encoding"] == "utf-8"
+        assert call["errors"] == "replace"
+
+
+def test_modal_cli_decodes_utf8_and_replaces_invalid_bytes() -> None:
+    from core.vsr_cloud.kill_switch import _default_cmd_runner
+
+    rc, stdout, stderr = _default_cmd_runner([
+        sys.executable, "-c",
+        "import os,sys; print(os.environ['PYTHONUTF8'], sys.stdout.encoding); "
+        "sys.stdout.flush(); sys.stdout.buffer.write(bytes([0xe2, 0x9c, 0x93, 0xff])); "
+        "sys.stderr.buffer.write(bytes([0xc3, 0xb1, 0xff]))",
+    ], 5.0)
+    assert rc == 0
+    assert stdout.splitlines() == ["1 utf-8", "✓�"]
+    assert stderr == "ñ�"
+
+
+def test_kill_switch_redacts_opaque_modal_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.vsr_cloud.kill_switch import KillSwitchExecutor
+
+    token_id = "opaque id fixture"
+    token_secret = "opaque secret fixture"
+    monkeypatch.setenv("MODAL_TOKEN_ID", token_id)
+    report = KillSwitchExecutor(
+        modal_env={"MODAL_TOKEN_SECRET": token_secret},
+        cmd_runner=lambda _cmd, _timeout: (1, "", f"{token_id} · {token_secret} · falló"),
+        max_poll_attempts=1,
+    ).execute()
+    payload = report.model_dump_json()
+    assert token_id not in payload
+    assert token_secret not in payload
+    assert "[REDACTED] · [REDACTED] · falló" in payload
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_safe_deploy_prints_to_legacy_console(
+    fail: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from io import BytesIO, TextIOWrapper
+
+    from ops import safe_deploy
+
+    class LegacyConsole(TextIOWrapper):
+        def reconfigure(self, *args, **kwargs):
+            raise OSError("stream encoding is fixed")
+
+    async def deploy(**kwargs):
+        if fail:
+            raise RuntimeError("Falló ✓ opaque credential fixture")
+        return {
+            "drain": {"message": "Cola detenida ✓"}, "app_name": "concierto",
+            "live_containers_before_deploy": 0,
+        }
+
+    out = BytesIO()
+    stdout = LegacyConsole(out, encoding="cp1252", errors="strict", write_through=True)
+    stderr = LegacyConsole(out, encoding="cp1252", errors="strict", write_through=True)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "opaque credential fixture")
+    monkeypatch.setattr(safe_deploy, "run_safe_deploy", deploy)
+    with monkeypatch.context() as console:
+        console.setattr(sys, "stdout", stdout)
+        console.setattr(sys, "stderr", stderr)
+        assert safe_deploy.main([]) == int(fail)
+    printed = out.getvalue().decode("cp1252")
+    assert r"\u2713" in printed
+    assert ("Falló" if fail else "Cola detenida") in printed
+    if fail:
+        assert "[REDACTED]" in printed
+        assert "opaque credential fixture" not in printed

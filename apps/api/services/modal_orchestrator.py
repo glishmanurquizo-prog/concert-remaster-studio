@@ -17,7 +17,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -52,7 +51,9 @@ from core.vsr_cloud.kill_switch import (
     CmdRunner,
     KillSwitchExecutor,
     KillSwitchReport,
+    _default_cmd_runner,
     _parse_modal_containers,
+    redact_modal_cli_output,
     redact_secrets,
 )
 from core.vsr_cloud.modal_app import (
@@ -1247,26 +1248,24 @@ class ModalOrchestrator:
             res = fc.get(timeout=0)
             return res if isinstance(res, dict) else {"result": res}
 
-    @staticmethod
-    def _redact_modal_cli_output(output: str, env: dict[str, str]) -> str:
-        secrets = [env[key] for key in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET") if env.get(key)]
-        for secret in sorted(secrets, key=len, reverse=True):
-            output = output.replace(secret, "[REDACTED]")
-        return redact_secrets(output)
+    def _run_modal_cli(
+        self, args: list[str], timeout: float, env: dict[str, str],
+    ) -> tuple[int, str, str]:
+        cmd = [self._modal_cli, *args]
+        if self._cmd_runner is not None:
+            return self._cmd_runner(cmd, timeout)
+        return _default_cmd_runner(cmd, timeout, env)
 
     def _startup_log_detail(self, task_id: str) -> str:
         if not task_id:
             return ""
         try:
-            env = {**os.environ, **self.vault.get_modal_subprocess_env()}
-            cmd = [self._modal_cli, "container", "logs", "--all", "--tail", "20", task_id]
-            if self._cmd_runner is not None:
-                rc, stdout, _ = self._cmd_runner(cmd, 5.0)
-            else:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env, check=False)
-                rc, stdout = proc.returncode, proc.stdout
+            env = self.vault.get_modal_subprocess_env()
+            rc, stdout, _ = self._run_modal_cli(
+                ["container", "logs", "--all", "--tail", "20", task_id], 5.0, env,
+            )
             if rc == 0:
-                lines = self._redact_modal_cli_output(stdout, env).splitlines()
+                lines = redact_modal_cli_output(stdout, env).splitlines()
                 return next((line.strip() for line in reversed(lines) if self._looks_like_container_error_line(line)), "")
         except Exception:
             pass
@@ -1494,18 +1493,13 @@ class ModalOrchestrator:
                 raise RuntimeError("No se pudieron cancelar todas las llamadas Modal. Despliegue abortado.")
 
             def run_deploy() -> str:
-                injected_env = self.vault.get_modal_subprocess_env()
-                env = {**os.environ, **injected_env}
+                env = self.vault.get_modal_subprocess_env()
 
                 def run_cli(args: list[str], timeout: float) -> tuple[int, str, str]:
-                    cmd = [self._modal_cli, *args]
-                    if self._cmd_runner is not None:
-                        return self._cmd_runner(cmd, timeout)
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
-                    return proc.returncode, proc.stdout, proc.stderr
+                    return self._run_modal_cli(args, timeout, env)
 
                 def sanitized(output: str) -> str:
-                    return self._redact_modal_cli_output(output, env)
+                    return redact_modal_cli_output(output, env)
 
                 try:
                     attempts = max(1, max_poll_attempts)
@@ -2406,22 +2400,9 @@ class ModalOrchestrator:
 
     def poll_live_container_count(self) -> int | None:
         """Return the verified count, or None when the CLI cannot establish it."""
-        cmd = [self._modal_cli, "container", "list", "--json"]
         try:
-            if self._cmd_runner is not None:
-                rc, stdout, _ = self._cmd_runner(cmd, 10.0)
-            else:
-                env = self.vault.get_modal_subprocess_env()
-                full_env = {**os.environ, **env}
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=8,
-                    check=False,
-                    env=full_env,
-                )
-                rc, stdout = proc.returncode, proc.stdout
+            env = self.vault.get_modal_subprocess_env()
+            rc, stdout, _ = self._run_modal_cli(["container", "list", "--json"], 8.0, env)
             if rc != 0:
                 return None
             return len(_parse_modal_containers(stdout, app_name=self.app_name))

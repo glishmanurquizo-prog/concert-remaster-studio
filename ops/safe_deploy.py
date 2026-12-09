@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 # Ensure repo root is importable when executed directly as ``python ops/safe_deploy.py``
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +31,7 @@ from apps.api.services.vault import CredentialVault  # noqa: E402
 from apps.api.services.ws_hub import StudioWebSocketHub  # noqa: E402
 from core.vsr_cloud.kill_switch import (  # noqa: E402
     CmdRunner,
-    redact_secrets,
+    redact_modal_cli_output,
 )
 from core.vsr_cloud.modal_app import APP_NAME  # noqa: E402
 
@@ -65,7 +66,22 @@ async def run_safe_deploy(
     )
 
 
+def _print_console(message: str, stream: TextIO) -> None:
+    try:
+        print(message, file=stream)
+    except UnicodeEncodeError as exc:
+        encoding = exc.encoding
+        escaped = message.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(escaped, file=stream)
+
+
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            with contextlib.suppress(OSError, ValueError):
+                reconfig(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(
         description="Despliegue seguro de Concert Remaster Studio v2.0 en Modal."
     )
@@ -79,13 +95,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = asyncio.run(run_safe_deploy(reason=args.reason))
     except Exception as exc:
-        print(f"[SAFE-DEPLOY] ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        _print_console(f"[SAFE-DEPLOY] ERROR: {redact_modal_cli_output(str(exc))}", sys.stderr)
         return 1
 
-    print(report["drain"]["message"])
-    print(
+    _print_console(report["drain"]["message"], sys.stdout)
+    _print_console(
         f"[SAFE-DEPLOY] OK: '{report['app_name']}' desplegada "
-        f"(contenedores previos={report['live_containers_before_deploy']})."
+        f"(contenedores previos={report['live_containers_before_deploy']}).",
+        sys.stdout,
     )
     return 0
 

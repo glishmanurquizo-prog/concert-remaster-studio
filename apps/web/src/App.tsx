@@ -433,17 +433,43 @@ export function App() {
     }
   };
 
-  const handleDeleteBatch = async (batchId: string) => {
+  const handleDeleteBatch = async (batchId: string, force = false) => {
     try {
-      await apiRequest(`/api/batches/${encodeURIComponent(batchId)}`, {
+      const qs = force ? "?force=true" : "";
+      await apiRequest(`/api/batches/${encodeURIComponent(batchId)}${qs}`, {
         method: "DELETE",
       });
       await refreshAll();
-      pushToast("Lote eliminado", `Lote ${batchId} removido del historial local.`);
+      pushToast(
+        force ? "Lote cancelado y eliminado" : "Lote eliminado",
+        `Lote ${batchId} removido de la cola SQLite (videos intactos en disco).`
+      );
     } catch (error) {
       pushToast(
         "Lote protegido",
         error instanceof ApiError ? error.message : "No se pudo eliminar el lote."
+      );
+    }
+  };
+
+  const handleClearStuckBatches = async () => {
+    try {
+      const res = await apiRequest<{
+        cleared: boolean;
+        cleared_stuck_batches: string[];
+        deleted_inactive_batches: number;
+        kept_live_batches: string[];
+      }>("/api/batches/clear-stuck", { method: "POST" });
+      await refreshAll();
+      const total = res.cleared_stuck_batches.length + res.deleted_inactive_batches;
+      pushToast(
+        "Cola depurada",
+        `${total} lote(s) eliminados (${res.kept_live_batches.length} activos con GPU viva protegidos).`
+      );
+    } catch (error) {
+      pushToast(
+        "Error limpiando cola",
+        error instanceof ApiError ? error.message : "No se pudo depurar la cola."
       );
     }
   };
@@ -721,11 +747,12 @@ export function App() {
                 slots={cloud?.slots ?? []}
                 batches={batches}
                 logs={logs}
+                liveContainers={cloud?.live_containers ?? null}
                 killSwitchFrozen={isFrozen}
                 onResumeBatch={handleResumeBatch}
                 onRetryBatch={handleRetryBatch}
                 onDeleteBatch={handleDeleteBatch}
-                onClearBatchHistory={handleClearBatchHistory}
+                onClearStuckBatches={handleClearStuckBatches}
                 onClearLogs={handleClearMonitorLogs}
                 onClearViewerCache={() => handleClearViewerCache()}
                 onRefreshCloudStatus={handleRefreshCloudStatus}

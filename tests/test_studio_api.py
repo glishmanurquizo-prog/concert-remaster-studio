@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import json
 import logging
@@ -22,6 +23,7 @@ from apps.api.config import StudioSettings
 from apps.api.db.connection import StudioDatabase
 from apps.api.logging_utils import SecretRedactingFilter
 from apps.api.main import create_app
+from apps.api.services.modal_orchestrator import ModalOrchestrator
 from apps.api.services.recovery import reconcile_batch_state
 from apps.api.services.vault import CredentialVault
 
@@ -1318,3 +1320,451 @@ def test_studio_cleanup_endpoints_protect_active_batches_and_preserve_disk_files
     events_after = db.fetch_events_since(0)
     assert len(events_after) == 1
     assert events_after[0]["type"] == "console.cleared"
+
+
+def test_hito22c_cancel_force_delete_and_clear_stuck_on_running_and_queued_batches(
+    tmp_path: Path,
+) -> None:
+    """Cancel & DELETE ?force=true work on RUNNING/QUEUED batches; without force returns 409."""
+    cancelled_calls: list[str] = []
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "auto_watch": False,
+            "cancel_call_cb": lambda cid: cancelled_calls.append(cid),
+            "cmd_runner": lambda _cmd, _timeout: (0, "[]", ""),
+        },
+    )
+    db = client.app.state.db
+    src_video = tmp_path / "live_concert_source.mkv"
+    src_video.write_bytes(b"original-user-video-must-survive")
+    now = "2026-12-09T14:00:00+00:00"
+
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, pix_fmt, codec_name, audio_codec, audio_channels,
+                total_frames, segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES ('ast-22c', ?, 'live_concert_source.mkv', 180.0, 720, 480, 30000, 1001, '8:9', '4:3',
+                      'yuv420p', 'ffv1', 'pcm_s24le', 2, 5400, 9, 'VERDE', 'OK', '{}', ?)
+            """,
+            (str(src_video), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO batches (id, name, preset_id, status, created_at, updated_at)
+            VALUES ('bat-run', 'Running Lote', 'canary-129f', 'running', ?, ?),
+                   ('bat-q1', 'Queued Lote 1', 'canary-129f', 'queued', ?, ?),
+                   ('bat-q2', 'Queued Lote 2', 'canary-129f', 'queued', ?, ?)
+            """,
+            (now, now, now, now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO songs (id, batch_id, asset_id, status, created_at, updated_at)
+            VALUES ('sng-run', 'bat-run', 'ast-22c', 'running', ?, ?),
+                   ('sng-q1', 'bat-q1', 'ast-22c', 'queued', ?, ?),
+                   ('sng-q2', 'bat-q2', 'ast-22c', 'queued', ?, ?)
+            """,
+            (now, now, now, now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO segments (id, song_id, batch_id, segment_index, status, slot_index, modal_call_id)
+            VALUES ('seg-run', 'sng-run', 'bat-run', 0, 'running', 1, 'fc-live-999'),
+                   ('seg-q1', 'sng-q1', 'bat-q1', 0, 'queued', 1, NULL),
+                   ('seg-q2', 'sng-q2', 'bat-q2', 0, 'queued', 1, NULL)
+            """
+        )
+
+    # Without force=true, active RUNNING and QUEUED batches still return 409 Conflict
+    assert client.delete("/api/batches/bat-run", headers=headers).status_code == 409
+    assert client.delete("/api/batches/bat-q1", headers=headers).status_code == 409
+
+    # POST /api/batches/{id}/cancel cancels live modal_call_id & marks batch canceled
+    cancel_resp = client.post("/api/batches/bat-run/cancel", headers=headers)
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json()["status"] == "canceled"
+    assert cancelled_calls == ["fc-live-999"]
+
+    # DELETE /api/batches/{id}?force=true cancels & removes QUEUED batch cleanly (source intact!)
+    force_del_q1 = client.delete("/api/batches/bat-q1?force=true", headers=headers)
+    assert force_del_q1.status_code == 200
+    assert force_del_q1.json()["deleted"] is True
+    assert force_del_q1.json()["forced"] is True
+    assert src_video.is_file()
+
+    # POST /api/batches/clear-stuck purges remaining stuck QUEUED + canceled history when 0 live
+    clear_stuck = client.post("/api/batches/clear-stuck", headers=headers)
+    assert clear_stuck.status_code == 200
+    body = clear_stuck.json()
+    assert "bat-q2" in body["cleared_stuck_batches"]
+    assert body["deleted_inactive_batches"] >= 1
+    assert client.get("/api/batches", headers=headers).json() == []
+    assert src_video.is_file()
+
+
+def test_hito22c_upload_timeout_and_failure_mark_batch_failed_and_log_error(
+    tmp_path: Path,
+) -> None:
+    """Timeout or exception during SUBIENDO_VOLUME marks batch failed and writes [STAGE-1] [ERROR]."""
+    clip = tmp_path / "timeout_clip.mkv"
+    clip.write_bytes(b"\x00" * 4096)
+
+    def _slow_upload(_src: Path, _dst: str) -> None:
+        time.sleep(0.35)
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "auto_watch": False,
+            "upload_file_cb": _slow_upload,
+            "spawn_canary_cb": lambda **_: "fc-never-reached",
+            "canary_upload_timeout_s": 0.08,
+        },
+    )
+    db = client.app.state.db
+    now = "2026-12-09T14:05:00+00:00"
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, pix_fmt, codec_name, audio_codec, audio_channels,
+                total_frames, segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES ('ast-to', ?, 'timeout_clip.mkv', 60.0, 720, 480, 30000, 1001, '8:9', '4:3',
+                      'yuv420p', 'ffv1', 'pcm_s24le', 2, 1800, 3, 'VERDE', 'OK', '{}', ?)
+            """,
+            (str(clip), now),
+        )
+
+    resp = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Canario Timeout Test",
+            "asset_ids": ["ast-to"],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+            "dispatch_cloud": True,
+        },
+    )
+    assert resp.status_code == 504
+    batch_id = resp.json()["batch_id"]
+
+    detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+    assert detail["status"] == "failed"
+    assert "Timeout" in str(detail["error_message"])
+    events = db.fetch_events_since(0)
+    assert any(
+        ev["type"] == "log.line"
+        and ev["tag"] == "STAGE-1"
+        and "[STAGE-1] [ERROR]" in str(ev["payload"].get("message", ""))
+        for ev in events
+    )
+
+
+def test_hito22c_uploading_phase_reports_zero_active_gpus_until_modal_call_id(
+    tmp_path: Path,
+) -> None:
+    """A batch in local SUBIENDO_VOLUME reports 0 active GPUs until modal_call_id is assigned."""
+    client, _settings, headers = _make_test_client(tmp_path, orchestrator_kwargs={"auto_watch": False})
+    orch = client.app.state.orchestrator
+    db = client.app.state.db
+    now = "2026-12-09T14:10:00+00:00"
+
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, pix_fmt, codec_name, audio_codec, audio_channels,
+                total_frames, segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES ('ast-up', 'C:/dummy.mkv', 'dummy.mkv', 60.0, 720, 480, 30000, 1001, '8:9', '4:3',
+                      'yuv420p', 'ffv1', 'pcm_s24le', 2, 1800, 3, 'VERDE', 'OK', '{}', ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO batches (id, name, preset_id, status, created_at, updated_at) "
+            "VALUES ('bat-up', 'Uploading Test', 'canary-129f', 'queued', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO songs (id, batch_id, asset_id, status, created_at, updated_at) "
+            "VALUES ('sng-up', 'bat-up', 'ast-up', 'queued', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO segments (id, song_id, batch_id, segment_index, status, slot_index, modal_call_id) "
+            "VALUES ('seg-up', 'sng-up', 'bat-up', 0, 'queued', 1, NULL)"
+        )
+
+    # Simulate active local SUBIENDO_VOLUME phase
+    orch._batch_phases["bat-up"] = "SUBIENDO_VOLUME"
+    orch._batch_started_mono["bat-up"] = time.monotonic()
+
+    assert orch.active_gpu_count() == 0
+    slots = orch.get_gpu_slots()
+    assert slots[0].status == "uploading"
+    assert slots[0].phase == "SUBIENDO_VOLUME (LOCAL)"
+    assert slots[0].modal_call_id is None
+    assert sum(1 for s in slots if s.status in ("running", "sealing")) == 0
+
+    # Once modal_call_id is persisted & phase moves to INFERENCIA_VSR -> 1 active GPU
+    with db.write_tx() as conn:
+        conn.execute(
+            "UPDATE segments SET status = 'running', modal_call_id = 'fc-real-gpu-1' WHERE id = 'seg-up'"
+        )
+    orch._batch_phases["bat-up"] = "INFERENCIA_VSR"
+    assert orch.active_gpu_count() == 1
+    slots_live = orch.get_gpu_slots()
+    assert slots_live[0].status == "running"
+    assert slots_live[0].modal_call_id == "fc-real-gpu-1"
+
+
+def test_hito22c_canary_estimate_is_realistic_and_dedup_skips_second_upload(
+    tmp_path: Path,
+) -> None:
+    """Canary estimate must reflect fixed Blackwell startup (>= $0.05, < $0.40) and dedup skips re-upload."""
+    uploaded_paths: list[str] = []
+    existing_remote: dict[str, int] = {}
+
+    def _fake_upload(local_p: Path, remote_p: str) -> None:
+        uploaded_paths.append(remote_p)
+        existing_remote[remote_p.strip("/")] = local_p.stat().st_size
+
+    def _fake_listdir(parent: str) -> list[tuple[str, int]]:
+        prefix = parent.strip("/")
+        return [
+            (k, sz)
+            for k, sz in existing_remote.items()
+            if k.startswith(prefix)
+        ]
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "auto_watch": False,
+            "upload_file_cb": _fake_upload,
+            "volume_listdir_cb": _fake_listdir,
+            "spawn_segment_cb": lambda *_a, **_kw: "fc-dedup-seg",
+            "prepare_stage1_cb": lambda *_a: {"ok": True},
+        },
+    )
+
+    # 1. Realistic canary estimate (>= $0.05, <= $0.25, strictly allowed under $0.40 cap)
+    est_resp = client.post(
+        "/api/batches/estimate",
+        headers=headers,
+        json={
+            "asset_ids": [],
+            "preset_id": "canary-129f",
+            "max_usd_cap": 0.40,
+        },
+    )
+    assert est_resp.status_code == 200
+    est = est_resp.json()["estimate"]
+    assert est_resp.json()["allowed"] is True
+    assert 0.05 <= est["estimated_usd"] <= 0.25, f"Unexpected canary estimate: {est['estimated_usd']}"
+    assert est["buffered_usd"] <= 0.40
+
+    # 2. Full-song deduplication in Modal Volume v2 skips second upload (0 MB subidos)
+    clip = tmp_path / "full_song.mkv"
+    clip.write_bytes(b"concert-video-content-12345" * 200)
+    now = "2026-12-09T14:15:00+00:00"
+    with client.app.state.db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, pix_fmt, codec_name, audio_codec, audio_channels,
+                total_frames, segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES ('ast-full', ?, 'full_song.mkv', 20.0, 720, 480, 30000, 1001, '8:9', '4:3',
+                      'yuv420p', 'ffv1', 'pcm_s24le', 2, 600, 1, 'VERDE', 'OK', '{}', ?)
+            """,
+            (str(clip), now),
+        )
+
+    for run_idx in range(2):
+        r = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": f"Dedup Run {run_idx}",
+                "asset_ids": ["ast-full"],
+                "preset_id": "archival-45m-oklab-10bit",
+                "max_usd_cap": 10.0,
+                "dispatch_cloud": True,
+            },
+        )
+        assert r.status_code == 201
+
+    assert len(uploaded_paths) == 1
+    assert uploaded_paths[0].startswith("inputs/cache/")
+    events = client.app.state.db.fetch_events_since(0)
+    assert any("Origen ya cacheado en Modal Volume v2 (0 MB subidos)" in str(e["payload"]) for e in events)
+
+
+@pytest.mark.parametrize("interruption", ["timeout", "cancel"])
+def test_canary_trim_kills_and_removes_partial_output(
+    interruption: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    original_wait_for = asyncio.wait_for
+
+    async def exercise() -> None:
+        entered = asyncio.Event()
+        reaped = asyncio.Event()
+
+        class Process:
+            returncode = None
+
+            async def wait(self):
+                if self.returncode is None:
+                    entered.set()
+                    await asyncio.Future()
+                reaped.set()
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        async def start(*cmd, **kwargs):
+            assert cmd[cmd.index("-ss") + 1] == "1.234568"
+            Path(cmd[-1]).write_bytes(b"partial video")
+            return Process()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+        if interruption == "timeout":
+            async def fast_timeout(awaitable, timeout):
+                assert timeout == 45
+                return await original_wait_for(awaitable, timeout=0.01)
+
+            monkeypatch.setattr(asyncio, "wait_for", fast_timeout)
+
+        task = asyncio.create_task(
+            ModalOrchestrator._trim_local_canary_clip(tmp_path / "original.mkv", start_sec=1.2345678)
+        )
+        await entered.wait()
+        if interruption == "cancel":
+            task.cancel()
+        with pytest.raises(TimeoutError if interruption == "timeout" else asyncio.CancelledError):
+            await task
+        assert reaped.is_set()
+        assert list(tmp_path.iterdir()) == []
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("canary", [True, False])
+def test_force_delete_blocks_dispatch_after_upload_returns(
+    canary: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    spawn = Mock(return_value="fc-late")
+    stage1 = Mock()
+    source = tmp_path / "user-original.mkv"
+    source.write_bytes(b"original" * 512)
+    scratch = tmp_path / "scratch"
+    clip = scratch / "clip.mp4"
+
+    async def fake_trim(src, *, start_sec, fps):
+        assert src == source
+        scratch.mkdir()
+        clip.write_bytes(b"clip")
+        return clip
+
+    def upload(path: Path, remote: str) -> None:
+        assert path == (clip if canary else source)
+        entered.set()
+        assert release.wait(timeout=10)
+
+    original_dispatch = ModalOrchestrator._spawn_segments_durable
+
+    def tracked_dispatch(self, **kwargs):
+        try:
+            return original_dispatch(self, **kwargs)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(ModalOrchestrator, "_trim_local_canary_clip", staticmethod(fake_trim))
+    monkeypatch.setattr(ModalOrchestrator, "_spawn_segments_durable", tracked_dispatch)
+    client, _, headers = _make_test_client(tmp_path, orchestrator_kwargs={
+        "auto_watch": False, "upload_file_cb": upload, "spawn_canary_cb": spawn,
+        "spawn_segment_cb": spawn, "prepare_stage1_cb": stage1, "canary_trim_threshold_bytes": 1024,
+    })
+    db = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, pix_fmt, codec_name, audio_codec, audio_channels, total_frames,
+                segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES ('ast-race', ?, 'original.mkv', 20.0, 720, 480, 30000, 1001, '8:9',
+                      '4:3', 'yuv420p', 'ffv1', 'pcm_s24le', 2, 600, 1, 'VERDE', 'OK', '{}', ?)""",
+            (str(source), "2026-12-09T14:05:00+00:00"),
+        )
+
+    with client, concurrent.futures.ThreadPoolExecutor() as pool:
+        pending = pool.submit(client.post, "/api/batches", headers=headers, json={
+            "asset_ids": ["ast-race"],
+            "preset_id": "canary-129f" if canary else "archival-45m-oklab-10bit",
+            "max_usd_cap": 0.40 if canary else 10.0, "dispatch_cloud": True,
+        })
+        try:
+            assert entered.wait(timeout=8)
+            batch_id = client.get("/api/batches", headers=headers).json()[0]["id"]
+            result = client.delete(f"/api/batches/{batch_id}?force=true", headers=headers)
+            assert result.status_code == 200, result.text
+            assert pending.result(timeout=5).status_code == 409
+            assert client.get(f"/api/batches/{batch_id}", headers=headers).status_code == 404
+        finally:
+            release.set()
+        assert finished.wait(timeout=5)
+    spawn.assert_not_called()
+    stage1.assert_not_called()
+    assert source.is_file()
+    assert not scratch.exists()
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg required")
+def test_canary_viewer_samples_same_frames_at_original_offset_and_trim_zero(tmp_path: Path) -> None:
+    from fractions import Fraction
+
+    import torch
+
+    from core.qa_lab.frame_extractor import FrameExtractor
+
+    fps = Fraction(30000, 1001)
+    width, height = 32, 24
+    source = tmp_path / "numbered-frames.mkv"
+    # Non-repeating adjacent luma values make any one-frame slip observable after encoding.
+    frames = b"".join(bytes([32 + (index * 61) % 176]) * (width * height * 3) for index in range(175))
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0", "-c:v", "ffv1", str(source)],
+        input=frames, check=True,
+    )
+    extractor = FrameExtractor(prefetch_radius=0)
+    try:
+        for offset in (0.734592, 1.001049):
+            loop_factory = asyncio.ProactorEventLoop if sys.platform == "win32" else None
+            with asyncio.Runner(loop_factory=loop_factory) as runner:
+                clip = runner.run(ModalOrchestrator._trim_local_canary_clip(source, start_sec=offset, fps=fps))
+            try:
+                for index in (0, 1, 12, 65, 128):
+                    params = {
+                        "target_w": width, "target_h": height, "fps": fps, "index_from_start": True,
+                    }
+                    a = extractor.extract_frame_rgb_fp32(source, index, start_sec=offset, **params)
+                    b = extractor.extract_frame_rgb_fp32(clip, index, start_sec=0.0, **params)
+                    torch.testing.assert_close(a, b, atol=0.02, rtol=0)
+            finally:
+                clip.unlink()
+                clip.parent.rmdir()
+    finally:
+        extractor.close()

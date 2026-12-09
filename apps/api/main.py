@@ -570,10 +570,36 @@ def create_app(
         await ws_hub.emit_log("SYSTEM", f"Historial purgado: {result['deleted_batches']} lotes eliminados.")
         return {"cleared": True, **result}
 
+    @app.post("/api/batches/clear-stuck")
+    async def post_batches_clear_stuck() -> dict[str, Any]:
+        """Cancel and purge stuck ``queued``/``running`` batches with zero live Modal containers + history."""
+        result = await orchestrator.clear_stuck_batches()
+        frame_extractor.clear_cache()
+        return result
+
+    @app.post("/api/batches/{batch_id}/cancel")
+    async def post_batch_cancel(batch_id: str) -> dict[str, Any]:
+        """Cancel local upload/watcher tasks and any live Modal calls for ``batch_id``."""
+        try:
+            return await orchestrator.cancel_batch(batch_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.delete("/api/batches/{batch_id}")
-    async def delete_batch(batch_id: str) -> dict[str, Any]:
-        """Delete an inactive batch from SQLite history; returns 409 if RUNNING/QUEUED."""
-        deleted, conflict = db.delete_batch_safe(batch_id)
+    async def delete_batch(
+        batch_id: str,
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """Delete a batch from SQLite queue/history (409 if active unless ``force=true``)."""
+        if force:
+            try:
+                res = await orchestrator.force_delete_batch(batch_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            frame_extractor.clear_cache()
+            return res
+
+        deleted, conflict = db.delete_batch_safe(batch_id, force=False)
         if conflict is not None:
             raise HTTPException(status_code=409, detail=conflict)
         if not deleted:
@@ -892,6 +918,7 @@ def create_app(
                 target_h=target_h,
                 start_sec=start_sec,
                 fps=master_meta.fps,
+                index_from_start=ctx["is_canary"],
                 max_frame_count=master_meta.total_frames or None,
             )
         except ValueError as exc:
@@ -1040,6 +1067,7 @@ def create_app(
                     target_h=target_h,
                     start_sec=start_sec,
                     fps=ref_meta.fps,
+                    index_from_start=ctx["is_canary"],
                     quality=quality,
                     max_fast_width=900,
                 )

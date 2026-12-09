@@ -40,7 +40,7 @@ interface RecipePanelProps {
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
   }) => Promise<void>;
-  onDeleteBatch: (batchId: string) => Promise<void>;
+  onDeleteBatch: (batchId: string, force?: boolean) => Promise<void>;
   onClearBatchHistory: () => Promise<void>;
   onDeleteCustomFinishPreset: (presetId: string) => Promise<void>;
   onGoToLibrary: () => void;
@@ -132,6 +132,7 @@ export function RecipePanel({
   >(undefined);
   const [deletingCustomId, setDeletingCustomId] = useState<string | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
+  const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
@@ -1092,9 +1093,9 @@ export function RecipePanel({
                         setConfirmClearHistory(false);
                         await onClearBatchHistory();
                       }}
-                      className="btn-gemini-shimmer h-6 px-2 text-[10px]"
+                      className="btn-gemini-shimmer h-6 px-2.5 text-[10px]"
                     >
-                      Confirmar
+                      Si
                     </button>
                     <button
                       type="button"
@@ -1128,55 +1129,94 @@ export function RecipePanel({
                   return (
                     <div
                       key={b.id}
-                      className="glass-card flex items-center justify-between gap-2 rounded-2xl px-3 py-2.5"
+                      className="glass-card space-y-2 rounded-2xl px-3 py-2.5"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="truncate font-display text-xs font-semibold"
+                              style={{ color: "var(--text-strong)" }}
+                            >
+                              {b.name}
+                            </span>
+                            <span
+                              className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold uppercase"
+                              style={{
+                                background: isActive
+                                  ? "var(--accent-cyan-soft-bg)"
+                                  : "var(--glass-track-bg)",
+                                color: isActive ? "var(--accent-cyan)" : "var(--text-secondary)",
+                              }}
+                            >
+                              {b.status}
+                            </span>
+                          </div>
+                          <div
+                            className="mt-0.5 truncate font-mono-tabular text-[10px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {b.id} · ${b.actual_usd.toFixed(4)} USD · {b.songs.length} pista(s)
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={deletingBatchId === b.id}
+                          title="Cancelar y eliminar lote de la cola SQLite (videos intactos en disco)"
+                          onClick={() =>
+                            setConfirmDeleteBatchId((prev) => (prev === b.id ? null : b.id))
+                          }
+                          className="btn-expressive h-7 shrink-0 px-2.5 text-[10px]"
+                        >
+                          {deletingBatchId === b.id
+                            ? "..."
+                            : isActive
+                            ? "Cancelar y eliminar"
+                            : "Quitar / Cancelar"}
+                        </button>
+                      </div>
+
+                      {confirmDeleteBatchId === b.id && (
+                        <div
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-2.5 py-1.5"
+                          style={{
+                            background: "var(--accent-indigo-soft-bg)",
+                            border: "1px solid var(--border-accent)",
+                          }}
+                        >
                           <span
-                            className="truncate font-display text-xs font-semibold"
+                            className="text-[10px] font-medium"
                             style={{ color: "var(--text-strong)" }}
                           >
-                            {b.name}
+                            ¿Eliminar este lote de la cola?
                           </span>
-                          <span
-                            className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold uppercase"
-                            style={{
-                              background: isActive
-                                ? "var(--accent-cyan-soft-bg)"
-                                : "var(--glass-track-bg)",
-                              color: isActive ? "var(--accent-cyan)" : "var(--text-secondary)",
-                            }}
-                          >
-                            {b.status}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={deletingBatchId === b.id}
+                              onClick={async () => {
+                                setDeletingBatchId(b.id);
+                                try {
+                                  await onDeleteBatch(b.id, true);
+                                } finally {
+                                  setDeletingBatchId(null);
+                                  setConfirmDeleteBatchId(null);
+                                }
+                              }}
+                              className="btn-gemini-shimmer h-6 px-2.5 text-[10px]"
+                            >
+                              Si
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteBatchId(null)}
+                              className="btn-expressive h-6 px-2 text-[10px]"
+                            >
+                              No
+                            </button>
+                          </div>
                         </div>
-                        <div
-                          className="mt-0.5 truncate font-mono-tabular text-[10px]"
-                          style={{ color: "var(--text-muted)" }}
-                        >
-                          {b.id} · ${b.actual_usd.toFixed(4)} USD · {b.songs.length} pista(s)
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={isActive || deletingBatchId === b.id}
-                        title={
-                          isActive
-                            ? "Lote activo: usa Kill-Switch antes de eliminar"
-                            : "Eliminar lote del historial SQLite"
-                        }
-                        onClick={async () => {
-                          setDeletingBatchId(b.id);
-                          try {
-                            await onDeleteBatch(b.id);
-                          } finally {
-                            setDeletingBatchId(null);
-                          }
-                        }}
-                        className="btn-expressive h-7 shrink-0 px-2.5 text-[10px]"
-                      >
-                        {deletingBatchId === b.id ? "..." : "Eliminar lote"}
-                      </button>
+                      )}
                     </div>
                   );
                 })}

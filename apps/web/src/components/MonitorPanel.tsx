@@ -10,11 +10,12 @@ interface MonitorPanelProps {
   slots: GpuSlotSnapshot[];
   batches: BatchDetail[];
   logs: LogEntry[];
+  liveContainers: number | null;
   killSwitchFrozen: boolean;
   onResumeBatch: (batchId: string) => Promise<void>;
   onRetryBatch: (batchId: string) => Promise<void>;
-  onDeleteBatch: (batchId: string) => Promise<void>;
-  onClearBatchHistory: () => Promise<void>;
+  onDeleteBatch: (batchId: string, force?: boolean) => Promise<void>;
+  onClearStuckBatches: () => Promise<void>;
   onClearLogs: () => Promise<void>;
   onClearViewerCache: () => Promise<void>;
   onRefreshCloudStatus: () => Promise<void>;
@@ -40,11 +41,12 @@ export function MonitorPanel({
   slots,
   batches,
   logs,
+  liveContainers,
   killSwitchFrozen,
   onResumeBatch,
   onRetryBatch,
   onDeleteBatch,
-  onClearBatchHistory,
+  onClearStuckBatches,
   onClearLogs,
   onClearViewerCache,
   onRefreshCloudStatus,
@@ -53,17 +55,27 @@ export function MonitorPanel({
 }: MonitorPanelProps) {
   const [activeTag, setActiveTag] = useState<LogTag>("TODOS");
   const [resumingId, setResumingId] = useState<string | null>(null);
+  const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
   const [opBusy, setOpBusy] = useState<string | null>(null);
   const [confirmClearFinished, setConfirmClearFinished] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const consoleEndRef = useRef<HTMLDivElement | null>(null);
 
+  // Only count slots that have a real remote modal_call_id (never local SUBIENDO_VOLUME)
   const activeSlotsCount = slots.filter(
-    (s) => s.status === "running" || s.status === "sealing"
+    (s) => (s.status === "running" || s.status === "sealing") && Boolean(s.modal_call_id)
   ).length;
+  const uploadingLocal = slots.some((s) => s.status === "uploading");
   const activeBatch = batches[0] ?? null;
-  const hasActiveBatch = batches.some((b) => ["running", "queued", "resuming"].includes(b.status.toLowerCase()));
-  const isRunning = activeSlotsCount > 0 || activeBatch?.status === "running";
+  const hasZeroLiveContainers = liveContainers === null || liveContainers === 0;
+  const hasClearableBatches = batches.some((b) => {
+    const st = b.status.toLowerCase();
+    const isInactive = !["running", "queued", "resuming"].includes(st);
+    const isStuckLocal = ["running", "queued", "resuming"].includes(st) && hasZeroLiveContainers;
+    return isInactive || isStuckLocal;
+  });
+  const isRunning = activeSlotsCount > 0 || uploadingLocal || activeBatch?.status === "running";
 
   // 1-second live chronometer tick while jobs are running
   useEffect(() => {
@@ -332,13 +344,12 @@ export function MonitorPanel({
           {!confirmClearFinished ? (
             <button
               type="button"
-              disabled={
-                opBusy !== null || hasActiveBatch || batches.length === 0
-              }
+              disabled={opBusy !== null || !hasClearableBatches}
               onClick={() => setConfirmClearFinished(true)}
               className="btn-expressive h-8 px-3 text-xs"
+              title="Limpia lotes inactivos y colgados sin contenedores vivos en Modal"
             >
-              Limpiar lotes terminados
+              Limpiar cola / inactivos
             </button>
           ) : (
             <div
@@ -349,30 +360,30 @@ export function MonitorPanel({
               }}
             >
               <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
-                Purgar historial?
+                ¿Limpiar cola e inactivos?
               </span>
               <button
                 type="button"
-                disabled={opBusy !== null || hasActiveBatch}
+                disabled={opBusy !== null}
                 onClick={async () => {
                   setConfirmClearFinished(false);
                   setOpBusy("batches");
                   try {
-                    await onClearBatchHistory();
+                    await onClearStuckBatches();
                   } finally {
                     setOpBusy(null);
                   }
                 }}
                 className="btn-gemini-shimmer h-6 px-2.5 text-[10px]"
               >
-                Confirmar
+                Si
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmClearFinished(false)}
                 className="btn-expressive h-6 px-2 text-[10px]"
               >
-                Cancelar
+                No
               </button>
             </div>
           )}
@@ -395,35 +406,55 @@ export function MonitorPanel({
 
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5 xl:grid-cols-10">
           {slots.map((slot) => {
-            const busy = slot.status === "running" || slot.status === "sealing";
+            const isRemoteGpu =
+              (slot.status === "running" || slot.status === "sealing") &&
+              Boolean(slot.modal_call_id);
+            const isLocalUpload = slot.status === "uploading";
             return (
               <div
                 key={slot.slot_index}
                 className={`rounded-2xl p-3 font-mono-tabular ${
-                  busy ? "glass-card-active" : "glass-card"
+                  isRemoteGpu || isLocalUpload ? "glass-card-active" : "glass-card"
                 }`}
               >
                 <div className="flex items-center justify-between">
                   <span
                     className="text-xs font-bold"
-                    style={{ color: busy ? "var(--accent-blue)" : "var(--text-strong)" }}
+                    style={{
+                      color: isRemoteGpu
+                        ? "var(--accent-blue)"
+                        : isLocalUpload
+                        ? "var(--accent-indigo)"
+                        : "var(--text-strong)",
+                    }}
                   >
                     S{String(slot.slot_index).padStart(2, "0")}
                   </span>
-                  <span className={busy ? "pulse-dot" : "pulse-dot-idle"} />
+                  <span className={isRemoteGpu ? "pulse-dot" : "pulse-dot-idle"} />
                 </div>
                 <div
                   className="mt-1.5 truncate text-[10px] font-medium"
-                  style={{ color: busy ? "var(--accent-cyan)" : "var(--text-secondary)" }}
+                  style={{
+                    color: isRemoteGpu
+                      ? "var(--accent-cyan)"
+                      : isLocalUpload
+                      ? "var(--accent-indigo)"
+                      : "var(--text-secondary)",
+                  }}
+                  title={isLocalUpload ? "SUBIENDO VOLUME (LOCAL) · 0 GPUs Modal" : undefined}
                 >
-                  {busy
+                  {isLocalUpload
+                    ? "SUBIENDO VOLUME (LOCAL)"
+                    : isRemoteGpu
                     ? phaseDisplay(slot.phase || (slot.slot_index === 10 ? "SEAL" : "VSR 3B"))
                     : slot.slot_index === 10
                     ? "Hot Seal"
                     : "VSR 3B"}
                 </div>
                 <div className="mt-0.5 truncate text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  {busy
+                  {isLocalUpload
+                    ? `${formatChrono(slot.elapsed_sec || 0)} · local`
+                    : isRemoteGpu
                     ? `${formatChrono(slot.elapsed_sec || 0)} · s${slot.segment_index ?? 0}`
                     : slot.status}
                 </div>
@@ -527,21 +558,62 @@ export function MonitorPanel({
                             ? "Reintentar"
                             : "Reanudar"}
                         </button>
-                        {!["running", "queued", "resuming"].includes(
-                          batch.status.toLowerCase()
-                        ) && (
-                          <button
-                            type="button"
-                            disabled={resumingId === batch.id}
-                            onClick={() => void onDeleteBatch(batch.id)}
-                            className="btn-expressive h-7 px-2 text-[11px]"
-                            title="Eliminar lote del historial SQLite"
-                          >
-                            Eliminar
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          disabled={deletingBatchId === batch.id}
+                          onClick={() =>
+                            setConfirmDeleteBatchId((prev) =>
+                              prev === batch.id ? null : batch.id
+                            )
+                          }
+                          className="btn-expressive h-7 px-2.5 text-[11px]"
+                          title="Cancelar y eliminar lote de la cola SQLite (archivos en disco intactos)"
+                        >
+                          {["running", "queued", "resuming"].includes(batch.status.toLowerCase())
+                            ? "Cancelar y eliminar"
+                            : "Quitar / Cancelar"}
+                        </button>
                       </div>
                     </div>
+
+                    {confirmDeleteBatchId === batch.id && (
+                      <div
+                        className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2"
+                        style={{
+                          background: "var(--accent-indigo-soft-bg)",
+                          border: "1px solid var(--border-accent)",
+                        }}
+                      >
+                        <span className="text-[11px] font-medium" style={{ color: "var(--text-strong)" }}>
+                          ¿Eliminar este lote de la cola?
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={deletingBatchId === batch.id}
+                            onClick={async () => {
+                              setDeletingBatchId(batch.id);
+                              try {
+                                await onDeleteBatch(batch.id, true);
+                              } finally {
+                                setDeletingBatchId(null);
+                                setConfirmDeleteBatchId(null);
+                              }
+                            }}
+                            className="btn-gemini-shimmer h-6 px-3 text-[10px]"
+                          >
+                            {deletingBatchId === batch.id ? "..." : "Si"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteBatchId(null)}
+                            className="btn-expressive h-6 px-2.5 text-[10px]"
+                          >
+                            No
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {batchFailed && batch.error_message && (
                       <div

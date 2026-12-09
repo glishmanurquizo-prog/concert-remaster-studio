@@ -707,8 +707,55 @@ class StudioDatabase:
             conn.execute("DELETE FROM batches")
             return {"deleted_assets": cur.rowcount}
 
-    def delete_batch_safe(self, batch_id: str) -> tuple[bool, str | None]:
-        """Delete a non-active batch (and cascade songs/segments). Blocks active batches."""
+    def cancel_batch_records(self, batch_id: str) -> tuple[bool, list[str]]:
+        """Mark a batch, its active songs, and active segments as canceled; return live call IDs."""
+        now = utc_now_iso()
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT id, status FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone()
+            if row is None:
+                return False, []
+            call_rows = conn.execute(
+                """
+                SELECT DISTINCT modal_call_id
+                FROM segments
+                WHERE batch_id = ?
+                  AND modal_call_id IS NOT NULL
+                  AND status IN ('queued', 'running', 'cancel_pending')
+                """,
+                (batch_id,),
+            ).fetchall()
+            call_ids = [str(r["modal_call_id"]) for r in call_rows if r["modal_call_id"]]
+            conn.execute(
+                """
+                UPDATE segments
+                SET status = 'cancelled', finished_at = COALESCE(finished_at, ?),
+                    error_message = COALESCE(error_message, 'Cancelado por el operador.')
+                WHERE batch_id = ? AND status IN ('queued', 'running', 'cancel_pending')
+                """,
+                (now, batch_id),
+            )
+            conn.execute(
+                """
+                UPDATE songs
+                SET status = 'canceled', updated_at = ?
+                WHERE batch_id = ? AND status IN ('queued', 'running', 'resuming')
+                """,
+                (now, batch_id),
+            )
+            conn.execute(
+                """
+                UPDATE batches
+                SET status = 'canceled', updated_at = ?
+                WHERE id = ? AND status IN ('queued', 'running', 'resuming', 'frozen')
+                """,
+                (now, batch_id),
+            )
+            return True, call_ids
+
+    def delete_batch_safe(self, batch_id: str, *, force: bool = False) -> tuple[bool, str | None]:
+        """Delete a batch (cascading songs/segments). Blocks active batches unless ``force=True``."""
         with self.write_tx() as conn:
             row = conn.execute(
                 "SELECT id, status FROM batches WHERE id = ?", (batch_id,)
@@ -716,7 +763,7 @@ class StudioDatabase:
             if row is None:
                 return False, None
             status = str(row["status"]).lower()
-            if status in self.ACTIVE_BATCH_STATUSES:
+            if not force and status in self.ACTIVE_BATCH_STATUSES:
                 return (
                     False,
                     f"No se puede eliminar el lote activo {batch_id} (estado: {row['status']}).",

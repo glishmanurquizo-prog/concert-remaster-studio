@@ -148,11 +148,11 @@ class FrameExtractor:
         self.prefetch_radius = max(0, int(prefetch_radius))
         self._lock = threading.Lock()
         self._cache_generation = 0
-        self._cache: OrderedDict[tuple[str, int, int, int, float, str], bytes] = OrderedDict()
-        self._rgb_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str], torch.Tensor] = OrderedDict()
-        self._rgb_fast_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str], torch.Tensor] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, int, int, int, float, str, bool], bytes] = OrderedDict()
+        self._rgb_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str, bool], torch.Tensor] = OrderedDict()
+        self._rgb_fast_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str, bool], torch.Tensor] = OrderedDict()
         self._meta_cache: OrderedDict[tuple[str, int, int], SourceColorMeta] = OrderedDict()
-        self._inflight: set[tuple[str, int, int, int, float, str]] = set()
+        self._inflight: set[tuple[str, int, int, int, float, str, bool]] = set()
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(prefetch_workers)),
             thread_name_prefix="qa-frame-prefetch",
@@ -179,6 +179,17 @@ class FrameExtractor:
                 self._meta_cache.popitem(last=False)
         return meta
 
+    @staticmethod
+    def _frame_seek(
+        frame_index: int, start_sec: float, fps: Fraction, *, index_from_start: bool,
+    ) -> tuple[float, str]:
+        if index_from_start:
+            return start_sec, (
+                f"fps={fps.numerator}/{fps.denominator},tpad=stop=129:stop_mode=clone,"
+                f"select=eq(n\\,{frame_index}),"
+            )
+        return max(0.0, start_sec + frame_index / float(fps)), ""
+
     def _decode_single_webp(
         self,
         video_path: Path,
@@ -189,9 +200,12 @@ class FrameExtractor:
         target_h: int,
         start_sec: float,
         fps: Fraction,
+        index_from_start: bool = False,
     ) -> bytes:
         fps_f = float(fps) if float(fps) > 0 else 29.97
-        target_ts = max(0.0, float(start_sec) + (int(frame_index) / fps_f))
+        target_ts, selector = self._frame_seek(
+            frame_index, start_sec, fps, index_from_start=index_from_start,
+        )
         vf = build_zscale_rgb_filter(meta, target_w=target_w, target_h=target_h)
 
         def _run_ffmpeg(ts: float) -> bytes:
@@ -205,7 +219,7 @@ class FrameExtractor:
                     "-frames:v",
                     "1",
                     "-vf",
-                    vf,
+                    selector + vf,
                     "-c:v",
                     "libwebp",
                     "-lossless",
@@ -226,7 +240,7 @@ class FrameExtractor:
             return proc.stdout
 
         data = _run_ffmpeg(target_ts)
-        if not data and target_ts > 0.0:
+        if not data and target_ts > 0.0 and not index_from_start:
             # Handle end-of-stream rounding by backing up half a frame duration
             fallback_ts = max(0.0, target_ts - (0.6 / fps_f))
             data = _run_ffmpeg(fallback_ts)
@@ -243,6 +257,7 @@ class FrameExtractor:
         target_h: int = 1200,
         start_sec: float = 0.0,
         fps: Fraction | None = None,
+        index_from_start: bool = False,
         trigger_prefetch: bool = True,
         max_frame_count: int | None = None,
     ) -> bytes:
@@ -255,7 +270,7 @@ class FrameExtractor:
         eff_fps = fps or meta.fps
         fps_key = f"{eff_fps.numerator}/{eff_fps.denominator}"
         norm_start = round(max(0.0, float(start_sec)), 6)
-        cache_key = (str(path), int(frame_index), int(target_w), int(target_h), norm_start, fps_key)
+        cache_key = (str(path), int(frame_index), int(target_w), int(target_h), norm_start, fps_key, index_from_start)
 
         with self._lock:
             generation = self._cache_generation
@@ -272,6 +287,7 @@ class FrameExtractor:
                     target_h=target_h,
                     start_sec=norm_start,
                     fps=eff_fps,
+                    index_from_start=index_from_start,
                     max_frame_count=max_frame_count or meta.total_frames or None,
                 )
             return cached
@@ -284,6 +300,7 @@ class FrameExtractor:
             target_h=target_h,
             start_sec=norm_start,
             fps=eff_fps,
+            index_from_start=index_from_start,
         )
 
         with self._lock:
@@ -302,6 +319,7 @@ class FrameExtractor:
                 target_h=target_h,
                 start_sec=norm_start,
                 fps=eff_fps,
+                index_from_start=index_from_start,
                 max_frame_count=max_frame_count or meta.total_frames or None,
             )
         return webp_bytes
@@ -315,6 +333,7 @@ class FrameExtractor:
         target_h: int = 1200,
         start_sec: float = 0.0,
         fps: Fraction | None = None,
+        index_from_start: bool = False,
         radius: int | None = None,
         max_frame_count: int | None = None,
     ) -> int:
@@ -342,7 +361,7 @@ class FrameExtractor:
         )
         scheduled = 0
         for f_idx in offsets:
-            key = (str(path), int(f_idx), int(target_w), int(target_h), norm_start, fps_key)
+            key = (str(path), int(f_idx), int(target_w), int(target_h), norm_start, fps_key, index_from_start)
             with self._lock:
                 if key in self._cache or key in self._inflight:
                     continue
@@ -350,7 +369,7 @@ class FrameExtractor:
                 generation = self._cache_generation
 
             def _worker(
-                _key: tuple[str, int, int, int, float, str] = key,
+                _key: tuple[str, int, int, int, float, str, bool] = key,
                 _idx: int = f_idx,
                 _generation: int = generation,
             ) -> None:
@@ -363,6 +382,7 @@ class FrameExtractor:
                         target_h=target_h,
                         start_sec=norm_start,
                         fps=eff_fps,
+                        index_from_start=index_from_start,
                     )
                     with self._lock:
                         if _generation != self._cache_generation:
@@ -396,10 +416,13 @@ class FrameExtractor:
         target_h: int,
         start_sec: float,
         fps: Fraction,
+        index_from_start: bool = False,
     ) -> torch.Tensor:
         """Decode exact frame with explicit ``zscale`` into FP32 ``(3, H, W)`` in ``[0, 1]``."""
         fps_f = float(fps) if float(fps) > 0 else 29.97
-        target_ts = max(0.0, float(start_sec) + (int(frame_index) / fps_f))
+        target_ts, selector = self._frame_seek(
+            frame_index, start_sec, fps, index_from_start=index_from_start,
+        )
         vf_rgb24 = build_zscale_rgb_filter(meta, target_w=target_w, target_h=target_h)
         # Upgrade terminal format to rgb48le so 10-bit masters retain full precision in RAM
         vf_rgb48 = vf_rgb24.replace("format=rgb24", "format=rgb48le")
@@ -416,7 +439,7 @@ class FrameExtractor:
                     "-frames:v",
                     "1",
                     "-vf",
-                    vf_rgb48,
+                    selector + vf_rgb48,
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
@@ -433,7 +456,7 @@ class FrameExtractor:
             return proc.stdout
 
         raw = _run_ffmpeg(target_ts)
-        if len(raw) != expected_bytes and target_ts > 0.0:
+        if len(raw) != expected_bytes and target_ts > 0.0 and not index_from_start:
             fallback_ts = max(0.0, target_ts - (0.6 / fps_f))
             raw = _run_ffmpeg(fallback_ts)
         if len(raw) != expected_bytes:
@@ -471,6 +494,7 @@ class FrameExtractor:
         target_h: int = 1200,
         start_sec: float = 0.0,
         fps: Fraction | None = None,
+        index_from_start: bool = False,
         quality: str = "full",
         max_fast_width: int = 900,
     ) -> torch.Tensor:
@@ -500,7 +524,7 @@ class FrameExtractor:
         stat = path.stat()
         key = (
             str(path), stat.st_mtime_ns, stat.st_size, frame_index,
-            width, height, norm_start, fps_key,
+            width, height, norm_start, fps_key, index_from_start,
         )
         with self._lock:
             generation = self._cache_generation
@@ -517,6 +541,7 @@ class FrameExtractor:
             target_h=height,
             start_sec=norm_start,
             fps=eff_fps,
+            index_from_start=index_from_start,
         )
         with self._lock:
             if generation != self._cache_generation:

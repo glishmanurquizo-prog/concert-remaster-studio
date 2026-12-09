@@ -2,12 +2,14 @@ import { useEffect, useState } from "react";
 import { ApiError } from "../lib/api";
 import type {
   BatchEstimateResponse,
+  MediaAsset,
   PresetRecord,
   TemporalPolicy,
 } from "../types/studio";
 
 interface RecipePanelProps {
   presets: PresetRecord[];
+  assets: MediaAsset[];
   selectedAssetIds: string[];
   killSwitchFrozen: boolean;
   onEstimate: (payload: {
@@ -27,14 +29,23 @@ interface RecipePanelProps {
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
   }) => Promise<void>;
+  onGoToLibrary: () => void;
 }
+
+const TEMPORAL_OPTIONS: { value: TemporalPolicy; label: string; hint: string }[] = [
+  { value: "29.97p", label: "29.97p", hint: "Estandar 1.0x" },
+  { value: "23.976p", label: "23.976p IVTC", hint: "-20% USD" },
+  { value: "59.94p_hero_2x", label: "59.94p Hero", hint: "Nativo 2x" },
+];
 
 export function RecipePanel({
   presets,
+  assets,
   selectedAssetIds,
   killSwitchFrozen,
   onEstimate,
   onLaunchBatch,
+  onGoToLibrary,
 }: RecipePanelProps) {
   const [presetId, setPresetId] = useState("archival-45m-oklab-10bit");
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
@@ -42,13 +53,13 @@ export function RecipePanel({
   const [enableRife, setEnableRife] = useState(false);
   const [maxUsdCap, setMaxUsdCap] = useState(10.0);
   const [dispatchCloud, setDispatchCloud] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const [estimate, setEstimate] = useState<BatchEstimateResponse | null>(null);
   const [estError, setEstError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
-  // Mandatory 409 Conflict budget override modal state
   const [overrideModal, setOverrideModal] = useState<{
     reasons: string[];
     requiresAck: boolean;
@@ -56,6 +67,10 @@ export function RecipePanel({
 
   const selectedPreset = presets.find((p) => p.id === presetId);
   const isCanary = selectedPreset?.config?.mode === "canary_129f";
+  const selectedAssets = assets.filter((a) => selectedAssetIds.includes(a.id));
+  const totalSegments = isCanary
+    ? 1
+    : selectedAssets.reduce((sum, a) => sum + Math.max(1, a.segment_count_600f), 0);
 
   useEffect(() => {
     if (isCanary) {
@@ -63,7 +78,7 @@ export function RecipePanel({
     } else if (maxUsdCap === 0.4) {
       setMaxUsdCap(10.0);
     }
-  }, [isCanary]);
+  }, [isCanary, maxUsdCap]);
 
   useEffect(() => {
     let active = true;
@@ -87,7 +102,7 @@ export function RecipePanel({
       })
       .catch((err) => {
         if (!active) return;
-        setEstError(err instanceof Error ? err.message : "Error de calculo FinOps");
+        setEstError(err instanceof Error ? err.message : "Error en pre-calculo FinOps");
       });
 
     return () => {
@@ -124,7 +139,7 @@ export function RecipePanel({
           setLaunchError(err.message);
         }
       } else {
-        setLaunchError(err instanceof Error ? err.message : "Error iniciando lote");
+        setLaunchError(err instanceof Error ? err.message : "No se pudo iniciar la masterizacion");
       }
     } finally {
       setLaunching(false);
@@ -132,241 +147,533 @@ export function RecipePanel({
   };
 
   return (
-    <section className="rounded-md border border-slate-800 bg-[#10141c]">
-      <div className="border-b border-slate-800 px-4 py-3">
-        <h2 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-          Panel 2 — Receta de Masterizacion y Pre-Calculadora FinOps
-        </h2>
-        <p className="text-[11px] text-slate-400">
-          Tarifa local verificada RTX-PRO-6000 ($0.000942/s) con guarda obligatoria 1.15x.
-        </p>
-      </div>
-
-      <div className="grid gap-4 p-4 lg:grid-cols-12">
-        {/* Recipe controls */}
-        <div className="space-y-3 lg:col-span-7">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
-                Nombre del Lote
-              </label>
-              <input
-                type="text"
-                value={batchName}
-                onChange={(e) => setBatchName(e.target.value)}
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
-                Preset de Estudio
-              </label>
-              <select
-                value={presetId}
-                onChange={(e) => setPresetId(e.target.value)}
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
-              >
-                {presets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {selectedPreset && (
-            <p className="rounded border border-slate-800/80 bg-[#0b0e14] px-3 py-2 text-[11px] text-slate-400">
-              {selectedPreset.description}
-            </p>
-          )}
-
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
-                Politica Temporal
-              </label>
-              <select
-                value={temporalPolicy}
-                disabled={isCanary}
-                onChange={(e) => setTemporalPolicy(e.target.value as TemporalPolicy)}
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 text-xs text-slate-100 disabled:opacity-50"
-              >
-                <option value="29.97p">29.97p Estandar (1.0x)</option>
-                <option value="23.976p">23.976p IVTC (-20% USD)</option>
-                <option value="59.94p_hero_2x">59.94p Hero 2x (Nativo)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
-                Tope Lote (max_usd_cap)
-              </label>
-              <input
-                type="number"
-                step="0.10"
-                min="0.05"
-                value={maxUsdCap}
-                onChange={(e) => setMaxUsdCap(Number(e.target.value) || 0.05)}
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 font-mono-tabular text-xs text-slate-100"
-              />
-            </div>
-
-            <div className="flex flex-col justify-end gap-1.5">
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={enableRife}
-                  disabled={isCanary || temporalPolicy === "59.94p_hero_2x"}
-                  onChange={(e) => setEnableRife(e.target.checked)}
-                  className="accent-amber-500"
-                />
-                RIFE v4.25 TRT (59.94p)
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={dispatchCloud}
-                  onChange={(e) => setDispatchCloud(e.target.checked)}
-                  className="accent-amber-500"
-                />
-                Despachar Function.spawn() Modal
-              </label>
-            </div>
-          </div>
+    <div className="section-enter space-y-5">
+      {/* Section Header */}
+      <div className="exec-stagger-1 flex flex-wrap items-end justify-between gap-3 px-1">
+        <div>
+          <h1
+            className="font-display text-2xl font-bold tracking-tight"
+            style={{ color: "var(--text-strong)" }}
+          >
+            Receta de Masterizacion
+          </h1>
+          <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+            Configura el motor SeedVR2 10-bit Oklab y revisa la proyeccion FinOps antes de lanzar.
+          </p>
         </div>
 
-        {/* Live Pre-Calculator Box */}
-        <div className="flex flex-col justify-between rounded border border-slate-800 bg-[#0b0f16] p-3.5 lg:col-span-5">
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Proyeccion FinOps en Tiempo Real
-              </span>
-              <span className="font-mono-tabular text-[11px] text-slate-500">
-                {isCanary ? "Canario 129f" : `${selectedAssetIds.length} seleccionados`}
+        <button
+          type="button"
+          onClick={onGoToLibrary}
+          className="btn-expressive h-9 px-3.5 text-xs"
+        >
+          {selectedAssetIds.length > 0
+            ? `${selectedAssetIds.length} seleccionados · Cambiar`
+            : "Elegir canciones en Biblioteca"}
+        </button>
+      </div>
+
+      {/* 2-Column 7 / 5 Layout */}
+      <div className="grid items-start gap-5 lg:grid-cols-12">
+        {/* Left Column (7/12): Preset Cards, Temporal Segmented Tabs, RIFE Switch, Advanced Accordion */}
+        <div className="exec-stagger-2 space-y-5 lg:col-span-7">
+          {/* Selectable Preset Cards */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="mb-3 flex items-center justify-between">
+              <h2
+                className="font-display text-sm font-semibold"
+                style={{ color: "var(--text-strong)" }}
+              >
+                Perfil de Procesamiento
+              </h2>
+              <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Blackwell sm_120
               </span>
             </div>
 
-            {estError && (
-              <div className="rounded border border-rose-800 bg-rose-950/60 p-2 text-xs text-rose-200">
-                {estError}
+            <div className="grid gap-3 sm:grid-cols-2">
+              {presets.map((preset) => {
+                const active = preset.id === presetId;
+                const modeLabel =
+                  preset.config?.mode === "canary_129f" ? "129f · 360s" : "45M · 10-bit";
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setPresetId(preset.id)}
+                    className={`cursor-pointer rounded-2xl p-4 text-left ${
+                      active ? "glass-card-active" : "glass-card"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span
+                        className="font-display text-sm font-semibold"
+                        style={{ color: "var(--text-strong)" }}
+                      >
+                        {preset.name}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[10px] font-medium"
+                        style={{
+                          background: active
+                            ? "var(--accent-soft-bg)"
+                            : "var(--glass-track-bg)",
+                          color: active ? "var(--accent-blue)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {modeLabel}
+                      </span>
+                    </div>
+                    <p
+                      className="mt-2 line-clamp-3 text-xs leading-relaxed"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {preset.description}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Temporal Policy & RIFE Switch */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="space-y-5">
+              <div>
+                <div className="mb-2.5 flex items-center justify-between">
+                  <label
+                    className="font-display text-sm font-semibold"
+                    style={{ color: "var(--text-strong)" }}
+                  >
+                    Politica Temporal
+                  </label>
+                  <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    CFR racional exacto
+                  </span>
+                </div>
+
+                <div className="segmented-track grid w-full grid-cols-3">
+                  {TEMPORAL_OPTIONS.map((opt) => {
+                    const active = temporalPolicy === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={isCanary}
+                        onClick={() => setTemporalPolicy(opt.value)}
+                        className={`segmented-item flex flex-col items-center py-2 ${
+                          active ? "segmented-item-active" : ""
+                        }`}
+                      >
+                        <span className="font-display text-xs font-semibold">{opt.label}</span>
+                        <span
+                          className="font-mono-tabular text-[10px]"
+                          style={{
+                            color: active ? "var(--accent-cyan)" : "var(--text-muted)",
+                          }}
+                        >
+                          {opt.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            )}
 
-            {!estimate && !estError && (
-              <p className="py-4 text-xs text-slate-500">
-                Seleccione canciones en Panel 1 o elija el preset Canario 129f para proyectar USD y ETA.
-              </p>
-            )}
-
-            {estimate && (
-              <div className="space-y-1.5 font-mono-tabular text-xs">
-                <div className="flex justify-between text-slate-400">
-                  <span>Stage 1 + Stage 2 GPU/CPU</span>
-                  <span className="text-slate-200">
-                    $
-                    {(
-                      estimate.estimate.stage1_usd +
-                      estimate.estimate.stage2_gpu_usd +
-                      estimate.estimate.stage2_cpu_ram_usd
-                    ).toFixed(4)}
-                  </span>
-                </div>
-                <div className="flex justify-between text-slate-400">
-                  <span>RIFE VFI + Hot RTX Seal</span>
-                  <span className="text-slate-200">
-                    ${(estimate.estimate.vfi_usd + estimate.estimate.seal_usd).toFixed(4)}
-                  </span>
-                </div>
-                <div className="flex justify-between border-t border-slate-800 pt-1.5 text-slate-200">
-                  <span>Estimado Base</span>
-                  <span className="font-semibold">${estimate.estimate.estimated_usd.toFixed(4)} USD</span>
-                </div>
-                <div className="flex justify-between text-amber-300">
-                  <span>Con Margen Guarda (1.15x)</span>
-                  <span className="font-bold">${estimate.estimate.buffered_usd.toFixed(4)} USD</span>
-                </div>
-                <div className="flex justify-between text-slate-400">
-                  <span>ETA Estimada / Volumen v2</span>
-                  <span>
-                    {Math.round(estimate.eta_seconds)}s / {estimate.estimate.projected_volume_gib.toFixed(1)} GiB
-                  </span>
-                </div>
-                {!estimate.allowed && (
-                  <div className="mt-2 rounded border border-amber-700/80 bg-amber-950/50 p-2 font-sans text-[11px] text-amber-200">
-                    {estimate.reasons.join(" ")}
+              {/* RIFE 36x20 Switch */}
+              <div
+                className="flex items-center justify-between gap-4 rounded-2xl p-3.5"
+                style={{
+                  background: "var(--glass-card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div>
+                  <div
+                    className="font-display text-xs font-semibold"
+                    style={{ color: "var(--text-strong)" }}
+                  >
+                    Interpolacion RIFE v4.25 (59.94 fps)
                   </div>
-                )}
-              </div>
-            )}
-          </div>
+                  <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    TensorRT FP16 con detector anti-flash en GPU caliente (+$0.030/min).
+                  </p>
+                </div>
 
-          <div className="mt-3 space-y-2">
-            {launchError && (
-              <div className="rounded border border-rose-800 bg-rose-950/70 p-2 text-xs text-rose-200">
-                {launchError}
-              </div>
-            )}
-            <button
-              type="button"
-              disabled={
-                launching ||
-                killSwitchFrozen ||
-                (!isCanary && selectedAssetIds.length === 0)
-              }
-              onClick={() => submitBatch(false)}
-              className="w-full cursor-pointer rounded bg-amber-500 px-3 py-2 text-xs font-bold uppercase tracking-wider text-slate-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {killSwitchFrozen
-                ? "Cola Congelada por Kill-Switch"
-                : launching
-                ? "Validando y Creando Lote..."
-                : isCanary
-                ? "Lanzar Canario 129f"
-                : "Iniciar Lote de Masterizacion"}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Mandatory 409 Budget Override Confirmation Modal */}
-      {overrideModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-md rounded-md border border-amber-600/80 bg-[#121620] p-5 shadow-2xl">
-            <h3 className="text-sm font-bold uppercase tracking-wider text-amber-300">
-              Confirmacion Presupuestaria Obligatoria (409 Conflict)
-            </h3>
-            <div className="mt-3 space-y-2 text-xs text-slate-300">
-              {overrideModal.reasons.map((r, i) => (
-                <p key={i} className="rounded border border-amber-900/70 bg-amber-950/40 p-2">
-                  {r}
-                </p>
-              ))}
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setOverrideModal(null)}
-                className="cursor-pointer rounded border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
-              >
-                Cancelar
-              </button>
-              {overrideModal.requiresAck && (
                 <button
                   type="button"
-                  disabled={launching}
-                  onClick={() => submitBatch(true)}
-                  className="cursor-pointer rounded bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                  role="switch"
+                  aria-checked={enableRife}
+                  disabled={isCanary || temporalPolicy === "59.94p_hero_2x"}
+                  data-checked={enableRife ? "true" : "false"}
+                  onClick={() => setEnableRife((prev) => !prev)}
+                  className="studio-switch"
                 >
-                  Confirmar Override (budget_override_ack)
+                  <span className="studio-switch-thumb" />
                 </button>
+              </div>
+            </div>
+          </div>
+
+          {/* CSS Grid Accordion (0fr -> 1fr): Advanced & Safety Parameters */}
+          <div className="glass-panel rounded-3xl">
+            <button
+              type="button"
+              onClick={() => setAdvancedOpen((prev) => !prev)}
+              aria-expanded={advancedOpen}
+              className="flex w-full cursor-pointer items-center justify-between px-5 py-4 text-left"
+            >
+              <div>
+                <div
+                  className="font-display text-sm font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Parametros avanzados y seguridad
+                </div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
+                  Nombre de lote, tope presupuestario USD y despacho Modal Function.spawn().
+                </p>
+              </div>
+
+              <span
+                className="flex h-8 w-8 items-center justify-center rounded-xl transition-transform duration-300"
+                style={{
+                  background: "var(--glass-track-bg)",
+                  color: "var(--text-secondary)",
+                  transform: advancedOpen ? "rotate(180deg)" : "rotate(0deg)",
+                }}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
+            </button>
+
+            <div className="accordion-grid" data-open={advancedOpen ? "true" : "false"}>
+              <div className="accordion-inner">
+                <div
+                  className="space-y-4 border-t px-5 py-4"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <label
+                        className="mb-1.5 block text-[11px] font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        Nombre del lote
+                      </label>
+                      <input
+                        type="text"
+                        value={batchName}
+                        onChange={(e) => setBatchName(e.target.value)}
+                        className="studio-input text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        className="mb-1.5 block text-[11px] font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        Tope del lote (max_usd_cap)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.10"
+                        min="0.05"
+                        value={maxUsdCap}
+                        onChange={(e) => setMaxUsdCap(Number(e.target.value) || 0.05)}
+                        className="studio-input font-mono-tabular text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div
+                    className="flex items-center justify-between gap-4 rounded-2xl p-3.5"
+                    style={{
+                      background: "var(--glass-card-bg)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div>
+                      <div
+                        className="font-display text-xs font-semibold"
+                        style={{ color: "var(--text-strong)" }}
+                      >
+                        Despachar en Modal Cloud (Function.spawn)
+                      </div>
+                      <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        Sube el video real al Volume v2 y ejecuta en RTX-PRO-6000 persistiendo modal_call_id.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={dispatchCloud}
+                      data-checked={dispatchCloud ? "true" : "false"}
+                      onClick={() => setDispatchCloud((prev) => !prev)}
+                      className="studio-switch"
+                    >
+                      <span className="studio-switch-thumb" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Right Column (5/12): Sticky Highlighted Glass Card with Real-Time FinOps Projection */}
+        <div className="exec-stagger-3 lg:sticky lg:top-20 lg:col-span-5">
+          <div className="glass-panel rounded-3xl">
+            <div className="top-accent-bar" />
+            <div className="space-y-5 p-6">
+              <div className="flex items-center justify-between">
+                <span
+                  className="font-display text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--accent-blue)" }}
+                >
+                  Proyeccion FinOps
+                </span>
+                <span
+                  className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px]"
+                  style={{
+                    background: "var(--accent-soft-bg)",
+                    color: "var(--accent-blue)",
+                  }}
+                >
+                  {isCanary ? "Canario 129f" : `${selectedAssetIds.length} canciones`}
+                </span>
+              </div>
+
+              {estError && (
+                <div
+                  className="rounded-2xl p-3 text-xs"
+                  style={{
+                    background: "var(--accent-indigo-soft-bg)",
+                    border: "1px solid var(--border-accent)",
+                    color: "var(--text-strong)",
+                  }}
+                >
+                  {estError}
+                </div>
               )}
+
+              {!estimate && !estError ? (
+                <div className="py-6 text-center">
+                  <p
+                    className="font-display text-3xl font-bold tracking-tight"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    $0.0000
+                  </p>
+                  <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+                    Selecciona al menos una cancion en Biblioteca o elige Canario 129f para proyectar USD y ETA.
+                  </p>
+                </div>
+              ) : estimate ? (
+                <>
+                  {/* Hero Cost Readout */}
+                  <div>
+                    <div className="flex items-baseline gap-2">
+                      <span
+                        className="font-display font-mono-tabular text-4xl font-extrabold tracking-tight"
+                        style={{ color: "var(--text-strong)" }}
+                      >
+                        ${estimate.estimate.estimated_usd.toFixed(4)}
+                      </span>
+                      <span
+                        className="font-mono-tabular text-xs font-medium"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        USD est.
+                      </span>
+                    </div>
+                    <p
+                      className="mt-1 font-mono-tabular text-xs"
+                      style={{ color: "var(--accent-cyan)" }}
+                    >
+                      Guarda 1.15x: ${estimate.estimate.buffered_usd.toFixed(4)} USD · Tope $
+                      {estimate.max_usd_cap.toFixed(2)}
+                    </p>
+                  </div>
+
+                  {/* Clean Breakdown Grid */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {[
+                      {
+                        label: "Canciones",
+                        val: String(estimate.estimate.song_count),
+                      },
+                      {
+                        label: "Segmentos 600f",
+                        val: String(totalSegments),
+                      },
+                      {
+                        label: "ETA estimada",
+                        val: `${Math.round(estimate.eta_seconds)} s`,
+                      },
+                      {
+                        label: "Volumen v2",
+                        val: `${estimate.estimate.projected_volume_gib.toFixed(1)} GiB`,
+                      },
+                    ].map((stat) => (
+                      <div key={stat.label} className="glass-card rounded-2xl p-3">
+                        <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          {stat.label}
+                        </div>
+                        <div
+                          className="mt-1 font-mono-tabular text-sm font-semibold"
+                          style={{ color: "var(--text-strong)" }}
+                        >
+                          {stat.val}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div
+                    className="space-y-1.5 border-t pt-3 font-mono-tabular text-xs"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    <div className="flex justify-between">
+                      <span style={{ color: "var(--text-secondary)" }}>Stage 1 + Stage 2 GPU</span>
+                      <span style={{ color: "var(--text-strong)" }}>
+                        $
+                        {(
+                          estimate.estimate.stage1_usd +
+                          estimate.estimate.stage2_gpu_usd +
+                          estimate.estimate.stage2_cpu_ram_usd
+                        ).toFixed(4)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span style={{ color: "var(--text-secondary)" }}>RIFE VFI + Hot RTX Seal</span>
+                      <span style={{ color: "var(--text-strong)" }}>
+                        ${(estimate.estimate.vfi_usd + estimate.estimate.seal_usd).toFixed(4)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {!estimate.allowed && (
+                    <div
+                      className="rounded-2xl p-3 text-xs"
+                      style={{
+                        background: "var(--accent-indigo-soft-bg)",
+                        border: "1px solid var(--border-accent)",
+                        color: "var(--text-strong)",
+                      }}
+                    >
+                      {estimate.reasons.join(" ")}
+                    </div>
+                  )}
+                </>
+              ) : null}
+
+              {launchError && (
+                <div
+                  className="lock-shake rounded-2xl p-3 text-xs"
+                  style={{
+                    background: "var(--accent-indigo-soft-bg)",
+                    border: "1px solid var(--border-accent)",
+                    color: "var(--text-strong)",
+                  }}
+                >
+                  {launchError}
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={
+                  launching ||
+                  killSwitchFrozen ||
+                  (!isCanary && selectedAssetIds.length === 0)
+                }
+                onClick={() => submitBatch(false)}
+                className="btn-gemini-shimmer h-12 w-full text-sm"
+              >
+                {killSwitchFrozen
+                  ? "Cola congelada por Parada Cloud"
+                  : launching
+                  ? "Validando y preparando lote..."
+                  : isCanary
+                  ? "Iniciar Canario 129f"
+                  : "Iniciar Masterizacion"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Mandatory 409 Conflict Budget Override Modal */}
+      {overrideModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: "var(--modal-scrim)", backdropFilter: "blur(10px)" }}
+        >
+          <div className="glass-panel lock-shake w-full max-w-md rounded-3xl">
+            <div className="top-accent-bar-modal" />
+            <div className="p-6">
+              <div className="flex items-center justify-between gap-2">
+                <h3
+                  className="font-display text-base font-bold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Confirmacion Presupuestaria
+                </h3>
+                <span className="gemini-gradient-badge">409 GUARD</span>
+              </div>
+
+              <div className="mt-4 space-y-2 text-xs">
+                {overrideModal.reasons.map((r, i) => (
+                  <p
+                    key={i}
+                    className="rounded-2xl p-3"
+                    style={{
+                      background: "var(--glass-card-active-bg)",
+                      border: "1px solid var(--glass-card-active-border)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    {r}
+                  </p>
+                ))}
+              </div>
+
+              <div className="mt-5 flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setOverrideModal(null)}
+                  className="btn-expressive h-10 px-4 text-xs"
+                >
+                  Cancelar
+                </button>
+                {overrideModal.requiresAck && (
+                  <button
+                    type="button"
+                    disabled={launching}
+                    onClick={() => submitBatch(true)}
+                    className="btn-gemini-shimmer h-10 px-4 text-xs"
+                  >
+                    Confirmar Override
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
       )}
-    </section>
+    </div>
   );
 }

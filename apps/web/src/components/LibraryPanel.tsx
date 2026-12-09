@@ -10,6 +10,7 @@ interface LibraryPanelProps {
   onToggleSelect: (id: string) => void;
   onSelectAll: (ids: string[]) => void;
   onDeleteAsset: (id: string) => Promise<void>;
+  onContinueToMastering: () => void;
 }
 
 function formatDuration(sec: number): string {
@@ -19,14 +20,39 @@ function formatDuration(sec: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function trafficBadgeClass(light: TrafficLight): string {
+function formatFpsShort(num: number, den: number): string {
+  if (!den) return "29.97 fps";
+  return `${(num / den).toFixed(2)} fps`;
+}
+
+function trafficMeta(light: TrafficLight): {
+  label: string;
+  bg: string;
+  color: string;
+  border: string;
+} {
   switch (light) {
     case "VERDE":
-      return "border-emerald-700/80 bg-emerald-950/80 text-emerald-300";
+      return {
+        label: "LISTO",
+        bg: "var(--accent-cyan-soft-bg)",
+        color: "var(--accent-cyan)",
+        border: "var(--border-accent)",
+      };
     case "AMARILLO":
-      return "border-amber-700/80 bg-amber-950/80 text-amber-300";
+      return {
+        label: "PREMASTER",
+        bg: "var(--accent-indigo-soft-bg)",
+        color: "var(--accent-indigo)",
+        border: "var(--border-strong)",
+      };
     case "ROJO":
-      return "border-rose-700/80 bg-rose-950/80 text-rose-300";
+      return {
+        label: "REVISAR",
+        bg: "var(--glass-track-bg)",
+        color: "var(--text-secondary)",
+        border: "var(--border-strong)",
+      };
   }
 }
 
@@ -39,6 +65,7 @@ export function LibraryPanel({
   onToggleSelect,
   onSelectAll,
   onDeleteAsset,
+  onContinueToMastering,
 }: LibraryPanelProps) {
   const [manualPath, setManualPath] = useState("");
   const allSelected = assets.length > 0 && selectedIds.length === assets.length;
@@ -52,159 +79,295 @@ export function LibraryPanel({
   };
 
   return (
-    <section className="rounded-md border border-slate-800 bg-[#10141c]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
-        <div>
-          <h2 className="text-xs font-semibold tracking-wider text-slate-200 uppercase">
-            Panel 1 — Biblioteca e Ingesta Local (ffprobe)
-          </h2>
-          <p className="text-[11px] text-slate-400">
-            Lectura directa desde disco local sin transferencia HTTP; segmentacion 600f + 8f.
+    <div className="section-enter space-y-5 pb-20">
+      {/* Header + Native Picker Actions */}
+      <div className="glass-panel exec-stagger-1 rounded-3xl">
+        <div className="top-accent-bar" />
+        <div className="flex flex-wrap items-center justify-between gap-4 p-6">
+          <div>
+            <h1
+              className="font-display text-2xl font-bold tracking-tight"
+              style={{ color: "var(--text-strong)" }}
+            >
+              Biblioteca de Conciertos
+            </h1>
+            <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+              Ingesta directa desde disco local con analisis ffprobe y particionado exacto 600f + 8f.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onPickNative("files")}
+              className="btn-expressive h-10 px-4 text-xs"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="12" y1="18" x2="12" y2="12" />
+                <line x1="9" y1="15" x2="15" y2="15" />
+              </svg>
+              Agregar archivos
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onPickNative("folder")}
+              className="btn-expressive h-10 px-4 text-xs"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              Agregar carpeta
+            </button>
+          </div>
+        </div>
+
+        {/* Dashed Dropzone / Local Path Input */}
+        <div className="px-6 pb-6">
+          <form
+            onSubmit={handleManualSubmit}
+            className="studio-dropzone flex flex-wrap items-center gap-3 rounded-2xl p-3"
+          >
+            <div
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+              style={{
+                background: "var(--accent-soft-bg)",
+                color: "var(--accent-blue)",
+              }}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </div>
+
+            <input
+              type="text"
+              value={manualPath}
+              onChange={(e) => setManualPath(e.target.value)}
+              placeholder="Pegar ruta local de video o carpeta (ej. D:\Conciertos\DVD_01\track01.vob)..."
+              className="studio-input min-w-[240px] flex-1 font-mono-tabular text-xs"
+            />
+
+            <button
+              type="submit"
+              disabled={busy || !manualPath.trim()}
+              className="btn-expressive h-10 px-4 text-xs"
+            >
+              {busy ? "Analizando..." : "Escanear ruta"}
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {/* Asset List Header */}
+      <div className="exec-stagger-2 flex flex-wrap items-center justify-between gap-2 px-1">
+        <div className="flex items-center gap-3">
+          <span
+            className="font-display text-xs font-semibold uppercase tracking-wider"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            Activos registrados ({assets.length})
+          </span>
+          {assets.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                onSelectAll(allSelected ? [] : assets.map((a) => a.id))
+              }
+              className="text-xs font-medium transition hover:underline"
+              style={{ color: "var(--accent-blue)" }}
+            >
+              {allSelected ? "Deseleccionar todos" : "Seleccionar todos"}
+            </button>
+          )}
+        </div>
+        <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+          Sin transferencia HTTP · lectura local nativa
+        </span>
+      </div>
+
+      {/* Asset Cards */}
+      {assets.length === 0 ? (
+        <div className="glass-panel exec-stagger-3 rounded-3xl px-6 py-14 text-center">
+          <p className="font-display text-base font-semibold" style={{ color: "var(--text-strong)" }}>
+            Tu biblioteca esta vacia
+          </p>
+          <p className="mx-auto mt-1.5 max-w-md text-xs" style={{ color: "var(--text-secondary)" }}>
+            Agrega archivos o una carpeta desde Windows para inspeccionar resolucion, cadencia racional,
+            geometria SAR/DAR y calcular los segmentos de 600 cuadros.
           </p>
         </div>
+      ) : (
+        <div className="exec-stagger-3 grid gap-3">
+          {assets.map((asset) => {
+            const selected = selectedIds.includes(asset.id);
+            const meta = trafficMeta(asset.ai_traffic_light);
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onPickNative("files")}
-            className="cursor-pointer rounded border border-amber-600/70 bg-amber-600/15 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-600/25 disabled:opacity-50"
-          >
-            Seleccionar Archivos (Windows)
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onPickNative("folder")}
-            className="cursor-pointer rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800 disabled:opacity-50"
-          >
-            Seleccionar Carpeta
-          </button>
-        </div>
-      </div>
-
-      <form
-        onSubmit={handleManualSubmit}
-        className="flex flex-wrap items-center gap-2 border-b border-slate-800/70 bg-[#0d1118] px-4 py-2"
-      >
-        <input
-          type="text"
-          value={manualPath}
-          onChange={(e) => setManualPath(e.target.value)}
-          placeholder="Ruta local directa (ej. D:\Conciertos\DVD_01\track01.vob)..."
-          className="min-w-[260px] flex-1 rounded border border-slate-800 bg-[#090c11] px-2.5 py-1.5 font-mono-tabular text-xs text-slate-200 placeholder:text-slate-500 focus:border-amber-500/70 focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={busy || !manualPath.trim()}
-          className="cursor-pointer rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-40"
-        >
-          {busy ? "Analizando..." : "Escanear Ruta"}
-        </button>
-      </form>
-
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 bg-[#0d1118] text-[11px] uppercase text-slate-400">
-            <tr>
-              <th className="w-9 px-3 py-2">
-                <input
-                  type="checkbox"
-                  checked={allSelected}
-                  onChange={() =>
-                    onSelectAll(allSelected ? [] : assets.map((a) => a.id))
+            return (
+              <div
+                key={asset.id}
+                onClick={() => onToggleSelect(asset.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onToggleSelect(asset.id);
                   }
-                  aria-label="Seleccionar todos"
-                  className="accent-amber-500"
-                />
-              </th>
-              <th className="px-3 py-2">Archivo</th>
-              <th className="px-3 py-2">Resolucion</th>
-              <th className="px-3 py-2">FPS Racional</th>
-              <th className="px-3 py-2">SAR / DAR</th>
-              <th className="px-3 py-2">Duracion</th>
-              <th className="px-3 py-2">Seg. 600f</th>
-              <th className="px-3 py-2">Semaforo IA</th>
-              <th className="px-3 py-2 text-right">Accion</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/60">
-            {assets.length === 0 ? (
-              <tr>
-                <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
-                  Sin activos en biblioteca. Use el selector nativo de Windows o escanee una ruta local.
-                </td>
-              </tr>
-            ) : (
-              assets.map((asset) => {
-                const checked = selectedIds.includes(asset.id);
-                return (
-                  <tr
-                    key={asset.id}
-                    className={`transition ${
-                      checked ? "bg-amber-950/20" : "hover:bg-slate-900/50"
-                    }`}
+                }}
+                className={`cursor-pointer rounded-2xl p-4 ${
+                  selected ? "glass-card-active" : "glass-card"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  {/* Selection indicator + filename */}
+                  <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                    <div
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition"
+                      style={{
+                        borderColor: selected ? "var(--accent-blue)" : "var(--border-strong)",
+                        background: selected ? "var(--accent-blue)" : "transparent",
+                        color: "#ffffff",
+                      }}
+                    >
+                      {selected && (
+                        <svg
+                          viewBox="0 0 24 24"
+                          className="h-3.5 w-3.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className="font-display truncate text-sm font-semibold"
+                          style={{ color: "var(--text-strong)" }}
+                          title={asset.file_path}
+                        >
+                          {asset.filename}
+                        </span>
+                        <span
+                          title={asset.ai_notes}
+                          className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
+                          style={{
+                            background: meta.bg,
+                            color: meta.color,
+                            border: `1px solid ${meta.border}`,
+                          }}
+                        >
+                          {meta.label}
+                        </span>
+                      </div>
+
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono-tabular text-[11px]">
+                        {[
+                          `${asset.width}x${asset.height}`,
+                          formatFpsShort(asset.fps_num, asset.fps_den),
+                          `SAR ${asset.sar}`,
+                          formatDuration(asset.duration_s),
+                          `${asset.segment_count_600f} segs`,
+                        ].map((chip) => (
+                          <span
+                            key={chip}
+                            className="rounded-full px-2.5 py-0.5"
+                            style={{
+                              background: "var(--glass-track-bg)",
+                              color: "var(--text-secondary)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            {chip}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Secondary Remove Action */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onDeleteAsset(asset.id);
+                    }}
+                    className="btn-expressive h-8 px-3 text-[11px]"
                   >
-                    <td className="px-3 py-2">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => onToggleSelect(asset.id)}
-                        className="accent-amber-500"
-                      />
-                    </td>
-                    <td className="max-w-[260px] px-3 py-2">
-                      <div className="truncate font-medium text-slate-100" title={asset.file_path}>
-                        {asset.filename}
-                      </div>
-                      <div className="truncate font-mono-tabular text-[10px] text-slate-500">
-                        {asset.codec_name} / {asset.pix_fmt} / audio:{asset.audio_codec}
-                      </div>
-                    </td>
-                    <td className="px-3 py-2 font-mono-tabular text-slate-200">
-                      {asset.width}x{asset.height}
-                    </td>
-                    <td className="px-3 py-2 font-mono-tabular text-slate-200">
-                      {asset.fps_display}
-                    </td>
-                    <td className="px-3 py-2 font-mono-tabular text-slate-300">
-                      {asset.sar} / {asset.dar}
-                    </td>
-                    <td className="px-3 py-2 font-mono-tabular text-slate-200">
-                      {formatDuration(asset.duration_s)}
-                    </td>
-                    <td className="px-3 py-2 font-mono-tabular text-amber-300">
-                      {asset.segment_count_600f}
-                    </td>
-                    <td className="px-3 py-2">
-                      <span
-                        title={asset.ai_notes}
-                        className={`inline-block rounded border px-2 py-0.5 font-mono-tabular text-[10px] font-semibold ${trafficBadgeClass(
-                          asset.ai_traffic_light
-                        )}`}
-                      >
-                        {asset.ai_traffic_light}
-                      </span>
-                      <div className="mt-0.5 max-w-[240px] truncate text-[10px] text-slate-400" title={asset.ai_notes}>
-                        {asset.ai_notes}
-                      </div>
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onDeleteAsset(asset.id)}
-                        className="cursor-pointer rounded border border-slate-800 px-2 py-1 text-[11px] text-slate-400 transition hover:border-rose-700 hover:text-rose-300"
-                      >
-                        Quitar
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
-    </section>
+                    Quitar
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Floating Bottom Selection Action Bar */}
+      {selectedIds.length > 0 && (
+        <div className="fixed right-5 bottom-5 left-5 z-30 flex justify-center lg:left-[264px]">
+          <div
+            className="glass-nav flex w-full max-w-2xl flex-wrap items-center justify-between gap-3 rounded-3xl px-5 py-3"
+            style={{ boxShadow: "var(--rim-top), var(--shadow-float)" }}
+          >
+            <div className="flex items-center gap-3">
+              <span className="pulse-dot" />
+              <span className="text-xs font-medium" style={{ color: "var(--text-strong)" }}>
+                {selectedIds.length}{" "}
+                {selectedIds.length === 1 ? "cancion seleccionada" : "canciones seleccionadas"}
+              </span>
+              <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                Listas para receta y calculo FinOps
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={onContinueToMastering}
+              className="btn-gemini-shimmer h-10 px-5 text-xs"
+            >
+              <span>Continuar a Masterizacion</span>
+              <span aria-hidden="true">-&gt;</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

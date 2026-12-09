@@ -3,6 +3,8 @@ import { KillSwitchModal } from "./components/KillSwitchModal";
 import { LibraryPanel } from "./components/LibraryPanel";
 import { MonitorPanel } from "./components/MonitorPanel";
 import { RecipePanel } from "./components/RecipePanel";
+import { Sidebar, type StudioSection } from "./components/Sidebar";
+import { ToastStack, type ToastItem } from "./components/ToastStack";
 import { TopBar } from "./components/TopBar";
 import { VaultModal } from "./components/VaultModal";
 import { ApiError, apiRequest, buildWebSocketUrl, initSessionToken } from "./lib/api";
@@ -20,7 +22,18 @@ import type {
   VaultStatusResponse,
 } from "./types/studio";
 
+const THEME_STORAGE_KEY = "crs_studio_theme";
+
 export function App() {
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === "light" ? "light" : "dark";
+  });
+  const [themeTransitioning, setThemeTransitioning] = useState(false);
+
+  const [activeSection, setActiveSection] = useState<StudioSection>("library");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [cloud, setCloud] = useState<CloudStatusSnapshot | null>(null);
   const [assets, setAssets] = useState<MediaAsset[]>([]);
@@ -29,6 +42,7 @@ export function App() {
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [wsConnected, setWsConnected] = useState(false);
   const [libraryBusy, setLibraryBusy] = useState(false);
@@ -39,6 +53,35 @@ export function App() {
   const [killResetError, setKillResetError] = useState("");
 
   const lastSeqRef = useRef<number>(0);
+
+  const pushToast = useCallback((title: string, detail?: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, title, detail }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  // Sync HTML .dark class with theme state
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "dark") {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+  }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    setThemeTransitioning(true);
+    window.setTimeout(() => {
+      setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+    }, 150);
+    window.setTimeout(() => {
+      setThemeTransitioning(false);
+    }, 360);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -125,8 +168,10 @@ export function App() {
               prev
                 ? {
                     ...prev,
-                    live_containers: report.verified_zero || report.live_containers > 0
-                      ? report.live_containers : null,
+                    live_containers:
+                      report.verified_zero || report.live_containers > 0
+                        ? report.live_containers
+                        : null,
                     kill_switch_frozen: true,
                   }
                 : prev
@@ -148,17 +193,22 @@ export function App() {
 
   const handleTriggerKillSwitch = useCallback(async () => {
     setKillBusy(true);
+    setKillResetError("");
     try {
       const report = await apiRequest<KillSwitchReport>("/api/cloud/kill-switch", {
         method: "POST",
       });
       setLastKillReport(report);
       setKillModalReport(report);
+      pushToast(
+        report.verified_zero ? "Parada Cloud confirmada" : "Alerta en Parada Cloud",
+        `live_containers == ${report.live_containers}`
+      );
       await refreshAll();
     } finally {
       setKillBusy(false);
     }
-  }, [refreshAll]);
+  }, [refreshAll, pushToast]);
 
   // Global Kill-Switch hotkey: Ctrl+Shift+K
   useEffect(() => {
@@ -190,6 +240,7 @@ export function App() {
           body: JSON.stringify({ paths: picked.paths }),
         });
         setAssets(scanned);
+        pushToast("Biblioteca actualizada", `${scanned.length} activos indexados con ffprobe.`);
       }
     } finally {
       setLibraryBusy(false);
@@ -204,6 +255,7 @@ export function App() {
         body: JSON.stringify({ paths }),
       });
       setAssets(scanned);
+      pushToast("Escaneo completado", `${scanned.length} activos listos en biblioteca.`);
     } finally {
       setLibraryBusy(false);
     }
@@ -243,11 +295,13 @@ export function App() {
     budget_override_ack: boolean;
     dispatch_cloud: boolean;
   }) => {
-    await apiRequest<BatchDetail>("/api/batches", {
+    const created = await apiRequest<BatchDetail>("/api/batches", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     await refreshAll();
+    pushToast("Lote enviado", `${created.name} (${created.id}) en seguimiento.`);
+    setActiveSection("monitor");
   };
 
   const handleResumeBatch = async (batchId: string) => {
@@ -255,6 +309,7 @@ export function App() {
       method: "POST",
     });
     await refreshAll();
+    pushToast("Reconciliacion completada", `Lote ${batchId} sincronizado con Modal.`);
   };
 
   const handleResetKillSwitch = async () => {
@@ -264,56 +319,108 @@ export function App() {
       setKillModalReport(null);
       setLastKillReport(null);
       await refreshAll();
+      pushToast("Cola descongelada", "Lista para nuevos despachos en Modal.");
     } catch (error) {
-      setKillResetError(error instanceof ApiError ? error.message : "No se pudo descongelar la cola.");
+      setKillResetError(
+        error instanceof ApiError ? error.message : "No se pudo descongelar la cola."
+      );
     }
   };
 
+  const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
+  const hasActiveBatch = batches.some((b) => b.status === "running" || b.status === "queued");
+
   return (
-    <div className="min-h-screen bg-[#090b0f] text-slate-200">
-      <TopBar
-        health={health}
-        cloud={cloud}
-        wsConnected={wsConnected}
-        killBusy={killBusy}
-        lastKillReport={lastKillReport}
-        onOpenVault={() => setVaultOpen(true)}
-        onTriggerKillSwitch={handleTriggerKillSwitch}
+    <div className="relative min-h-screen">
+      {/* 4 Blurred Ambient Cool Orbs */}
+      <div className="ambient-backdrop" aria-hidden="true">
+        <div className="ambient-orb ambient-orb-1" />
+        <div className="ambient-orb ambient-orb-2" />
+        <div className="ambient-orb ambient-orb-3" />
+        <div className="ambient-orb ambient-orb-4" />
+      </div>
+
+      {/* Smooth Theme Blur Transition Overlay */}
+      <div
+        id="theme-transition-overlay"
+        className={themeTransitioning ? "is-transitioning" : ""}
+        aria-hidden="true"
       />
 
-      <main className="mx-auto max-w-[1680px] space-y-4 p-4">
-        <LibraryPanel
-          assets={assets}
-          selectedIds={selectedAssetIds}
-          busy={libraryBusy}
-          onPickNative={handlePickNative}
-          onScanManualPaths={handleScanManualPaths}
-          onToggleSelect={(id) =>
-            setSelectedAssetIds((prev) =>
-              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-            )
-          }
-          onSelectAll={setSelectedAssetIds}
-          onDeleteAsset={handleDeleteAsset}
+      {/* Studio Cabin Shell: Glass Sidebar + Floating TopBar + Focused View */}
+      <div className="relative z-10 mx-auto flex min-h-screen max-w-[1680px] gap-4 p-3">
+        <Sidebar
+          activeSection={activeSection}
+          assetCount={assets.length}
+          selectedCount={selectedAssetIds.length}
+          hasActiveBatch={hasActiveBatch}
+          mobileOpen={mobileNavOpen}
+          onSelectSection={setActiveSection}
+          onCloseMobile={() => setMobileNavOpen(false)}
         />
 
-        <RecipePanel
-          presets={presets}
-          selectedAssetIds={selectedAssetIds}
-          killSwitchFrozen={Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen)}
-          onEstimate={handleEstimate}
-          onLaunchBatch={handleLaunchBatch}
-        />
+        <div className="flex min-w-0 flex-1 flex-col gap-4">
+          <TopBar
+            health={health}
+            cloud={cloud}
+            wsConnected={wsConnected}
+            killBusy={killBusy}
+            theme={theme}
+            lastKillReport={lastKillReport}
+            onToggleTheme={handleToggleTheme}
+            onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
+            onOpenVault={() => setVaultOpen(true)}
+            onTriggerKillSwitch={handleTriggerKillSwitch}
+          />
 
-        <MonitorPanel
-          slots={cloud?.slots ?? []}
-          batches={batches}
-          logs={logs}
-          killSwitchFrozen={Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen)}
-          onResumeBatch={handleResumeBatch}
-        />
-      </main>
+          <main className="min-w-0 flex-1 px-0.5 pt-1">
+            {activeSection === "library" && (
+              <LibraryPanel
+                key="section-library"
+                assets={assets}
+                selectedIds={selectedAssetIds}
+                busy={libraryBusy}
+                onPickNative={handlePickNative}
+                onScanManualPaths={handleScanManualPaths}
+                onToggleSelect={(id) =>
+                  setSelectedAssetIds((prev) =>
+                    prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                  )
+                }
+                onSelectAll={setSelectedAssetIds}
+                onDeleteAsset={handleDeleteAsset}
+                onContinueToMastering={() => setActiveSection("mastering")}
+              />
+            )}
 
+            {activeSection === "mastering" && (
+              <RecipePanel
+                key="section-mastering"
+                presets={presets}
+                assets={assets}
+                selectedAssetIds={selectedAssetIds}
+                killSwitchFrozen={isFrozen}
+                onEstimate={handleEstimate}
+                onLaunchBatch={handleLaunchBatch}
+                onGoToLibrary={() => setActiveSection("library")}
+              />
+            )}
+
+            {activeSection === "monitor" && (
+              <MonitorPanel
+                key="section-monitor"
+                slots={cloud?.slots ?? []}
+                batches={batches}
+                logs={logs}
+                killSwitchFrozen={isFrozen}
+                onResumeBatch={handleResumeBatch}
+              />
+            )}
+          </main>
+        </div>
+      </div>
+
+      {/* Modals & Toasts */}
       <VaultModal
         open={vaultOpen}
         status={vaultStatus}
@@ -325,6 +432,7 @@ export function App() {
           });
           setVaultStatus(updated);
           await refreshAll();
+          pushToast("Boveda actualizada", "Credenciales cifradas con DPAPI + Fernet.");
         }}
         onTestModal={async (payload) =>
           apiRequest<{ ok: boolean; source: string; detail: string }>(
@@ -340,9 +448,14 @@ export function App() {
       <KillSwitchModal
         resetError={killResetError}
         report={killModalReport}
-        killSwitchFrozen={Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen)}
+        killSwitchFrozen={isFrozen}
         onClose={() => setKillModalReport(null)}
         onResetQueue={handleResetKillSwitch}
+      />
+
+      <ToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
     </div>
   );

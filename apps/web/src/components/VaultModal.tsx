@@ -27,6 +27,7 @@ export function VaultModal({
   const [tokenSecret, setTokenSecret] = useState("");
   const [hfToken, setHfToken] = useState("");
   const [busy, setBusy] = useState(false);
+  const [shakeKey, setShakeKey] = useState(0);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     detail: string;
@@ -47,6 +48,8 @@ export function VaultModal({
       setTokenId("");
       setTokenSecret("");
       setHfToken("");
+    } catch {
+      setShakeKey((k) => k + 1);
     } finally {
       setBusy(false);
     }
@@ -61,10 +64,12 @@ export function VaultModal({
         token_secret: tokenSecret.trim() || undefined,
       });
       setTestResult({ ok: res.ok, detail: res.detail });
+      if (!res.ok) setShakeKey((k) => k + 1);
     } catch (err) {
+      setShakeKey((k) => k + 1);
       setTestResult({
         ok: false,
-        detail: err instanceof Error ? err.message : "Error de prueba Modal",
+        detail: err instanceof Error ? err.message : "Error de autenticacion Modal",
       });
     } finally {
       setBusy(false);
@@ -74,43 +79,61 @@ export function VaultModal({
   const credList = status ? Object.values(status.credentials) : [];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-      <div className="w-full max-w-lg rounded-md border border-slate-700 bg-[#10141c] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
-          <div>
-            <h3 className="text-sm font-bold uppercase tracking-wider text-slate-100">
-              Boveda Local Cifrada (Windows DPAPI + Fernet)
-            </h3>
-            <p className="text-[11px] text-slate-400">
-              Secretos cifrados en vault.enc; nunca se exponen en texto plano ni en logs.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="cursor-pointer rounded border border-slate-700 px-2 py-1 text-xs text-slate-400 hover:text-white"
-          >
-            Cerrar
-          </button>
-        </div>
-
-        <div className="space-y-4 p-5">
-          <div className="grid grid-cols-2 gap-2">
-            {credList.map((item) => (
-              <div
-                key={item.key}
-                className="rounded border border-slate-800 bg-[#0b0e14] p-2.5 text-xs"
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "var(--modal-scrim)", backdropFilter: "blur(10px)" }}
+    >
+      <div
+        key={shakeKey}
+        className={`glass-panel w-full max-w-lg rounded-3xl ${
+          shakeKey > 0 ? "lock-shake" : "section-enter"
+        }`}
+      >
+        <div className="top-accent-bar-modal" />
+        <div className="p-6">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3
+                className="font-display text-base font-bold"
+                style={{ color: "var(--text-strong)" }}
               >
-                <div className="font-mono-tabular text-[10px] text-slate-400">{item.key}</div>
+                Boveda Cifrada Windows DPAPI + Fernet
+              </h3>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                Credenciales cifradas en vault.enc; nunca expuestas en texto plano ni en logs.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-expressive h-8 px-3 text-xs"
+            >
+              Cerrar
+            </button>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-2.5">
+            {credList.map((item) => (
+              <div key={item.key} className="glass-card rounded-2xl p-3 text-xs">
+                <div
+                  className="font-mono-tabular text-[10px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {item.key}
+                </div>
                 <div className="mt-1 flex items-center justify-between">
                   <span
-                    className={`font-semibold ${
-                      item.configured ? "text-emerald-400" : "text-slate-500"
-                    }`}
+                    className="font-medium"
+                    style={{
+                      color: item.configured ? "var(--accent-cyan)" : "var(--text-muted)",
+                    }}
                   >
-                    {item.configured ? "Configurado" : "No configurado"}
+                    {item.configured ? "Configurado" : "Pendiente"}
                   </span>
-                  <span className="font-mono-tabular text-[11px] text-slate-300">
+                  <span
+                    className="font-mono-tabular text-[11px]"
+                    style={{ color: "var(--text-strong)" }}
+                  >
                     {item.masked_suffix || "--"}
                   </span>
                 </div>
@@ -119,14 +142,24 @@ export function VaultModal({
           </div>
 
           {status?.modal_fallback_toml && (
-            <div className="rounded border border-slate-800 bg-slate-900/60 px-3 py-2 text-[11px] text-slate-300">
-              Respaldo detectado en ~/.modal.toml (se usara si la boveda Modal esta vacia).
+            <div
+              className="mt-3 rounded-2xl px-3.5 py-2 text-[11px]"
+              style={{
+                background: "var(--accent-soft-bg)",
+                border: "1px solid var(--border-subtle)",
+                color: "var(--text-primary)",
+              }}
+            >
+              Respaldo ~/.modal.toml detectado para autenticacion local automatica.
             </div>
           )}
 
-          <form onSubmit={handleSave} className="space-y-3 text-xs">
+          <form onSubmit={handleSave} className="mt-4 space-y-3 text-xs">
             <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
+              <label
+                className="mb-1 block text-[11px] font-medium"
+                style={{ color: "var(--text-secondary)" }}
+              >
                 MODAL_TOKEN_ID
               </label>
               <input
@@ -135,12 +168,15 @@ export function VaultModal({
                 onChange={(e) => setTokenId(e.target.value)}
                 placeholder="ak-..."
                 autoComplete="off"
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+                className="studio-input font-mono-tabular text-xs"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
+              <label
+                className="mb-1 block text-[11px] font-medium"
+                style={{ color: "var(--text-secondary)" }}
+              >
                 MODAL_TOKEN_SECRET
               </label>
               <input
@@ -149,12 +185,15 @@ export function VaultModal({
                 onChange={(e) => setTokenSecret(e.target.value)}
                 placeholder="as-..."
                 autoComplete="off"
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+                className="studio-input font-mono-tabular text-xs"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-[11px] uppercase text-slate-400">
+              <label
+                className="mb-1 block text-[11px] font-medium"
+                style={{ color: "var(--text-secondary)" }}
+              >
                 HF_TOKEN (Opcional)
               </label>
               <input
@@ -163,35 +202,38 @@ export function VaultModal({
                 onChange={(e) => setHfToken(e.target.value)}
                 placeholder="hf_..."
                 autoComplete="off"
-                className="w-full rounded border border-slate-700 bg-[#090c11] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+                className="studio-input font-mono-tabular text-xs"
               />
             </div>
 
             {testResult && (
               <div
-                className={`rounded border p-2.5 text-xs ${
-                  testResult.ok
-                    ? "border-emerald-700 bg-emerald-950/60 text-emerald-200"
-                    : "border-rose-700 bg-rose-950/60 text-rose-200"
-                }`}
+                className="rounded-2xl p-3 text-xs"
+                style={{
+                  background: testResult.ok
+                    ? "var(--accent-cyan-soft-bg)"
+                    : "var(--accent-indigo-soft-bg)",
+                  border: "1px solid var(--border-accent)",
+                  color: "var(--text-strong)",
+                }}
               >
                 {testResult.detail}
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 disabled={busy}
                 onClick={handleTest}
-                className="cursor-pointer rounded border border-slate-600 bg-slate-800 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                className="btn-expressive h-10 px-4 text-xs"
               >
                 Probar Conexion Modal
               </button>
               <button
                 type="submit"
                 disabled={busy || (!tokenId.trim() && !tokenSecret.trim() && !hfToken.trim())}
-                className="cursor-pointer rounded bg-amber-500 px-4 py-1.5 font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
+                className="btn-gemini-shimmer h-10 px-4 text-xs"
               >
                 Guardar Cifrado
               </button>

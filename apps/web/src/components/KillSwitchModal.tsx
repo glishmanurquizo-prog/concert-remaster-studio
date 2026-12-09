@@ -3,7 +3,7 @@ import type { KillSwitchReport } from "../types/studio";
 interface KillSwitchModalProps {
   report: KillSwitchReport | null;
   killSwitchFrozen: boolean;
-  resetError: string;
+  resetError?: string;
   onClose: () => void;
   onResetQueue: () => Promise<void>;
 }
@@ -17,72 +17,109 @@ export function KillSwitchModal({
 }: KillSwitchModalProps) {
   if (!report) return null;
 
+  const shouldShake = killSwitchFrozen || !report.verified_zero || Boolean(resetError);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
-      <div className="w-full max-w-lg rounded-md border border-rose-700 bg-[#10141c] p-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <h3 className="text-sm font-bold uppercase tracking-wider text-rose-300">
-            Reporte Kill-Switch Global (4 Etapas)
-          </h3>
-          <span
-            className={`rounded px-2 py-0.5 font-mono-tabular text-xs font-bold ${
-              report.verified_zero
-                ? "bg-emerald-950 text-emerald-300"
-                : "bg-rose-950 text-rose-300"
-            }`}
-          >
-            {report.verified_zero || report.live_containers > 0
-              ? `Contenedores: ${report.live_containers}` : "Contenedores sin verificar"}
-          </span>
-        </div>
-
-        <p className="mt-3 text-xs text-slate-200">{report.telemetry_message}</p>
-
-        <div className="mt-3 space-y-2">
-          {report.stages.map((s) => (
-            <div
-              key={s.stage}
-              className="rounded border border-slate-800 bg-[#0b0e14] px-3 py-2 text-xs"
-            >
-              <div className="flex items-center justify-between font-mono-tabular">
-                <span className="font-semibold text-slate-200">
-                  Etapa {s.stage}: {s.name}
-                </span>
-                <span
-                  className={
-                    s.status === "ok"
-                      ? "text-emerald-400"
-                      : s.status === "warn"
-                      ? "text-amber-400"
-                      : "text-rose-400"
-                  }
-                >
-                  {s.status.toUpperCase()}
-                </span>
-              </div>
-              <p className="mt-0.5 text-[11px] text-slate-400">{s.detail}</p>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ background: "var(--modal-scrim)", backdropFilter: "blur(10px)" }}
+    >
+      <div
+        className={`glass-panel w-full max-w-lg rounded-3xl ${
+          shouldShake ? "lock-shake" : "section-enter"
+        }`}
+      >
+        <div className="top-accent-bar-modal" />
+        <div className="p-6">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h3
+                className="font-display text-base font-bold"
+                style={{ color: "var(--text-strong)" }}
+              >
+                Parada Cloud de Emergencia (4 Etapas)
+              </h3>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
+                Verificacion determinista de contenedores en Modal Starter.
+              </p>
             </div>
-          ))}
-        </div>
+            <span
+              className="rounded-full px-3 py-1 font-mono-tabular text-xs font-bold"
+              style={{
+                background: report.verified_zero
+                  ? "var(--accent-cyan-soft-bg)"
+                  : "var(--inverse-bg)",
+                color: report.verified_zero ? "var(--accent-cyan)" : "var(--inverse-fg)",
+                border: "1px solid var(--border-accent)",
+              }}
+            >
+              live_containers == {report.live_containers}
+            </span>
+          </div>
 
-        {resetError && <p role="alert" className="mt-3 text-xs text-rose-300">{resetError}</p>}
-        <div className="mt-4 flex justify-end gap-2">
-          {killSwitchFrozen && report.verified_zero && (
+          <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--text-primary)" }}>
+            {report.telemetry_message}
+          </p>
+
+          <div className="mt-4 space-y-2">
+            {report.stages.map((s) => (
+              <div key={s.stage} className="glass-card rounded-2xl px-3.5 py-2.5 text-xs">
+                <div className="flex items-center justify-between font-mono-tabular">
+                  <span className="font-semibold" style={{ color: "var(--text-strong)" }}>
+                    Etapa {s.stage}: {s.name}
+                  </span>
+                  <span
+                    className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+                    style={{
+                      background:
+                        s.status === "ok"
+                          ? "var(--accent-cyan-soft-bg)"
+                          : "var(--accent-indigo-soft-bg)",
+                      color:
+                        s.status === "ok" ? "var(--accent-cyan)" : "var(--accent-indigo)",
+                    }}
+                  >
+                    {s.status}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  {s.detail}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          {resetError && (
+            <div
+              className="lock-shake mt-3 rounded-2xl p-3 text-xs"
+              style={{
+                background: "var(--accent-indigo-soft-bg)",
+                border: "1px solid var(--border-accent)",
+                color: "var(--text-strong)",
+              }}
+            >
+              {resetError}
+            </div>
+          )}
+
+          <div className="mt-5 flex justify-end gap-2.5">
+            {killSwitchFrozen && report.verified_zero && (
+              <button
+                type="button"
+                onClick={onResetQueue}
+                className="btn-gemini-shimmer h-10 px-4 text-xs"
+              >
+                Descongelar Cola Local
+              </button>
+            )}
             <button
               type="button"
-              onClick={onResetQueue}
-              className="cursor-pointer rounded border border-amber-600 bg-amber-600/20 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-600/30"
+              onClick={onClose}
+              className="btn-expressive h-10 px-4 text-xs"
             >
-              Descongelar Cola Local
+              Cerrar
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="cursor-pointer rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
-          >
-            Cerrar
-          </button>
+          </div>
         </div>
       </div>
     </div>

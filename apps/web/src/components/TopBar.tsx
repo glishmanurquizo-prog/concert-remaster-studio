@@ -5,7 +5,10 @@ interface TopBarProps {
   cloud: CloudStatusSnapshot | null;
   wsConnected: boolean;
   killBusy: boolean;
+  theme: "dark" | "light";
   lastKillReport: KillSwitchReport | null;
+  onToggleTheme: () => void;
+  onToggleMobileNav: () => void;
   onOpenVault: () => void;
   onTriggerKillSwitch: () => void;
 }
@@ -15,7 +18,10 @@ export function TopBar({
   cloud,
   wsConnected,
   killBusy,
+  theme,
   lastKillReport,
+  onToggleTheme,
+  onToggleMobileNav,
   onOpenVault,
   onTriggerKillSwitch,
 }: TopBarProps) {
@@ -23,103 +29,176 @@ export function TopBar({
   const maxContainers = cloud?.max_containers ?? 10;
   const spentToday = cloud?.spent_today_usd ?? 0;
   const maxDaily = cloud?.max_daily_usd ?? 25;
-  const isFrozen = cloud?.kill_switch_frozen || health?.kill_switch_frozen || false;
+  const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
+  const apiReady = health?.status === "ok";
 
   return (
-    <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0c0f15]/95 backdrop-blur">
-      <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-        <div className="flex items-center gap-3">
-          <div className="h-7 w-1.5 rounded-xs bg-amber-500" />
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold tracking-wider text-slate-100 uppercase">
-                Concert Remaster Studio
-              </h1>
-              <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono-tabular text-[11px] text-amber-400">
-                v2.0
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Masterizacion Forense 10-bit Oklab / Blackwell RTX-PRO-6000
-            </p>
-          </div>
+    <header className="glass-nav sticky top-3 z-30 flex flex-wrap items-center justify-between gap-3 rounded-3xl px-4 py-2.5">
+      {/* Left: Mobile Nav Toggle + Compact Live Telemetry Pills */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggleMobileNav}
+          aria-label="Abrir menu lateral"
+          className="btn-expressive h-9 w-9 p-0 lg:hidden"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+          >
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
+
+        {/* Live API WAL + WS Status Pill */}
+        <div className="status-pill text-xs">
+          <span className={apiReady && wsConnected ? "pulse-dot" : "pulse-dot-idle"} />
+          <span style={{ color: "var(--text-secondary)" }}>API</span>
+          <span
+            className="font-mono-tabular font-semibold uppercase"
+            style={{ color: "var(--text-strong)" }}
+          >
+            {apiReady ? health.db_mode : "OFFLINE"}
+          </span>
+          <span className="mx-0.5" style={{ color: "var(--border-strong)" }}>
+            ·
+          </span>
+          <span
+            className="font-mono-tabular text-[11px]"
+            style={{ color: wsConnected ? "var(--accent-cyan)" : "var(--text-muted)" }}
+          >
+            {wsConnected ? "WS activo" : "Reconectando"}
+          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 text-xs">
-          {/* Backend / SQLite WAL badge */}
-          <div className="flex items-center gap-2 rounded border border-slate-800 bg-[#121620] px-2.5 py-1.5">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                health?.status === "ok" ? "bg-emerald-500" : "bg-rose-500"
-              }`}
-            />
-            <span className="text-slate-400">API / SQLite</span>
-            <span className="font-mono-tabular font-medium text-slate-200 uppercase">
-              {health ? health.db_mode : "OFFLINE"}
-            </span>
-            <span
-              className={`ml-1 rounded px-1 py-0.5 text-[10px] font-medium ${
-                wsConnected
-                  ? "bg-emerald-950/80 text-emerald-300"
-                  : "bg-slate-800 text-slate-400"
-              }`}
-            >
-              {wsConnected ? "WS VIVO" : "WS RECON"}
-            </span>
-          </div>
-
-          {/* Live containers counter */}
-          <div className="flex items-center gap-2 rounded border border-slate-800 bg-[#121620] px-2.5 py-1.5">
-            <span className="text-slate-400">Contenedores</span>
-            <span
-              className={`font-mono-tabular font-semibold ${
-                liveContainers === 0 ? "text-emerald-400" : "text-amber-400"
-              }`}
-            >
-              {liveContainers === null ? "Sin verificar" : `${liveContainers}/${maxContainers}`}
-            </span>
-            {lastKillReport?.verified_zero && (
-              <span className="rounded bg-emerald-950 px-1.5 py-0.5 font-mono-tabular text-[10px] text-emerald-300">
-                live_containers == 0
-              </span>
-            )}
-          </div>
-
-          {/* Cycle Spend */}
-          <div className="flex items-center gap-2 rounded border border-slate-800 bg-[#121620] px-2.5 py-1.5">
-            <span className="text-slate-400">Gasto Dia</span>
-            <span className="font-mono-tabular font-semibold text-slate-100">
-              ${spentToday.toFixed(4)}
-            </span>
-            <span className="font-mono-tabular text-[11px] text-slate-500">
-              / ${maxDaily.toFixed(2)} USD
-            </span>
-          </div>
-
-          {/* Vault button */}
-          <button
-            type="button"
-            onClick={onOpenVault}
-            className="cursor-pointer rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800"
+        {/* GPU Containers Counter */}
+        <div className="status-pill text-xs">
+          <span style={{ color: "var(--text-secondary)" }}>GPUs</span>
+          <span
+            className="font-mono-tabular font-semibold"
+            style={{
+              color:
+                liveContainers !== null && liveContainers > 0
+                  ? "var(--accent-cyan)"
+                  : "var(--text-strong)",
+            }}
           >
-            Boveda DPAPI
-          </button>
-
-          {/* Kill-Switch */}
-          <button
-            type="button"
-            disabled={killBusy}
-            onClick={onTriggerKillSwitch}
-            title="Paro de emergencia en 4 etapas (Ctrl+Shift+K)"
-            className={`cursor-pointer rounded border px-3.5 py-1.5 text-xs font-bold tracking-wide uppercase transition ${
-              isFrozen
-                ? "border-rose-500 bg-rose-700 text-white hover:bg-rose-600"
-                : "border-rose-700 bg-rose-950/90 text-rose-200 hover:border-rose-500 hover:bg-rose-800 hover:text-white"
-            } disabled:opacity-50`}
-          >
-            {killBusy ? "Deteniendo..." : "Kill-Switch (Ctrl+Shift+K)"}
-          </button>
+            {liveContainers === null ? `0/${maxContainers}` : `${liveContainers}/${maxContainers}`}
+          </span>
+          {lastKillReport?.verified_zero && (
+            <span
+              className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
+              style={{
+                background: "var(--accent-cyan-soft-bg)",
+                color: "var(--accent-cyan)",
+              }}
+            >
+              0 vivos
+            </span>
+          )}
         </div>
+
+        {/* Daily Spend */}
+        <div className="status-pill hidden text-xs sm:inline-flex">
+          <span style={{ color: "var(--text-secondary)" }}>Gasto</span>
+          <span
+            className="font-mono-tabular font-semibold"
+            style={{ color: "var(--text-strong)" }}
+          >
+            ${spentToday.toFixed(4)}
+          </span>
+          <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+            / ${maxDaily.toFixed(2)}
+          </span>
+        </div>
+      </div>
+
+      {/* Right: Theme Toggle, Vault DPAPI, Inverse-Contrast Kill-Switch */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          title={theme === "dark" ? "Cambiar a Modo Claro Ejecutivo" : "Cambiar a Modo Oscuro"}
+          aria-label="Cambiar tema visual"
+          className="btn-expressive h-9 px-3 text-xs"
+        >
+          {theme === "dark" ? (
+            <svg
+              viewBox="0 0 24 24"
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+            </svg>
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+            </svg>
+          )}
+          <span className="hidden xl:inline">{theme === "dark" ? "Claro" : "Oscuro"}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenVault}
+          className="btn-expressive h-9 px-3.5 text-xs"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="h-3.5 w-3.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <rect x="4" y="11" width="16" height="10" rx="2" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+          </svg>
+          Boveda
+        </button>
+
+        <button
+          type="button"
+          disabled={killBusy}
+          onClick={onTriggerKillSwitch}
+          title="Parada de emergencia Cloud en 4 etapas (Ctrl+Shift+K)"
+          className="btn-inverse h-9 px-3.5 text-xs"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            className="h-3.5 w-3.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2" />
+            <rect x="9" y="9" width="6" height="6" fill="currentColor" stroke="none" />
+          </svg>
+          <span>{killBusy ? "Deteniendo..." : isFrozen ? "Cola Congelada" : "Parada Cloud"}</span>
+          <span className="hidden rounded-md border border-current/25 px-1.5 py-0.5 font-mono-tabular text-[10px] opacity-80 sm:inline">
+            Ctrl+Shift+K
+          </span>
+        </button>
       </div>
     </header>
   );

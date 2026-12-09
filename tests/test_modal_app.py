@@ -35,8 +35,12 @@ from core.vsr_cloud.modal_app import (
     filter_comfy_requirements,
     link_cache_models,
     load_versions_lock,
+    normalize_decoded_frames_4d,
+    override_static_2x2_tiled_vae,
     plan_dit_passes,
     plan_stage1_chunks,
+    resolve_static_2x2_tile_params,
+    resolve_static_2x2_tiles_for_canvas,
     resolve_vae_slice_latents,
     resolve_versions_lock_path,
     run_seedvr2_video_inference,
@@ -93,26 +97,56 @@ class InflatedCausalConv3d:
 
 
 def test_vae_phase_guard_toggles_and_restores_cleanly() -> None:
-    """vae_phase_guard must restore attributes and env even when an exception occurs."""
-    fake_vae = SimpleNamespace(_fp16_accumulate_wanted=False, _offload_caches_for=True)
+    """vae_phase_guard must patch callables/ints and restore exact originals even on exception."""
+
+    def orig_ck_eligible(x: torch.Tensor) -> bool:
+        return x.ndim == 5 and x.dtype == torch.float16
+
+    def orig_fp16(_x: torch.Tensor) -> bool:
+        return False
+
+    def orig_offload(_area: int) -> bool:
+        return True
+
+    fake_vae = SimpleNamespace(
+        _ck_eligible=orig_ck_eligible,
+        _fp16_accumulate_wanted=orig_fp16,
+        _offload_caches_for=orig_offload,
+        SEEDVR2_MAX_SLICE_LATENTS=4,
+        SEEDVR2_VAE_CACHE_QUANT_BYTES=64 * 1024 * 1024,
+    )
+    sample_fp16 = torch.zeros((1, 3, 1, 16, 16), dtype=torch.float16)
+    sample_fp32 = torch.zeros((1, 3, 1, 16, 16), dtype=torch.float32)
 
     with vae_phase_guard(fake_vae, phase="encode", sm_arch="sm_120") as enabled:
         assert enabled is True
-        assert fake_vae._fp16_accumulate_wanted is True
-        assert fake_vae._offload_caches_for is False
+        assert callable(fake_vae._fp16_accumulate_wanted)
+        assert callable(fake_vae._offload_caches_for)
+        assert fake_vae._fp16_accumulate_wanted(sample_fp16) is True
+        assert fake_vae._fp16_accumulate_wanted(sample_fp32) is False
+        assert fake_vae._offload_caches_for(1200 * 1808) is False
+        assert fake_vae.SEEDVR2_MAX_SLICE_LATENTS == 8
+        assert fake_vae.SEEDVR2_VAE_CACHE_QUANT_BYTES == (1 << 60)
 
-    assert fake_vae._fp16_accumulate_wanted is False
-    assert fake_vae._offload_caches_for is True
+    assert fake_vae._fp16_accumulate_wanted is orig_fp16
+    assert fake_vae._offload_caches_for is orig_offload
+    assert fake_vae.SEEDVR2_MAX_SLICE_LATENTS == 4
+    assert fake_vae.SEEDVR2_VAE_CACHE_QUANT_BYTES == 64 * 1024 * 1024
 
     with pytest.raises(RuntimeError):
         with vae_phase_guard(fake_vae, phase="encode", sm_arch="sm_100") as enabled:
             assert enabled is False
-            assert fake_vae._fp16_accumulate_wanted is False
-            assert fake_vae._offload_caches_for is False
+            assert callable(fake_vae._fp16_accumulate_wanted)
+            assert callable(fake_vae._offload_caches_for)
+            assert fake_vae._fp16_accumulate_wanted(sample_fp16) is False
+            assert fake_vae._offload_caches_for(1200 * 1808) is False
+            assert fake_vae.SEEDVR2_MAX_SLICE_LATENTS == 12
             raise RuntimeError("simulated OOM")
 
-    assert fake_vae._fp16_accumulate_wanted is False
-    assert fake_vae._offload_caches_for is True
+    assert fake_vae._fp16_accumulate_wanted is orig_fp16
+    assert fake_vae._offload_caches_for is orig_offload
+    assert fake_vae.SEEDVR2_MAX_SLICE_LATENTS == 4
+    assert fake_vae.SEEDVR2_VAE_CACHE_QUANT_BYTES == 64 * 1024 * 1024
 
 
 def test_static_2x2_tile_grid_has_single_uniform_shape() -> None:
@@ -212,7 +246,7 @@ def test_ffmpeg_cli_builders_obey_adr02_adr03_adr05_rules() -> None:
         "-temporal-aq 0",
         "-tag:v hvc1",
         "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
-        "setsar=1:1",
+        "setsar=1/1",
     ):
         assert required in s3_30
     assert "-tune uhq" not in s3_30
@@ -328,9 +362,31 @@ def test_configure_vae_phase_silicon_guards_and_cache_symlinks(tmp_path: Path) -
     assert resolve_vae_slice_latents("sm_120") == 8
     assert resolve_vae_slice_latents("sm_100") == 12
 
-    fake_vae_mod = SimpleNamespace(_fp16_accumulate_wanted=False, _offload_caches_for=True)
-    fake_mm = SimpleNamespace(intermediate_device=lambda: torch.device("cpu"))
-    fake_vae_obj = SimpleNamespace(output_device=torch.device("cpu"))
+    def orig_ck_eligible(x: torch.Tensor) -> bool:
+        return x.ndim == 5 and x.dtype == torch.float16
+
+    def orig_fp16(_x: torch.Tensor) -> bool:
+        return False
+
+    def orig_offload(_area: int) -> bool:
+        return True
+
+    def orig_inter_dev() -> torch.device:
+        return torch.device("cpu")
+
+    orig_out_dev = torch.device("cpu")
+    orig_quant = 64 * 1024 * 1024
+    fake_vae_mod = SimpleNamespace(
+        _ck_eligible=orig_ck_eligible,
+        _fp16_accumulate_wanted=orig_fp16,
+        _offload_caches_for=orig_offload,
+        SEEDVR2_MAX_SLICE_LATENTS=4,
+        SEEDVR2_VAE_CACHE_QUANT_BYTES=orig_quant,
+    )
+    fake_mm = SimpleNamespace(intermediate_device=orig_inter_dev)
+    fake_vae_obj = SimpleNamespace(output_device=orig_out_dev)
+    dummy_t_fp16 = torch.zeros((1, 3, 1, 16, 16), dtype=torch.float16)
+    dummy_t_fp32 = torch.zeros((1, 3, 1, 16, 16), dtype=torch.float32)
 
     with configure_vae_phase(
         fake_vae_mod,
@@ -342,11 +398,26 @@ def test_configure_vae_phase_silicon_guards_and_cache_symlinks(tmp_path: Path) -
         vae_object=fake_vae_obj,
     ) as state:
         assert state["fp16_conv"] is True
-        assert fake_vae_mod._fp16_accumulate_wanted is True
-        assert fake_vae_mod._offload_caches_for is False
+        assert callable(fake_vae_mod._fp16_accumulate_wanted)
+        assert callable(fake_vae_mod._offload_caches_for)
+        assert callable(fake_mm.intermediate_device)
+        assert not isinstance(fake_vae_mod._fp16_accumulate_wanted, bool)
+        assert not isinstance(fake_vae_mod._offload_caches_for, bool)
+        assert not isinstance(fake_mm.intermediate_device, torch.device)
+        assert fake_vae_mod._fp16_accumulate_wanted(dummy_t_fp16) is True
+        assert fake_vae_mod._fp16_accumulate_wanted(dummy_t_fp32) is False
+        assert fake_vae_mod._offload_caches_for(1200 * 1808) is False
+        assert isinstance(fake_mm.intermediate_device(), torch.device)
+        assert isinstance(fake_vae_obj.output_device, torch.device)
+        assert fake_vae_mod.SEEDVR2_MAX_SLICE_LATENTS == 8
+        assert fake_vae_mod.SEEDVR2_VAE_CACHE_QUANT_BYTES == (1 << 60)
 
-    assert fake_vae_mod._fp16_accumulate_wanted is False
-    assert fake_vae_mod._offload_caches_for is True
+    assert fake_vae_mod._fp16_accumulate_wanted is orig_fp16
+    assert fake_vae_mod._offload_caches_for is orig_offload
+    assert fake_vae_mod.SEEDVR2_MAX_SLICE_LATENTS == 4
+    assert fake_vae_mod.SEEDVR2_VAE_CACHE_QUANT_BYTES == orig_quant
+    assert fake_mm.intermediate_device is orig_inter_dev
+    assert fake_vae_obj.output_device is orig_out_dev
 
     # Cache model symlinks (/cache/models/{diffusion_models,vae} -> /opt/comfy/models/)
     cache_root = tmp_path / "cache"
@@ -592,9 +663,16 @@ einops>=0.8.0
         "SeedVR2Conditioning",
         "BUILD_SIG SeedVR2Preprocess.execute:",
         "BUILD_SIG SeedVR2Conditioning.execute:",
+        "BUILD_SIG VAEEncodeTiled:",
+        "BUILD_SIG KSampler:",
+        "BUILD_SIG VAEDecodeTiled:",
+        "configure_vae_phase",
+        "override_static_2x2_tiled_vae",
+        "BUILD_VAE_PHASE_CONTRACT_OK",
         "inspect.signature(fn).bind(*bound.args, **bound.kwargs)",
         "torch.zeros((5, 64, 64, 3), dtype=torch.float32)",
         "BUILD_CPU_PREPROCESS_OK",
+        "BUILD_CPU_CONDITIONING_OK",
         "ffmpeg",
         "ffprobe",
     ):
@@ -750,3 +828,316 @@ def test_invoke_comfy_node_introspects_signatures_defaults_and_node_output() -> 
     assert FakeSeedVR2ConditioningV3.seen_lat is not None
     assert torch.equal(FakeSeedVR2ConditioningV3.seen_lat["samples"], lat)
     assert torch.allclose(out_lat, lat + 1.0)
+
+
+def test_override_static_2x2_tiled_vae_and_session_vae_encode_decode() -> None:
+    """Static 2x2 override forces (640, 960)/(80, 112) (H, W) pixels for encode & decode + 5D->4D."""
+    tiles_1200x1808 = resolve_static_2x2_tiles_for_canvas(1200, 1808)
+    tile_size_hw, tile_overlap_hw = resolve_static_2x2_tile_params(tiles_1200x1808)
+    assert tile_size_hw == (640, 960)
+    assert tile_overlap_hw == (80, 112)
+
+    recorded_calls: list[tuple[tuple[int, int], tuple[int, int], bool]] = []
+
+    def orig_tiled_vae(
+        x: torch.Tensor,
+        vae_model: object,
+        tile_size: tuple[int, int] = (512, 512),
+        tile_overlap: tuple[int, int] = (64, 64),
+        encode: bool = True,
+    ) -> torch.Tensor:
+        recorded_calls.append((tile_size, tile_overlap, encode))
+        return x
+
+    def orig_ck_eligible(x: torch.Tensor) -> bool:
+        return x.ndim == 5 and x.dtype == torch.float16
+
+    def orig_fp16(_x: torch.Tensor) -> bool:
+        return False
+
+    def orig_offload(_area: int) -> bool:
+        return True
+
+    def orig_inter_dev() -> torch.device:
+        return torch.device("cpu")
+
+    fake_vae_mod = SimpleNamespace(
+        _ck_eligible=orig_ck_eligible,
+        _fp16_accumulate_wanted=orig_fp16,
+        _offload_caches_for=orig_offload,
+        SEEDVR2_MAX_SLICE_LATENTS=4,
+        SEEDVR2_VAE_CACHE_QUANT_BYTES=64 * 1024 * 1024,
+        tiled_vae=orig_tiled_vae,
+    )
+    fake_mm = SimpleNamespace(intermediate_device=orig_inter_dev)
+    fake_vae_obj = SimpleNamespace(output_device=torch.device("cpu"))
+
+    class FakeVAEEncodeTiled:
+        FUNCTION = "encode"
+
+        def encode(
+            self,
+            vae: object,
+            pixels: torch.Tensor,
+            tile_size: int,
+            overlap: int,
+            temporal_size: int = 64,
+            temporal_overlap: int = 8,
+        ) -> tuple[dict[str, torch.Tensor]]:
+            # Verify VAE phase callables are genuinely callable during VAEEncodeTiled
+            assert fake_vae_mod._offload_caches_for(1200 * 1808) is False
+            assert isinstance(fake_vae_mod._fp16_accumulate_wanted(pixels), bool)
+            assert isinstance(fake_mm.intermediate_device(), torch.device)
+            assert fake_vae_mod.SEEDVR2_MAX_SLICE_LATENTS == 8
+            # Simulate ComfyUI passing square tile_size=(960, 960), tile_overlap=(112, 112)
+            fake_vae_mod.tiled_vae(
+                pixels, vae, tile_size=(tile_size, tile_size), tile_overlap=(overlap, overlap), encode=True
+            )
+            return ({"samples": torch.zeros((1, 16, 2, 150, 226), dtype=torch.float32)},)
+
+    class FakeVAEDecodeTiled5D:
+        FUNCTION = "decode"
+
+        def decode(
+            self,
+            vae: object,
+            samples: dict[str, torch.Tensor],
+            tile_size: int,
+            overlap: int = 64,
+            temporal_size: int = 64,
+            temporal_overlap: int = 8,
+        ) -> tuple[torch.Tensor]:
+            assert fake_vae_mod._offload_caches_for(1200 * 1808) is False
+            assert isinstance(fake_mm.intermediate_device(), torch.device)
+            fake_vae_mod.tiled_vae(
+                samples["samples"],
+                vae,
+                tile_size=(tile_size, tile_size),
+                tile_overlap=(overlap, overlap),
+                encode=False,
+            )
+            # Return 5D [1, T, H, W, 3] to test mandatory 5D -> 4D normalization
+            return (torch.full((1, 5, 16, 16, 3), 0.5, dtype=torch.float32),)
+
+    session = modal_app.ComfySeedVR2Session()
+    session.vae_mod = fake_vae_mod
+    session.mm = fake_mm
+    session.vae = fake_vae_obj
+    session.node_mappings = {
+        "VAEEncodeTiled": FakeVAEEncodeTiled,
+        "VAEDecodeTiled": FakeVAEDecodeTiled5D,
+    }
+
+    encoded = session.vae_encode_tiled(
+        torch.zeros((1, 5, 16, 16, 3), dtype=torch.float32),
+        tiles_1200x1808,
+        fp16_conv=True,
+        max_slice=8,
+    )
+    assert encoded.shape == (1, 16, 2, 150, 226)
+
+    decoded = session.vae_decode_tiled(
+        encoded,
+        tiles_1200x1808,
+        fp16_conv=True,
+        max_slice=8,
+    )
+    assert decoded.ndim == 4
+    assert decoded.shape == (5, 16, 16, 3)
+
+    # Both encode=True and encode=False received exact (640, 960) and (80, 112) in (H, W) pixels
+    assert recorded_calls == [
+        ((640, 960), (80, 112), True),
+        ((640, 960), (80, 112), False),
+    ]
+    # All originals restored with exact identity
+    assert fake_vae_mod.tiled_vae is orig_tiled_vae
+    assert fake_vae_mod._offload_caches_for is orig_offload
+    assert fake_vae_mod._fp16_accumulate_wanted is orig_fp16
+    assert fake_mm.intermediate_device is orig_inter_dev
+
+    # Also test override_static_2x2_tiled_vae restoration on exception
+    with pytest.raises(RuntimeError):
+        with override_static_2x2_tiled_vae(
+            fake_vae_mod, tile_size_hw=(640, 960), tile_overlap_hw=(80, 112)
+        ):
+            assert fake_vae_mod.tiled_vae is not orig_tiled_vae
+            raise RuntimeError("abort")
+    assert fake_vae_mod.tiled_vae is orig_tiled_vae
+
+
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed in PATH",
+)
+def test_5d_decode_normalization_padding_crop_and_volume_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 5D->4D decode normalization, mod-16 crop (e.g. 128->120 like 1808->1800), and work_vol.commit()."""
+    # Direct helper check
+    t5 = torch.zeros((1, 9, 16, 24, 3), dtype=torch.float32)
+    assert normalize_decoded_frames_4d(t5).shape == (9, 16, 24, 3)
+    t4 = torch.zeros((9, 16, 24, 3), dtype=torch.float32)
+    assert normalize_decoded_frames_4d(t4).shape == (9, 16, 24, 3)
+    with pytest.raises(ValueError, match="Expected 4D or 5D"):
+        normalize_decoded_frames_4d(torch.zeros((16, 24, 3)))
+
+    # End-to-end 5D decode + padding crop (target_w=120 -> padded_w=128 -> cropped back to 120)
+    src_mkv = tmp_path / "src_crop.mkv"
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=30000/1001",
+            "-frames:v",
+            "9",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p10le",
+            str(src_mkv),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    seen_nvenc_dims: list[tuple[int, int]] = []
+    real_cmd = modal_app.build_stage2_nvenc_cmd
+
+    def cpu_cmd(output: str, *, width: int, height: int, fps) -> list[str]:
+        seen_nvenc_dims.append((width, height))
+        cmd = real_cmd(output, width=width, height=height, fps=fps)
+        assert f"{width}x{height}" in cmd
+        return [*cmd[: cmd.index("-c:v")], "-c:v", "ffv1", "-pix_fmt", "yuv420p10le", output]
+
+    monkeypatch.setattr(modal_app, "build_stage2_nvenc_cmd", cpu_cmd)
+
+    class BackendReturning5D:
+        sm_arch = "sm_120"
+
+        def preprocess(self, resized_padded_fp16: torch.Tensor) -> torch.Tensor:
+            # Confirm mod-16 padding 120 -> 128 was applied
+            assert resized_padded_fp16.shape == (9, 128, 128, 3)
+            self._padded = resized_padded_fp16.float()
+            return self._padded.unsqueeze(0)
+
+        def vae_encode_tiled(
+            self, preprocessed: torch.Tensor, tiles: list[TileBox], *, fp16_conv: bool, max_slice: int
+        ) -> torch.Tensor:
+            return torch.zeros((1, 16, 3, 16, 16), dtype=torch.float32)
+
+        def dit_sample_window(self, latent_window: torch.Tensor, *, seed: int) -> torch.Tensor:
+            return latent_window
+
+        def vae_decode_tiled(
+            self, latents: torch.Tensor, tiles: list[TileBox], *, fp16_conv: bool, max_slice: int
+        ) -> torch.Tensor:
+            # Return 5D [1, T, H_pad=128, W_pad=128, 3]
+            return self._padded.unsqueeze(0)
+
+    out_mkv = tmp_path / "cropped_out.mkv"
+    telemetry = run_seedvr2_video_inference(
+        BackendReturning5D(),
+        video_path=src_mkv,
+        output_stage2_path=out_mkv,
+        target_h=128,
+        target_w=120,
+        fps=NTSC_2997,
+        expected_useful_frames=9,
+        device="cpu",
+    )
+    assert seen_nvenc_dims == [(120, 128)]
+    assert telemetry["verified_frames"] == 9
+    probed = modal_app.probe_video_stream_metadata(out_mkv)
+    assert probed["width"] == 120
+    assert probed["height"] == 128
+    assert probed["nb_read_packets"] == 9
+
+    # Verify process_segment and canary_129f default to 1800x1200 and explicitly call work_vol.commit()
+    proc_raw = modal_app.SeedVR2Worker._get_user_cls().process_segment._get_raw_f()
+    proc_sig = inspect.signature(proc_raw)
+    assert proc_sig.parameters["width"].default == 1800
+    assert proc_sig.parameters["height"].default == 1200
+    assert "work_vol.commit()" in inspect.getsource(proc_raw)
+
+    canary_raw = modal_app.canary_129f._raw_f_
+    canary_sig = inspect.signature(canary_raw)
+    assert canary_sig.parameters["target_w"].default == 1800
+    assert canary_sig.parameters["target_h"].default == 1200
+    canary_src = inspect.getsource(canary_raw)
+    assert "work_vol.commit()" in canary_src
+    assert canary_src.rindex("work_vol.commit()") < canary_src.rindex("return {")
+
+    # Exercise live process_segment commit call with mocked volume & inference
+    commits: list[str] = []
+    monkeypatch.setattr(modal_app, "WORK_MOUNT", str(tmp_path))
+    monkeypatch.setattr(modal_app, "work_vol", SimpleNamespace(commit=lambda: commits.append("commit")))
+
+    job_dir = tmp_path / "job_commit_test"
+    seg_dir = job_dir / "segments"
+    seg_dir.mkdir(parents=True)
+    (seg_dir / "seg_0000.mkv").write_bytes(b"mkv")
+    (job_dir / "stage1_manifest.json").write_text(
+        '{"chunks": [{"segment_index": 0, "mkv_filename": "seg_0000.mkv", '
+        '"useful_start": 0, "useful_end": 9, "trim_left": 0, "trim_right": 0}]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        modal_app,
+        "run_seedvr2_video_inference",
+        lambda *_a, **_kw: {"verified_frames": 9, "output": str(seg_dir / "seg_0000.mp4")},
+    )
+    worker = SimpleNamespace(session=object(), lock=load_versions_lock())
+    res = proc_raw(worker, "job_commit_test", 0)
+    assert res["verified_frames"] == 9
+    assert (seg_dir / "seg_0000.done.json").is_file()
+    assert commits == ["commit"]
+
+def test_atomic_commit_across_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+
+    source = tmp_path / "scratch.mp4"
+    source.write_bytes(b"encoded")
+    dest = tmp_path / "volume" / "segment.mp4"
+    replace = modal_app.os.replace
+
+    def separate_mounts(src: Path, dst: Path) -> None:
+        if src == source:
+            raise OSError(errno.EXDEV, "cross-device link")
+        assert dest.parent in src.parents
+        replace(src, dst)
+
+    monkeypatch.setattr(modal_app.os, "replace", separate_mounts)
+    assert modal_app.atomic_commit_file(source, dest).read_bytes() == b"encoded"
+    assert not source.exists()
+    assert list(dest.parent.iterdir()) == [dest]
+
+
+def test_short_final_dit_window_retains_five_latents_of_overlap() -> None:
+    first, second = plan_dit_passes(321)
+    assert (first.latent_start, first.latent_end) == (0, 80)
+    assert (second.latent_start, second.latent_end) == (75, 81)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+def test_prescale_keeps_sub_8bit_steps_and_pads_short_canary(tmp_path: Path) -> None:
+    source = tmp_path / "ramp.mkv"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+        "nullsrc=s=32x16,format=yuv444p10le,geq=lum=300+X:cb=512:cr=512",
+        "-frames:v", "1", "-c:v", "ffv1", str(source),
+    ], check=True)
+    assert modal_app.count_video_packets(source) == 1
+    ref, padded, _ = modal_app.decode_and_prescale_video(
+        source, target_h=16, target_w=32, max_frames=9, batch_frames=4, device="cpu",
+    )
+    assert ref.shape == (9, 16, 32, 3)
+    assert ref[0, 0, :, 0].unique().numel() > 16
+    assert torch.equal(padded, ref[0:1].expand_as(ref))

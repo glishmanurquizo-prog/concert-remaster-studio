@@ -2419,3 +2419,169 @@ def test_local_audio_cancel_cleans_scratch_and_never_invokes_modal(
     cloud.assert_not_called()
     assert source.read_bytes() == b"original"
     assert db.get_spent_today_usd() == 0
+
+
+@pytest.mark.parametrize(("action", "missing"), [("retry", True), ("resume", False)])
+def test_canary_persists_input_relpath_reuploads_if_missing_on_retry_and_guards_empty(
+    tmp_path: Path, action: str, missing: bool,
+) -> None:
+    """Persist canary input_relpath in SQLite, re-run STAGE-1 if absent on retry, and guard empty locally."""
+    clip = tmp_path / "live_trim_source.mkv"
+    clip.write_bytes(b"canary-real-bytes-0123456789" * 16)
+
+    uploaded_calls: list[tuple[Path, str]] = []
+    remote_files: dict[str, list[tuple[str, int]]] = {}
+    spawn_payloads: list[dict] = []
+
+    def fake_upload(local_p: Path, remote_p: str) -> None:
+        uploaded_calls.append((local_p, remote_p))
+        parent = remote_p.rsplit("/", 1)[0]
+        remote_files.setdefault(parent, []).append((remote_p, local_p.stat().st_size))
+
+    def fake_spawn(**kwargs) -> str:
+        spawn_payloads.append(dict(kwargs))
+        return f"fc-canary-rel-{len(spawn_payloads)}"
+
+    def fake_call_result(call_id: str) -> dict:
+        if call_id == "fc-canary-rel-1":
+            raise RuntimeError("Simulated worker failure on attempt 1")
+        return {
+            "status": "PASS",
+            "verified_frames": 129,
+            "remote_output_relpath": "canary/live_canary_source/live_canary_source_canary_129f.mp4",
+        }
+
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": fake_upload,
+            "volume_listdir_cb": lambda parent: remote_files.get(parent, []),
+            "spawn_canary_cb": fake_spawn,
+            "call_result_cb": fake_call_result,
+            "cancel_call_cb": lambda _cid: None,
+            "download_stream_cb": lambda _rel: [b"mp4-sealed-ok"],
+            "verify_mp4_cb": lambda p: 129 if p.is_file() else 0,
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+    db: StudioDatabase = client.app.state.db
+    orch: ModalOrchestrator = client.app.state.orchestrator
+
+    # Local pre-guard rejects empty input_relpath without touching Modal GPU
+    with pytest.raises(ValueError, match="input_relpath"):
+        orch._invoke_canary_spawn(client=None, canary_kwargs={"input_relpath": ""})
+
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES (
+                'ast_canary_rel_01', ?, 'live_canary_source.mkv', 4.3, 720, 480,
+                30000, 1001, '8:9', '4:3', 'yuv420p', 'ffv1',
+                'none', 0, 129, 1, 'VERDE', 'OK', '{}', '2026-12-09T00:00:00+00:00'
+            )
+            """,
+            (str(clip),),
+        )
+
+    with client:
+        created = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Input Relpath",
+                "asset_ids": ["ast_canary_rel_01"],
+                "preset_id": "canary-129f",
+                "canary_start_sec": 0.25,
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert created.status_code == 201
+        batch_id = created.json()["id"]
+        assert created.json()["vae_accel_mode"] == "eager"
+        assert len(uploaded_calls) == 1
+        persisted_rel = spawn_payloads[0]["input_relpath"]
+        assert persisted_rel
+
+        with db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT input_relpath FROM songs WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            assert row is not None and row["input_relpath"] == persisted_rel
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/batches/{batch_id}", headers=headers).json()["status"] == "failed":
+                break
+            time.sleep(0.02)
+        assert client.get(f"/api/batches/{batch_id}", headers=headers).json()["status"] == "failed"
+
+        if missing:
+            remote_files.clear()
+        else:
+            clip.unlink()
+        retried = client.post(f"/api/batches/{batch_id}/{action}", headers=headers)
+        assert retried.status_code == 200
+        assert len(uploaded_calls) == (2 if missing else 1)
+        assert len(spawn_payloads) == 2
+        assert spawn_payloads[1]["input_relpath"] == persisted_rel
+        assert spawn_payloads[1]["start_sec"] == spawn_payloads[0]["start_sec"] == 0.25
+
+
+def test_safe_deploy_streams_live_lines_with_utf8_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ops/safe_deploy.py streams modal deploy lines live with UTF-8 replace and secret redaction."""
+    from io import StringIO
+
+    from apps.api.services import modal_orchestrator as mo_mod
+    from ops import safe_deploy
+
+    streamed: list[str] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs) -> None:
+            self.cmd = list(cmd)
+            self.kwargs = kwargs
+            assert kwargs["encoding"] == "utf-8"
+            assert kwargs["errors"] == "replace"
+            assert kwargs["env"]["PYTHONUNBUFFERED"] == "1"
+            self.stdout = StringIO("Building image ✓\nToken ak-secret-live-token-999\nDeployed ok\n")
+
+        def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(mo_mod.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(
+        mo_mod,
+        "_default_cmd_runner",
+        lambda cmd, _timeout, _env=None: (0, "[]", "") if cmd[1:3] == ["container", "list"] else (0, "", ""),
+    )
+
+    settings = StudioSettings(
+        db_path=tmp_path / "studio.db",
+        vault_path=tmp_path / "vault.enc",
+        outputs_dir=tmp_path / "outputs",
+    )
+    report = asyncio.run(
+        safe_deploy.run_safe_deploy(
+            settings=settings,
+            poll_interval_s=0.0,
+            on_deploy_line=streamed.append,
+        )
+    )
+    assert report["deployed"] is True
+    assert len(streamed) == 3
+    assert "Building image ✓" in streamed[0]
+    assert "ak-secret-live-token-999" not in streamed[1]
+    assert "[REDACTED]" in streamed[1]
+    assert "Deployed ok" in streamed[2]

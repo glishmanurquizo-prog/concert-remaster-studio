@@ -44,6 +44,7 @@ async def run_safe_deploy(
     cancel_call_cb: Callable[[str], None] | None = None,
     poll_interval_s: float = 1.0,
     max_poll_attempts: int = 5,
+    on_deploy_line: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Drain queues in SQLite + Modal, verify 0 live containers, and deploy ``modal_app.py``."""
     cfg = settings or StudioSettings()
@@ -62,17 +63,20 @@ async def run_safe_deploy(
     )
 
     return await orchestrator.redeploy_modal_app(
-        reason=reason, max_poll_attempts=max_poll_attempts, poll_interval_s=poll_interval_s,
+        reason=reason,
+        max_poll_attempts=max_poll_attempts,
+        poll_interval_s=poll_interval_s,
+        on_deploy_line=on_deploy_line,
     )
 
 
 def _print_console(message: str, stream: TextIO) -> None:
     try:
-        print(message, file=stream)
+        print(message, file=stream, flush=True)
     except UnicodeEncodeError as exc:
         encoding = exc.encoding
         escaped = message.encode(encoding, errors="backslashreplace").decode(encoding)
-        print(escaped, file=stream)
+        print(escaped, file=stream, flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -93,7 +97,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        report = asyncio.run(run_safe_deploy(reason=args.reason))
+        report = asyncio.run(
+            run_safe_deploy(
+                reason=args.reason,
+                on_deploy_line=lambda line: _print_console(line, sys.stdout),
+            )
+        )
     except Exception as exc:
         _print_console(f"[SAFE-DEPLOY] ERROR: {redact_modal_cli_output(str(exc))}", sys.stderr)
         return 1

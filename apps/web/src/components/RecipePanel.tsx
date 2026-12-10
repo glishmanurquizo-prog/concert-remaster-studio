@@ -167,9 +167,9 @@ const VAE_ACCEL_OPTIONS: Array<{
   label: string;
   hint: string;
 }> = [
-  { value: "compiled_graph", label: "compiled_graph", hint: "Compile + Grafos INIT/ACTIVE + Mega-Cache" },
-  { value: "compiled", label: "compiled", hint: "Solo torch.compile max-autotune" },
-  { value: "eager", label: "eager", hint: "Reversion segura sin compilador" },
+  { value: "eager", label: "eager", hint: "Default seguro · slice8 + VRAM sin cuelgues" },
+  { value: "compiled", label: "compiled", hint: "torch.compile default (ATen Conv3D)" },
+  { value: "compiled_graph", label: "compiled_graph", hint: "Compile default + Grafos INIT/ACTIVE" },
 ];
 
 const VAE_DECODER_BACKEND_OPTIONS: Array<{
@@ -265,7 +265,7 @@ export function RecipePanel({
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
   const [vsrRoutingMode, setVsrRoutingMode] = useState<VsrRoutingMode>("fixed_2_5x");
-  const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>("compiled_graph");
+  const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>("eager");
   const [cloudProvider, setCloudProvider] = useState<CloudProvider>("modal");
   const [vaeDecoderBackend, setVaeDecoderBackend] = useState<VaeDecoderBackend>("compiled_graph");
   const [audioProfile, setAudioProfile] = useState<AudioProfile>("purista");

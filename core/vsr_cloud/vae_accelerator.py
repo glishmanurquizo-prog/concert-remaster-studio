@@ -7,13 +7,14 @@ Implements safe Blackwell (``sm_120``) Causal 3D VAE acceleration without breaki
   runtime under ``/work/.mega_cache/{key}/`` (never touched at Modal image build time).
 - Portable Mega-Cache via ``torch.compiler.load_cache_artifacts(...)`` on worker enter and
   atomic ``torch.compiler.save_cache_artifacts()`` + Volume commit after cold compilation.
-- Controlled Causal 3D VAE compilation (``mode="max-autotune-no-cudagraphs"``) combined with
+- Controlled Causal 3D VAE compilation (``mode="default"`` with ATen Conv3D backend and
+  disabled ``coordinate_descent_tuning``) combined with
   exactly **2 manual static CUDA Graphs (``INIT`` and ``ACTIVE``)** per tile resolution
   (``640x960`` for ``2.5x``, ``512x752`` for ``2.0x``) over pre-allocated static buffers on
   ``cuda:0``, exploiting ``pad_frames_to_causal_slice8`` (``29 + 32*(S-1)``) and
   ``InflatedCausalConv3d.memory_limit = float("inf")``.
-- Safe rollback switch ``VAE_ACCEL_MODE`` (``"compiled_graph"`` | ``"compiled"`` | ``"eager"``)
-  with automatic clean fallback to ``"eager"`` and explicit telemetry if any kernel fails.
+- Safe default ``VAE_ACCEL_MODE="eager"`` (with explicit ``"compiled"`` and ``"compiled_graph"``
+  opt-in modes) and automatic clean fallback to ``"eager"`` with explicit telemetry if any kernel fails.
 
 Hard Bans Preserved:
 - ZERO ``@torch.inference_mode()`` (strictly ``@torch.no_grad()``).
@@ -41,7 +42,7 @@ import torch
 
 VaeAccelMode = Literal["compiled_graph", "compiled", "eager"]
 VALID_VAE_ACCEL_MODES: tuple[VaeAccelMode, ...] = ("compiled_graph", "compiled", "eager")
-DEFAULT_VAE_ACCEL_MODE: VaeAccelMode = "compiled_graph"
+DEFAULT_VAE_ACCEL_MODE: VaeAccelMode = "eager"
 
 # Supported static 2x2 tile resolutions (H, W) in pixels for 2.5x and 2.0x canvases
 TILE_HW_2_5X: tuple[int, int] = (640, 960)
@@ -174,12 +175,15 @@ VaeCachePhase = Literal["encode", "decode"]
 
 
 def configure_inductor_conv_backends() -> bool:
-    """Force ATen (cuDNN) for Conv3D autotune; keep GEMM backends and Triton fusion intact."""
+    """Force ATen (cuDNN) for Conv3D autotune and disable coordinate_descent_tuning on Blackwell."""
     os.environ["TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS"] = "ATEN"
+    os.environ["TORCHINDUCTOR_COORDINATE_DESCENT_TUNING"] = "0"
     try:
         import torch._inductor.config as inductor_config
     except Exception:
         return False
+    if hasattr(inductor_config, "coordinate_descent_tuning"):
+        inductor_config.coordinate_descent_tuning = False
     if hasattr(inductor_config, "max_autotune_conv_backends"):
         inductor_config.max_autotune_conv_backends = "ATEN"
         return True
@@ -767,13 +771,14 @@ class VaeSiliconAccelerator:
         self.fallback_reason = reason
         self._graphs.clear()
         self._compiled_callables.clear()
+        print(f"[VAE-ACCEL] fallback_to_eager reason={reason}", flush=True)
 
     def get_compiled_callable(
         self,
         key: str,
         fn: Callable[..., Any],
     ) -> Callable[..., Any]:
-        """Compile a Causal 3D VAE slice callable with ``max-autotune-no-cudagraphs``."""
+        """Compile a Causal 3D VAE slice callable with fast ``mode="default"`` (ATen Conv3D)."""
         if self.effective_mode == "eager":
             return fn
         cached = self._compiled_callables.get(key)
@@ -783,18 +788,27 @@ class VaeSiliconAccelerator:
             self._degrade_to_eager("torch.compile no disponible; degradacion limpia a eager.")
             return fn
         t0 = time.monotonic()
+        print(
+            f"[VAE-ACCEL] compile_start key={key} mode={self.effective_mode} torch_compile_mode=default",
+            flush=True,
+        )
         try:
             if not configure_inductor_conv_backends():
                 raise RuntimeError("No se pudo fijar el backend de convolucion Inductor en ATEN.")
             compiled = self._compile_fn(
                 fn,
-                mode="max-autotune-no-cudagraphs",
+                mode="default",
                 fullgraph=False,
                 dynamic=False,
             )
             self._compiled_callables[key] = compiled
             self._dirty_cache = True
-            self.compile_s += time.monotonic() - t0
+            elapsed_s = time.monotonic() - t0
+            self.compile_s += elapsed_s
+            print(
+                f"[VAE-ACCEL] compile_done key={key} elapsed_s={elapsed_s:.2f}",
+                flush=True,
+            )
             return compiled
         except Exception as exc:
             self._degrade_to_eager(
@@ -951,6 +965,12 @@ class VaeSiliconAccelerator:
         exec_fn: Callable[[torch.Tensor, list[torch.Tensor]], tuple[torch.Tensor, list[torch.Tensor]]],
         phase: Literal["encode", "decode"],
     ) -> _CapturedSliceGraph:
+        t_cap0 = time.monotonic()
+        stage_tag = "graph_capture_init" if stage == "INIT" else "graph_capture_active"
+        print(
+            f"[VAE-ACCEL] {stage_tag} start phase={phase} key={gkey} shape={tuple(sample_slice.shape)}",
+            flush=True,
+        )
         static_in = sample_slice.detach().clone().contiguous()
         static_cache_in = [c.detach().clone().contiguous() for c in sample_cache]
 
@@ -967,6 +987,10 @@ class VaeSiliconAccelerator:
                 dst_c.copy_(src_c)
 
         graph = self._graph_backend.capture(_graph_body, static_in.device)
+        print(
+            f"[VAE-ACCEL] {stage_tag} done phase={phase} key={gkey} elapsed_s={time.monotonic() - t_cap0:.2f}",
+            flush=True,
+        )
         return _CapturedSliceGraph(
             key=gkey,
             stage=stage,
@@ -1042,7 +1066,13 @@ class VaeSiliconAccelerator:
             root_module, conv_cls=conv_cls, device=tiles_5d[0].device
         )
         results: list[torch.Tensor] = []
-        for tile in tiles_5d:
+        total_tiles = len(tiles_5d)
+        for idx, tile in enumerate(tiles_5d, start=1):
+            t_tile0 = time.monotonic()
+            print(
+                f"[VAE-ACCEL] {phase} tile {idx}/{total_tiles} start shape={tuple(tile.shape)}",
+                flush=True,
+            )
             tile_cache = cache_factory() if callable(cache_factory) else None
             out = self.run_adapted_causal_tile(
                 tile,
@@ -1053,6 +1083,10 @@ class VaeSiliconAccelerator:
                 adapter=adapter,
                 cache_obj=tile_cache,
                 forward_fn=forward_fn,
+            )
+            print(
+                f"[VAE-ACCEL] {phase} tile {idx}/{total_tiles} done elapsed_s={time.monotonic() - t_tile0:.2f}",
+                flush=True,
             )
             results.append(out)
         return results

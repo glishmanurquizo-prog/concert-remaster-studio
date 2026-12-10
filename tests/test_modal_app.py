@@ -60,9 +60,8 @@ def test_versions_lock_matches_empirically_verified_sha_and_silicon() -> None:
     assert lock.runtime.pytorch_index_url == "https://download.pytorch.org/whl/cu130"
     assert lock.runtime.nvidia_driver_capabilities == "compute,video,utility"
 
-    # Empirically verified today: sm_120 enables fp16_conv3d in VAEEncode & VAEDecode;
-    # sm_100 (B200) disables it in VAEEncode.
-    assert should_enable_vae_fp16_conv3d("encode", "sm_120", lock) is True
+    # Both silicon profiles enable fp16_conv3d for decode only.
+    assert should_enable_vae_fp16_conv3d("encode", "sm_120", lock) is False
     assert should_enable_vae_fp16_conv3d("decode", "sm_120", lock) is True
     assert should_enable_vae_fp16_conv3d("encode", "sm_100", lock) is False
     assert should_enable_vae_fp16_conv3d("decode", "sm_100", lock) is True
@@ -118,7 +117,7 @@ def test_vae_phase_guard_toggles_and_restores_cleanly() -> None:
     sample_fp16 = torch.zeros((1, 3, 1, 16, 16), dtype=torch.float16)
     sample_fp32 = torch.zeros((1, 3, 1, 16, 16), dtype=torch.float32)
 
-    with vae_phase_guard(fake_vae, phase="encode", sm_arch="sm_120") as enabled:
+    with vae_phase_guard(fake_vae, phase="decode", sm_arch="sm_120") as enabled:
         assert enabled is True
         assert callable(fake_vae._fp16_accumulate_wanted)
         assert callable(fake_vae._offload_caches_for)
@@ -545,7 +544,7 @@ def test_end_to_end_real_video_inference_without_pt_files(
             fp16_conv: bool,
             max_slice: int,
         ) -> torch.Tensor:
-            assert fp16_conv is True
+            assert fp16_conv is False
             assert max_slice == 8
             assert len(tiles) == 4
             self.calls.append("encode")
@@ -593,7 +592,7 @@ def test_end_to_end_real_video_inference_without_pt_files(
     assert telemetry["verified_frames"] == 13
     assert telemetry["visual_gate"]["passed"] is True
     assert telemetry["peak_host_ram_gib"] > 0.0
-    assert telemetry["vae_encode_fp16_conv3d"] is True
+    assert telemetry["vae_encode_fp16_conv3d"] is False
     assert telemetry["vae_decode_fp16_conv3d"] is True
     assert out_mkv.is_file()
 
@@ -1267,6 +1266,15 @@ def test_modal_images_never_write_into_volume_mount_paths(
         rec = builder_fn(lock)
         assert isinstance(rec, _RecordingImage)
 
+        if builder_name == "blackwell_image":
+            assert modal_app.DEFAULT_VAE_ACCEL_MODE == "eager"
+            layer_ops = [
+                (op, args) for op, args, _ in rec.ops if not op.startswith("add_local_")
+            ]
+            assert layer_ops[-1] == (
+                "env", ({"PYTHONPATH": modal_app.APP_CODE_DIR, **modal_app.BLACKWELL_ENV},),
+            )
+
         sanitize_idx: int | None = None
         first_add_local_idx: int | None = None
         saw_app_workdir = False
@@ -1560,3 +1568,24 @@ def test_canary_timeout_480() -> None:
     config = {kw.arg: kw.value for kw in canary.decorator_list[0].keywords}
     assert ast.literal_eval(config["timeout"]) == 480
     assert ast.literal_eval(config["scaledown_window"]) == 5
+
+
+def test_trace_vae_tiles_and_phase_done_logs(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify live tile 1/4..4/4 progress logging on ComfySeedVR2Session._trace_vae_tiles."""
+    import torch
+
+    session = modal_app.ComfySeedVR2Session(lock=load_versions_lock())
+
+    class _FakeRoot:
+        def slicing_encode(self, tile: torch.Tensor) -> torch.Tensor:
+            return tile
+
+    session.vae = SimpleNamespace(first_stage_model=_FakeRoot())
+    with session._trace_vae_tiles("encode", total_tiles=4):
+        for _ in range(4):
+            session.vae.first_stage_model.slicing_encode(torch.zeros((1, 3, 29, 8, 8)))
+
+    captured = capsys.readouterr().out
+    for idx in range(1, 5):
+        assert f"[VAEEncode] tile {idx}/4 start" in captured
+        assert f"[VAEEncode] tile {idx}/4 done" in captured

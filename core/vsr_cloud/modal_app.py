@@ -10,8 +10,8 @@ SeedVR2-3B MXFP8 inference (zero pre-generated ``.pt`` dependencies):
   Hot RTX Seal (``p7 -tune hq -multipass fullres -spatial-aq 1 -aq-strength 8 -temporal-aq 0``).
 - Resident ComfyUI Headless worker (``SeedVR2Worker``) loading ``seedvr2_ema_vae_fp16.safetensors``
   and ``seedvr2_3b_mxfp8.safetensors`` once in VRAM via ``mm.load_models_gpu([vae.patcher, dit])``.
-- ``sm_120`` (RTX-PRO-6000) enables ``comfy_kitchen.fp16_conv3d`` in both VAEEncode (-11.7%,
-  55.05 dB PSNR, ``slice=8``) and VAEDecode with static 2x2 tiles (640x960, ov=(80, 112));
+- ``sm_120`` (RTX-PRO-6000) enables ``comfy_kitchen.fp16_conv3d`` in VAEDecode
+  with static 2x2 tiles (640x960, ov=(80, 112), ``slice=8``);
   ``sm_100`` (B200, ``slice=12``) disables it in VAEEncode.
 - Visual anti-black / anti-NaN gate (24 sampled frames: finite >= 0.9999, mean >= 0.008,
   std >= 0.004), 8-frame ``P010LE`` Oklab streaming, ``ffprobe -count_packets`` validation
@@ -89,7 +89,7 @@ try:
 except ImportError:  # pragma: no cover - CPU-only Modal container without torch
     DEFAULT_VAE_DECODER_BACKEND = "compiled_graph"  # type: ignore[assignment]
     PINNED_TENSORRT_SPEC = "tensorrt-cu13==10.15.1.29"
-    DEFAULT_VAE_ACCEL_MODE = "compiled_graph"  # type: ignore[assignment]
+    DEFAULT_VAE_ACCEL_MODE = "eager"  # type: ignore[assignment]
     FALLBACK_NVENC_PRESET = "p6"
     StatefulTrtVaeDecoder = None  # type: ignore[assignment,misc]
     VaeSiliconAccelerator = None  # type: ignore[assignment,misc]
@@ -234,6 +234,7 @@ BLACKWELL_ENV: dict[str, str] = {
     "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
     # Triton Conv3D autotune was ~180 s of useless work on sm_120: force ATen/cuDNN for convs.
     "TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS": "ATEN",
+    "TORCHINDUCTOR_COORDINATE_DESCENT_TUNING": "0",
     # Image-level default is build-safe scratch; configure_runtime_cache_dirs() re-points it to
     # /work/.inductor_cache inside the running container once the Volume is mounted.
     "TORCHINDUCTOR_CACHE_DIR": BUILD_SCRATCH_ENV["TORCHINDUCTOR_CACHE_DIR"],
@@ -595,7 +596,7 @@ def should_enable_vae_fp16_conv3d(
 ) -> bool:
     """Determine whether ``comfy_kitchen.fp16_conv3d`` should be active for a VAE phase.
 
-    - ``sm_120`` (RTX-PRO-6000): enabled for both ``encode`` (-11.7%, 55.05 dB) and ``decode``.
+    - ``sm_120`` (RTX-PRO-6000): enabled for ``decode``; encode measured below the ADR-01 PSNR threshold.
     - ``sm_100`` (B200): enabled for ``decode`` ONLY; disabled for ``encode`` (+23% regression).
     """
     cfg = lock or load_versions_lock()
@@ -2477,6 +2478,50 @@ class ComfySeedVR2Session:
             else:
                 setattr(root, method, old_override)
 
+    @contextlib.contextmanager
+    def _trace_vae_tiles(
+        self, phase: Literal["encode", "decode"], total_tiles: int = 4
+    ) -> Iterator[None]:
+        """Log live per-tile progress (tile 1/4..4/4) around ComfyUI slicing_encode/slicing_decode."""
+        root = getattr(self.vae, "first_stage_model", None)
+        method = f"slicing_{phase}"
+        current = getattr(root, method, None) if root is not None else None
+        if root is None or not callable(current):
+            yield
+            return
+
+        tag = "VAEEncode" if phase == "encode" else "VAEDecode"
+        counter = 0
+
+        def _traced(*args: Any, **kwargs: Any) -> Any:
+            nonlocal counter
+            counter += 1
+            tile_idx = counter
+            t_tile0 = time.monotonic()
+            shape_info = tuple(args[0].shape) if args and hasattr(args[0], "shape") else ()
+            print(
+                f"[{tag}] tile {tile_idx}/{total_tiles} start shape={shape_info}",
+                flush=True,
+            )
+            out = current(*args, **kwargs)
+            print(
+                f"[{tag}] tile {tile_idx}/{total_tiles} done elapsed_s={time.monotonic() - t_tile0:.2f}",
+                flush=True,
+            )
+            return out
+
+        vars_root = vars(root)
+        old_override = vars_root.get(method, _MISSING)
+        setattr(root, method, _traced)
+        try:
+            yield
+        finally:
+            if old_override is _MISSING:
+                with contextlib.suppress(AttributeError):
+                    delattr(root, method)
+            else:
+                setattr(root, method, old_override)
+
     def _run_vae_with_oom_fallback(
         self,
         fn: Any,
@@ -2485,15 +2530,20 @@ class ComfySeedVR2Session:
         max_slice: int,
         phase: Literal["encode", "decode"] = "encode",
         tile_hw: tuple[int, int] = (640, 960),
+        total_tiles: int = 4,
     ) -> Any:
         import torch
 
         accel = self.vae_accelerator
         try:
-            with configure_vae_phase(
-                self.vae_mod, fp16_conv=fp16_conv, no_offload=True, max_slice=max_slice,
-                gpu_storage=True, mm_module=self.mm, vae_object=self.vae,
-            ), self._override_causal_slicing(phase, max_slice) as adapted:
+            with (
+                configure_vae_phase(
+                    self.vae_mod, fp16_conv=fp16_conv, no_offload=True, max_slice=max_slice,
+                    gpu_storage=True, mm_module=self.mm, vae_object=self.vae,
+                ),
+                self._override_causal_slicing(phase, max_slice) as adapted,
+                self._trace_vae_tiles(phase, total_tiles=total_tiles),
+            ):
                 if adapted:
                     return fn()
         except Exception as exc:
@@ -2512,20 +2562,26 @@ class ComfySeedVR2Session:
                         self.vae, phase=phase, tile_hw=tile_hw,
                         conv_cls=getattr(self.vae_mod, "InflatedCausalConv3d", None),
                     ),
+                    self._trace_vae_tiles(phase, total_tiles=total_tiles),
                 ):
                     return fn()
             except Exception as exc:
-                print(f"[ADR-10] Respaldo {phase}: {exc}", flush=True)
+                if accel.effective_mode != "eager":
+                    accel._degrade_to_eager(f"Respaldo compilado {phase} fallo: {exc}")
+                print(f"[ADR-10] Respaldo {phase} -> eager: {exc}", flush=True)
 
         try:
-            with configure_vae_phase(
-                self.vae_mod,
-                fp16_conv=fp16_conv,
-                no_offload=True,
-                max_slice=max_slice,
-                gpu_storage=True,
-                mm_module=self.mm,
-                vae_object=self.vae,
+            with (
+                configure_vae_phase(
+                    self.vae_mod,
+                    fp16_conv=fp16_conv,
+                    no_offload=True,
+                    max_slice=max_slice,
+                    gpu_storage=True,
+                    mm_module=self.mm,
+                    vae_object=self.vae,
+                ),
+                self._trace_vae_tiles(phase, total_tiles=total_tiles),
             ):
                 return fn()
         except torch.cuda.OutOfMemoryError:
@@ -2534,14 +2590,17 @@ class ComfySeedVR2Session:
         torch.cuda.empty_cache()
         gc.collect()
         safe_slice = max(2, max_slice // 2)
-        with configure_vae_phase(
-            self.vae_mod,
-            fp16_conv=fp16_conv,
-            no_offload=False,
-            max_slice=safe_slice,
-            gpu_storage=False,
-            mm_module=self.mm,
-            vae_object=self.vae,
+        with (
+            configure_vae_phase(
+                self.vae_mod,
+                fp16_conv=fp16_conv,
+                no_offload=False,
+                max_slice=safe_slice,
+                gpu_storage=False,
+                mm_module=self.mm,
+                vae_object=self.vae,
+            ),
+            self._trace_vae_tiles(phase, total_tiles=total_tiles),
         ):
             return fn()
 
@@ -2600,7 +2659,12 @@ class ComfySeedVR2Session:
             return latents
 
         return self._run_vae_with_oom_fallback(
-            _call, fp16_conv=fp16_conv, max_slice=max_slice, phase="encode", tile_hw=tile_size_hw
+            _call,
+            fp16_conv=fp16_conv,
+            max_slice=max_slice,
+            phase="encode",
+            tile_hw=tile_size_hw,
+            total_tiles=max(1, len(tiles)),
         )
 
     def dit_sample_window(self, latent_window: Tensor, *, seed: int) -> Tensor:
@@ -2667,7 +2731,12 @@ class ComfySeedVR2Session:
             return normalize_decoded_frames_4d(out)
 
         return self._run_vae_with_oom_fallback(
-            _call, fp16_conv=fp16_conv, max_slice=max_slice, phase="decode", tile_hw=tile_size_hw
+            _call,
+            fp16_conv=fp16_conv,
+            max_slice=max_slice,
+            phase="decode",
+            tile_hw=tile_size_hw,
+            total_tiles=max(1, len(tiles)),
         )
 
 
@@ -2767,7 +2836,7 @@ def run_seedvr2_video_inference(
     gc.collect()
     mem.sample()
 
-    # 3. VAEEncodeTiled (sm_120: fp16_conv3d=True, slice=8; sm_100: fp16_conv3d=False, slice=12)
+    # 3. VAEEncodeTiled (sm_120: slice=8; sm_100: slice=12)
     tiles = resolve_static_2x2_tiles_for_canvas(padded_h, padded_w)
     encode_fp16 = should_enable_vae_fp16_conv3d("encode", backend.sm_arch, cfg)
     decode_fp16 = should_enable_vae_fp16_conv3d("decode", backend.sm_arch, cfg)
@@ -2787,6 +2856,10 @@ def run_seedvr2_video_inference(
         max_slice=max_slice,
     )
     vae_encode_s = round(time.monotonic() - t_enc0, 4)
+    print(
+        f"[VAEEncode] VAEEncode done elapsed_s={vae_encode_s:.2f} latents={tuple(encoded_latents.shape)}",
+        flush=True,
+    )
     _save_mega_cache_incremental(backend, "encode", mega_cache_commit_cb)
     del preprocessed
     gc.collect()
@@ -2809,6 +2882,10 @@ def run_seedvr2_video_inference(
     del encoded_latents
     stitched_latents = blend_latent_windows_fp32(window_outputs, total_latents=total_latents)
     dit_s = round(time.monotonic() - t_dit0, 4)
+    print(
+        f"[DiT] DiT done elapsed_s={dit_s:.2f} passes={len(dit_passes)} latents={total_latents}",
+        flush=True,
+    )
     del window_outputs
     if vae_latents > total_latents:
         tail = stitched_latents[:, :, -1:].expand(-1, -1, vae_latents - total_latents, -1, -1)
@@ -2827,6 +2904,10 @@ def run_seedvr2_video_inference(
         max_slice=max_slice,
     )
     vae_decode_s = round(time.monotonic() - t_dec0, 4)
+    print(
+        f"[VAEDecode] VAEDecode done elapsed_s={vae_decode_s:.2f}",
+        flush=True,
+    )
     _save_mega_cache_incremental(backend, "decode", mega_cache_commit_cb)
     del stitched_latents
 
@@ -3071,7 +3152,9 @@ def _resolve_local_core_dir() -> Path:
 IMAGE_CODE_IGNORE: tuple[str, ...] = ("**/__pycache__", "**/__pycache__/**", "**/*.pyc", "**/*.pyo")
 
 
-def _attach_core_and_lockfile(image: modal.Image, lock_source: Path) -> modal.Image:
+def _attach_core_and_lockfile(
+    image: modal.Image, lock_source: Path, *, runtime_env: dict[str, str] | None = None
+) -> modal.Image:
     """Finalize image layout: wipe Volume mount points, then attach code under ``/app`` only.
 
     Order matters: ``run_commands``/``workdir``/``env`` are build layers and must precede the
@@ -3080,7 +3163,7 @@ def _attach_core_and_lockfile(image: modal.Image, lock_source: Path) -> modal.Im
     return (
         image.run_commands(VOLUME_MOUNT_SANITIZE_COMMAND)
         .workdir(APP_CODE_DIR)
-        .env({"PYTHONPATH": APP_CODE_DIR})
+        .env({"PYTHONPATH": APP_CODE_DIR, **(runtime_env or {})})
         .add_local_dir(
             _resolve_local_core_dir(),
             remote_path=f"{APP_CODE_DIR}/core",
@@ -3429,7 +3512,6 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
     base = (
         modal.Image.debian_slim(python_version=lock.runtime.python_version)
         .apt_install("git", "curl", "ffmpeg", "libgl1", "libglib2.0-0")
-        .env(BLACKWELL_ENV)
         .pip_install(
             "torch",
             "torchvision",
@@ -3477,7 +3559,7 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             "rm -rf /tmp/build_inductor_cache /tmp/build_triton_cache /tmp/build_xdg_cache /tmp/build_hf_home",
         )
     )
-    return _attach_core_and_lockfile(base, lock_source)
+    return _attach_core_and_lockfile(base, lock_source, runtime_env=BLACKWELL_ENV)
 
 
 cpu_image = _build_cpu_image(_LOCK)

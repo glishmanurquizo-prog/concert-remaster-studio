@@ -165,7 +165,7 @@ class StudioDatabase:
             ("audio_profile", "TEXT NOT NULL DEFAULT 'purista'"),
             ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
             ("vsr_routing_mode", "TEXT NOT NULL DEFAULT 'fixed_2_5x'"),
-            ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'compiled_graph'"),
+            ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'eager'"),
             ("cloud_provider", "TEXT NOT NULL DEFAULT 'modal'"),
             ("vae_decoder_backend", "TEXT NOT NULL DEFAULT 'compiled_graph'"),
         )
@@ -184,22 +184,18 @@ class StudioDatabase:
 
     def _ensure_song_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add Phase 2 QA / canary offset columns for pre-existing SQLite DBs."""
-        existing = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(songs);").fetchall()
-        }
         additions = (
             ("canary_start_sec", "REAL NOT NULL DEFAULT 0.0"),
             ("qa_report_path", "TEXT"),
             ("telemetry_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("input_relpath", "TEXT"),
         )
-        missing = [(col, ddl) for col, ddl in additions if col not in existing]
-        if not missing:
-            return
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            for col, ddl in missing:
-                conn.execute(f"ALTER TABLE songs ADD COLUMN {col} {ddl};")
+            existing = {str(row["name"]) for row in conn.execute("PRAGMA table_info(songs);")}
+            for col, ddl in additions:
+                if col not in existing:
+                    conn.execute(f"ALTER TABLE songs ADD COLUMN {col} {ddl};")
             conn.execute("COMMIT;")
         except Exception:
             if conn.in_transaction:

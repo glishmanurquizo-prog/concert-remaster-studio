@@ -140,7 +140,7 @@ class BatchEstimateRequest(BaseModel):
         default_factory=lambda: ["mkv_flac", "mp4_aac"]
     )
     vsr_routing_mode: Literal["fixed_2_5x", "adaptive_2x_2_5x", "fixed_2_0x"] = "fixed_2_5x"
-    vae_accel_mode: Literal["compiled_graph", "compiled", "eager"] = "compiled_graph"
+    vae_accel_mode: Literal["compiled_graph", "compiled", "eager"] = "eager"
     cloud_provider: Literal["modal", "nebius_ondemand", "nebius_spot_capped"] = "modal"
     vae_decoder_backend: Literal["compiled_graph", "tensorrt_fp16"] = "compiled_graph"
 

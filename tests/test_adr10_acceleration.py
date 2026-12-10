@@ -542,22 +542,102 @@ def test_api_finops_adaptive_routing_reduces_estimate_and_persists_modes(tmp_pat
 
 
 def test_blackwell_env_and_accelerator_force_aten_conv_autotune(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     import torch._inductor.config as ic
 
     assert modal_app.BLACKWELL_ENV["TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS"] == "ATEN"
+    assert modal_app.BLACKWELL_ENV["TORCHINDUCTOR_COORDINATE_DESCENT_TUNING"] == "0"
     monkeypatch.setenv("TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS", "TRITON")
-    calls: list[str] = []
+    calls: list[dict[str, Any]] = []
 
-    def compile_fn(fn: Callable[..., Any], **_kwargs: Any) -> Callable[..., Any]:
+    def compile_fn(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
         assert os.environ["TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS"] == "ATEN"
         assert ic.max_autotune_conv_backends == "ATEN"
-        calls.append("compile")
+        if hasattr(ic, "coordinate_descent_tuning"):
+            assert ic.coordinate_descent_tuning is False
+        calls.append(dict(kwargs))
         return fn
 
-    with ic.patch(max_autotune_conv_backends="TRITON"):
-        accel = VaeSiliconAccelerator(work_mount=tmp_path, compile_fn=compile_fn)
+    # Default mode must be eager (safe without torch.compile)
+    default_accel = VaeSiliconAccelerator(work_mount=tmp_path, compile_fn=compile_fn)
+    assert default_accel.requested_mode == "eager"
+    assert default_accel.effective_mode == "eager"
+    default_accel.get_compiled_callable("encode", lambda x: x)
+    assert calls == []
+
+    # Explicit compiled / compiled_graph must use mode="default" (never max-autotune-no-cudagraphs)
+    patch_kwargs: dict[str, Any] = {"max_autotune_conv_backends": "TRITON"}
+    if hasattr(ic, "coordinate_descent_tuning"):
+        patch_kwargs["coordinate_descent_tuning"] = True
+    with ic.patch(**patch_kwargs):
+        accel = VaeSiliconAccelerator(mode="compiled", work_mount=tmp_path, compile_fn=compile_fn)
         accel.get_compiled_callable("encode", lambda x: x)
         accel.get_compiled_callable("decode", lambda x: x)
-    assert calls == ["compile", "compile"]
+    assert [c.get("mode") for c in calls] == ["default", "default"]
+    out = capsys.readouterr().out
+    assert "[VAE-ACCEL] compile_start key=encode" in out
+    assert "[VAE-ACCEL] compile_done key=encode" in out
+
+
+def test_vae_accelerator_live_progress_logs_and_graph_replay_watchdog(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify compile/graph/tile live logs and immediate eager fallback on replay failure."""
+    tiles = [torch.rand((1, 3, 61, 8, 8), dtype=torch.float16) for _ in range(4)]
+
+    class _SimpleCausalMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * 0.5
+
+    mod = _SimpleCausalMod()
+
+    def _assert_default_compile(fn: Callable[..., Any], **kw: Any) -> Callable[..., Any]:
+        assert kw.get("mode") == "default"
+        return fn
+
+    accel = VaeSiliconAccelerator(
+        mode="compiled_graph",
+        work_mount=tmp_path,
+        graph_backend=_FakeGraphBackend(),
+        compile_fn=_assert_default_compile,
+    )
+    outs = accel.run_adapted_2x2_tiles(
+        tiles, mod, phase="encode", tile_hw=(640, 960), slice_latents=8
+    )
+    assert len(outs) == 4
+    logs = capsys.readouterr().out
+    assert "[VAE-ACCEL] compile_start" in logs
+    assert "[VAE-ACCEL] compile_done" in logs
+    assert "[VAE-ACCEL] graph_capture_init" in logs
+    assert "[VAE-ACCEL] graph_capture_active" in logs
+    for idx in range(1, 5):
+        assert f"tile {idx}/4" in logs
+
+    # Watchdog: replay failure must immediately degrade to eager without aborting the batch
+    class _BrokenReplayGraph:
+        def replay(self) -> None:
+            raise RuntimeError("CUDA graph replay failure simulated")
+
+    class _BrokenGraphBackend:
+        def is_available(self, device: torch.device) -> bool:
+            return True
+
+        def capture(self, fn: Callable[[], None], device: torch.device) -> Any:
+            fn()
+            return _BrokenReplayGraph()
+
+    watchdog_accel = VaeSiliconAccelerator(
+        mode="compiled_graph",
+        work_mount=tmp_path,
+        graph_backend=_BrokenGraphBackend(),
+        compile_fn=lambda fn, **_kw: fn,
+    )
+    res = watchdog_accel.run_adapted_2x2_tiles(
+        tiles[:1], mod, phase="decode", tile_hw=(640, 960), slice_latents=8
+    )
+    assert len(res) == 1
+    tel = watchdog_accel.snapshot_telemetry()
+    assert tel.vae_accel_requested == "compiled_graph"
+    assert tel.vae_accel_mode == "eager"
+    assert tel.fallback_reason is not None and "eager" in tel.fallback_reason.lower()

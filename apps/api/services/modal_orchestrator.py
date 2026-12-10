@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1011,6 +1012,78 @@ class ModalOrchestrator:
             tag="STAGE-1",
         )
 
+    def _volume_path_exists(
+        self,
+        remote_relpath: str,
+        *,
+        client: modal.Client | None = None,
+    ) -> bool:
+        """Check whether ``remote_relpath`` exists as a non-empty file in Modal Volume v2."""
+        norm_rel = str(remote_relpath or "").strip().strip("/")
+        if not norm_rel:
+            return False
+        parent = PurePosixPath(norm_rel).parent.as_posix()
+        target_name = PurePosixPath(norm_rel).name
+        if parent in (".", ""):
+            parent = "/"
+
+        try:
+            if self._volume_listdir_cb is not None:
+                return any(
+                    size > 0 and path.strip("/") in {norm_rel, target_name}
+                    for path, size in self._volume_listdir_cb(parent)
+                )
+            if client is not None or self._upload_file_cb is None:
+                vol = modal.Volume.from_name(WORK_VOL_NAME, client=client, version=2)
+                return any(
+                    item.type == modal.volume.FileEntryType.FILE
+                    and item.size > 0
+                    and item.path.strip("/") in {norm_rel, target_name}
+                    for item in vol.listdir(norm_rel)
+                )
+        except Exception:
+            return False
+        return False
+
+    def _persist_song_input_relpath(
+        self,
+        batch_id: str,
+        input_relpath: str,
+        *,
+        asset_id: str | None = None,
+    ) -> None:
+        """Persist uploaded Volume v2 ``input_relpath`` on ``songs`` under ``BEGIN IMMEDIATE``."""
+        clean = str(input_relpath or "").strip()
+        if not clean:
+            return
+        now = utc_now_iso()
+        with self.db.write_tx() as conn:
+            if asset_id:
+                conn.execute(
+                    "UPDATE songs SET input_relpath = ?, updated_at = ? WHERE batch_id = ? AND asset_id = ?",
+                    (clean, now, batch_id, asset_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE songs SET input_relpath = ?, updated_at = ? WHERE batch_id = ?",
+                    (clean, now, batch_id),
+                )
+
+    def _check_canary_input_reusable(self, saved_input_relpath: str | None) -> bool:
+        """Verify whether a persisted canary ``input_relpath`` still exists on Modal Volume v2."""
+        clean = str(saved_input_relpath or "").strip()
+        if not clean:
+            return False
+        if self._volume_listdir_cb is not None:
+            return self._volume_path_exists(clean)
+        if self._spawn_canary_cb is None:
+            try:
+                with self.vault.modal_client() as client:
+                    return self._volume_path_exists(clean, client=client)
+            except Exception:
+                return False
+        return False
+
     def _volume_has_identical_file(
         self,
         remote_relpath: str,
@@ -1123,6 +1196,14 @@ class ModalOrchestrator:
         client: modal.Client | None,
         canary_kwargs: dict[str, Any],
     ) -> str:
+        input_relpath = str(canary_kwargs.get("input_relpath") or "").strip()
+        if not input_relpath and (
+            self._spawn_canary_cb is None or "input_relpath" in canary_kwargs
+        ):
+            raise ValueError(
+                "Bloqueo preventivo [STAGE-1]: input_relpath vacio para canary_129f; "
+                "despacho rechazado localmente sin gastar GPU en Modal."
+            )
         if self._spawn_canary_cb is not None:
             sig = inspect.signature(self._spawn_canary_cb)
             if len(sig.parameters) == 0:
@@ -1149,15 +1230,33 @@ class ModalOrchestrator:
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
         enable_rife: bool = False,
+        saved_input_relpath: str | None = None,
     ) -> list[str]:
         cancelled = threading.Event()
         trimmed_clip = None
+        reusable_input_relpath: str | None = None
         if preset_mode == "canary_129f" and assets:
-            source = self._resolve_asset_local_path(assets[0])
-            if source.is_file() and source.stat().st_size > self._canary_trim_threshold_bytes:
-                await self.ws_hub.emit_log("STAGE-1", "[STAGE-1] Recortando clip local de canario.")
-                fps = Fraction(int(assets[0].get("fps_num") or 30000), int(assets[0].get("fps_den") or 1001))
-                trimmed_clip = await self._trim_local_canary_clip(source, start_sec=canary_start_sec, fps=fps)
+            if saved_input_relpath and await asyncio.to_thread(
+                self._check_canary_input_reusable, saved_input_relpath
+            ):
+                reusable_input_relpath = str(saved_input_relpath).strip()
+                await self.ws_hub.emit_log(
+                    "STAGE-1",
+                    f"[STAGE-1] Video ya presente en Volume v2, omitiendo subida — "
+                    f"reutilizando clip de canario ({reusable_input_relpath}).",
+                )
+            else:
+                if saved_input_relpath:
+                    await self.ws_hub.emit_log(
+                        "STAGE-1",
+                        f"[STAGE-1] Clip previo '{saved_input_relpath}' ausente en Volume v2; "
+                        "re-ejecutando recorte y subida [STAGE-1].",
+                    )
+                source = self._resolve_asset_local_path(assets[0])
+                if source.is_file() and source.stat().st_size > self._canary_trim_threshold_bytes:
+                    await self.ws_hub.emit_log("STAGE-1", "[STAGE-1] Recortando clip local de canario.")
+                    fps = Fraction(int(assets[0].get("fps_num") or 30000), int(assets[0].get("fps_den") or 1001))
+                    trimmed_clip = await self._trim_local_canary_clip(source, start_sec=canary_start_sec, fps=fps)
 
         def _cleanup_trim() -> None:
             if trimmed_clip is not None:
@@ -1182,6 +1281,7 @@ class ModalOrchestrator:
                         vae_decoder_backend=vae_decoder_backend,
                         enable_rife=enable_rife,
                         trimmed_clip=trimmed_clip,
+                        reusable_input_relpath=reusable_input_relpath,
                         cancelled=cancelled,
                     )
                 )
@@ -1232,6 +1332,7 @@ class ModalOrchestrator:
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
         enable_rife: bool = False,
         trimmed_clip: Path | None = None,
+        reusable_input_relpath: str | None = None,
         cancelled: threading.Event | None = None,
     ) -> list[str]:
         """Upload source videos to Volume v2, spawn durable Modal calls, and save ``modal_call_id``."""
@@ -1264,9 +1365,13 @@ class ModalOrchestrator:
                 safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in stem)
                 effective_start_sec = float(canary_start_sec)
                 remote_input = f"canary/{safe_stem}/input/{src['id']}/{src_path.name}"
-                if src_path.is_file():
+                start_us = f"{canary_start_sec:.6f}".replace(".", "_")
+                if reusable_input_relpath:
+                    if reusable_input_relpath != remote_input:
+                        effective_start_sec = 0.0
+                    remote_input = reusable_input_relpath
+                elif src_path.is_file():
                     if trimmed_clip is not None:
-                        start_us = f"{canary_start_sec:.6f}".replace(".", "_")
                         fingerprint = self._compute_fast_file_fingerprint(src_path)
                         remote_input = (
                             f"canary/{safe_stem}/input/{src['id']}/"
@@ -1276,10 +1381,15 @@ class ModalOrchestrator:
                         effective_start_sec = 0.0
                     else:
                         self._upload_local_video_to_volume(src_path, remote_input, client=client)
-                    if not dispatch_allowed():
-                        return spawned
                 elif injected is None:
                     raise FileNotFoundError("No se encontro el video local del canario.")
+                if injected is None or self._volume_listdir_cb is not None:
+                    if not self._volume_path_exists(remote_input, client=client):
+                        raise FileNotFoundError(f"Clip de canario ausente o vacio en Volume v2: {remote_input}")
+                if reusable_input_relpath or src_path.is_file():
+                    self._persist_song_input_relpath(batch_id, remote_input, asset_id=str(src["id"]))
+                if not dispatch_allowed():
+                    return spawned
                 raw_sar = str(src.get("sar") or "").strip()
                 clean_sar = "" if raw_sar in ("", "N/A", "0:1", "0/1") else raw_sar
                 raw_dar = str(src.get("dar") or "").strip()
@@ -1712,6 +1822,65 @@ class ModalOrchestrator:
     def _resolve_modal_app_script(self) -> Path:
         return Path(__file__).resolve().parents[3] / "core" / "vsr_cloud" / "modal_app.py"
 
+    def _run_modal_cli_streaming(
+        self,
+        args: list[str],
+        timeout: float,
+        env: dict[str, str],
+        on_line: Callable[[str], None],
+    ) -> tuple[int, str, str]:
+        """Run Modal CLI streaming stdout/stderr live line-by-line (UTF-8 replace + redaction)."""
+        cmd = [self._modal_cli, *args]
+        proc_env = os.environ.copy()
+        proc_env.update(env)
+        proc_env["PYTHONUTF8"] = "1"
+        proc_env["PYTHONIOENCODING"] = "utf-8"
+        proc_env["PYTHONUNBUFFERED"] = "1"
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=proc_env,
+        )
+        timed_out = threading.Event()
+
+        def _kill_on_timeout() -> None:
+            timed_out.set()
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+        timer = threading.Timer(max(1.0, float(timeout)), _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        lines: list[str] = []
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    safe_line = redact_modal_cli_output(raw_line.rstrip("\r\n"), env)
+                    lines.append(safe_line)
+                    on_line(safe_line)
+            rc = proc.wait()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            proc.wait()
+            raise
+        finally:
+            timer.cancel()
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+
+        output = "\n".join(lines)
+        if timed_out.is_set():
+            return 124, output, f"Timeout ({timeout:.0f}s) ejecutando modal deploy."
+        return rc, output, ""
+
     async def redeploy_modal_app(
         self,
         *,
@@ -1719,6 +1888,7 @@ class ModalOrchestrator:
         exclude_batch_id: str | None = None,
         max_poll_attempts: int = 5,
         poll_interval_s: float = 1.0,
+        on_deploy_line: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Pause dispatch, drain queues, verify zero containers, then deploy."""
         with self.db.modal_deployment():
@@ -1763,7 +1933,15 @@ class ModalOrchestrator:
                     args = ["deploy", str(self._resolve_modal_app_script())]
                     if self.app_name != APP_NAME:
                         args.extend(["--name", self.app_name])
-                    rc, stdout, stderr = run_cli(args, 600.0)
+                    if on_deploy_line is not None and self._cmd_runner is None:
+                        rc, stdout, stderr = self._run_modal_cli_streaming(
+                            args, 600.0, env, on_deploy_line
+                        )
+                    else:
+                        rc, stdout, stderr = run_cli(args, 600.0)
+                        if on_deploy_line is not None:
+                            for raw_line in (stdout or stderr or "").splitlines():
+                                on_deploy_line(sanitized(raw_line))
                     if rc != 0:
                         detail = sanitized((stderr or stdout or "Fallo ejecutando modal deploy.").strip())
                         raise RuntimeError(f"Redespliegue Modal fallido (rc={rc}): {detail}")
@@ -2488,10 +2666,16 @@ class ModalOrchestrator:
             assets = [dict(r) for r in asset_rows]
 
             canary_start_row = conn.execute(
-                "SELECT canary_start_sec, enable_rife_vfi, temporal_policy FROM songs WHERE batch_id = ? ORDER BY created_at ASC LIMIT 1",
+                "SELECT canary_start_sec, enable_rife_vfi, temporal_policy, input_relpath "
+                "FROM songs WHERE batch_id = ? ORDER BY created_at ASC LIMIT 1",
                 (batch_id,),
             ).fetchone()
             saved_canary_start_sec = float(canary_start_row["canary_start_sec"] or 0.0) if canary_start_row else 0.0
+            saved_input_relpath = (
+                str(canary_start_row["input_relpath"] or "").strip() or None
+                if canary_start_row
+                else None
+            )
             saved_enable_rife = (
                 canary_start_row is not None
                 and int(canary_start_row["enable_rife_vfi"] or 0) == 1
@@ -2583,6 +2767,7 @@ class ModalOrchestrator:
                 vae_accel_mode=saved_vae_accel_mode,
                 vae_decoder_backend=saved_vae_decoder_backend,
                 enable_rife=saved_enable_rife,
+                saved_input_relpath=saved_input_relpath,
             ),
             name=f"retry-dispatch-{batch_id}",
         )

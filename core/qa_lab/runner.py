@@ -20,6 +20,11 @@ from core.qa_lab.detectors import (
     VisualMetricsReport,
 )
 from core.qa_lab.mp4_atoms import Mp4AtomsReport, _parse_fraction_safe, audit_mp4_atoms
+from core.qa_lab.temporal_vfi import (
+    VfiAuditReport,
+    VfiTemporalAuditor,
+    discover_vfi_decisions_path,
+)
 
 QAStatus = Literal["PASS", "WARN", "FAIL"]
 
@@ -56,6 +61,7 @@ class QAReport(BaseModel):
     atoms: Mp4AtomsReport
     seams: SeamAuditReport
     visual: VisualMetricsReport
+    vfi: VfiAuditReport | None = None
     telemetry: dict[str, Any] = Field(default_factory=dict)
     alerts: list[QAClickableAlert] = Field(default_factory=list)
 
@@ -98,9 +104,11 @@ class QALabRunner:
         *,
         seam_auditor: SeamAuditor | None = None,
         visual_metrics: VisualMetrics | None = None,
+        vfi_auditor: VfiTemporalAuditor | None = None,
     ) -> None:
         self.seam_auditor = seam_auditor or SeamAuditor()
         self.visual_metrics = visual_metrics or VisualMetrics()
+        self.vfi_auditor = vfi_auditor or VfiTemporalAuditor()
 
     def run(
         self,
@@ -120,6 +128,7 @@ class QALabRunner:
         report_path: Path | None = None,
         also_write_folder_report: bool = False,
         boundary_frames: list[int] | None = None,
+        vfi_decisions_path: Path | None = None,
     ) -> QAReport:
         """Execute Level 1 Fast Gate QA audit and write ``qa_report.json`` atomically."""
         t0 = time.monotonic()
@@ -149,7 +158,19 @@ class QALabRunner:
             fps=fps,
         )
 
-        verdict, exit_code = _combine_verdict(atoms.status, seams.status, visual.status)
+        # ADR-02 <-> ADR-06 VFI Triplet Audit when clip is 59.94p (>=50 fps) or vfi_decisions.json exists
+        resolved_vfi_decisions = vfi_decisions_path or discover_vfi_decisions_path(vpath)
+        vfi_report: VfiAuditReport | None = None
+        if float(fps) >= 50.0 or resolved_vfi_decisions is not None:
+            vfi_report = self.vfi_auditor.audit_video(
+                vpath,
+                decisions_path=resolved_vfi_decisions,
+            )
+
+        statuses: list[QAStatus] = [atoms.status, seams.status, visual.status]
+        if vfi_report is not None:
+            statuses.append(vfi_report.status)
+        verdict, exit_code = _combine_verdict(*statuses)
 
         alerts: list[QAClickableAlert] = []
         seq = 1
@@ -198,6 +219,22 @@ class QALabRunner:
             )
             seq += 1
 
+        if vfi_report is not None:
+            for vfi_al in vfi_report.alerts:
+                alerts.append(
+                    QAClickableAlert(
+                        id=f"vfi-{vfi_al.category}-{vfi_al.frame}-{seq}",
+                        frame=vfi_al.frame,
+                        timestamp_sec=vfi_al.timestamp_sec,
+                        category=vfi_al.category,
+                        status=vfi_al.status,
+                        title=f"VFI 59.94p: {vfi_al.category}",
+                        detail=vfi_al.message,
+                        metric_value=vfi_al.metric_value,
+                    )
+                )
+                seq += 1
+
         # Sort alerts: FAIL first, then WARN, then PASS, ordered by frame
         sev_rank = {"FAIL": 0, "WARN": 1, "PASS": 2}
         alerts.sort(key=lambda a: (sev_rank.get(a.status, 2), a.frame))
@@ -216,6 +253,7 @@ class QALabRunner:
             atoms=atoms,
             seams=seams,
             visual=visual,
+            vfi=vfi_report,
             telemetry=dict(telemetry or {}),
             alerts=alerts,
         )

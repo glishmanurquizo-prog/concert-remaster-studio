@@ -30,6 +30,11 @@ export interface SiliconTelemetry {
   work_resolution?: string;
   output_resolution?: string;
   upscale_2x_backend?: string;
+  intelligence_level?: IntelligenceLevel | string;
+  depth_backend?: string;
+  enable_rife?: boolean;
+  vfi_decisions_relpath?: string | null;
+  vfi_summary?: Record<string, unknown> | null;
 }
 
 export type CinemaFinishPresetName =
@@ -39,9 +44,10 @@ export type CinemaFinishPresetName =
   | "Cine Orgánico + Grano 35mm"
   | "Remate IA SPAN + Cine";
 
-export type IntelligenceLevel = "off" | "analytic_v1" | "span_ultra";
+export type IntelligenceLevel = "off" | "analytic_v1" | "neural_3d_v2" | "span_ultra";
 
 export interface CinemaFinishOverrides {
+  intelligence_level?: IntelligenceLevel;
   cas_sharpness?: number;
   soft_toe?: number;
   filmic_contrast?: number;
@@ -342,6 +348,8 @@ export interface BatchEstimateResponse {
   cinema_finish_preset?: string;
   cinema_finish_base_preset?: CinemaFinishPresetName;
   cinema_finish_overrides?: CinemaFinishOverrides;
+  intelligence_level?: IntelligenceLevel;
+  enable_rife_vfi?: boolean;
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
   routing_savings_pct?: number;
@@ -397,6 +405,8 @@ export interface BatchDetail {
   error_message?: string | null;
   cinema_finish_preset?: string;
   cinema_finish_overrides?: CinemaFinishOverrides;
+  intelligence_level?: IntelligenceLevel;
+  enable_rife_vfi?: boolean;
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
   songs: SongRecord[];
@@ -598,6 +608,33 @@ export interface AudioSyncReport {
   notes?: string[];
 }
 
+export interface VfiAuditAlert {
+  frame: number;
+  timestamp_sec: number;
+  category: "vfi_false_freeze" | "vfi_linear_blend";
+  status: QAVerdict;
+  metric_value: number;
+  message: string;
+}
+
+export interface VfiAuditReport {
+  status: QAVerdict;
+  passed: boolean;
+  total_pairs: number;
+  evaluated_pairs: number;
+  false_freeze_count: number;
+  false_freeze_pct: number;
+  linear_blend_count: number;
+  linear_blend_pct: number;
+  flash_count: number;
+  cut_count: number;
+  whip_pan_count: number;
+  interpolate_count: number;
+  excluded_legit_holds: number;
+  decisions_path?: string | null;
+  alerts: VfiAuditAlert[];
+}
+
 export interface QAReport {
   schema_version: string;
   generated_at: string;
@@ -613,6 +650,7 @@ export interface QAReport {
   atoms: Mp4AtomsReport;
   seams: SeamAuditReport;
   visual: VisualMetricsReport;
+  vfi?: VfiAuditReport | null;
   telemetry: Record<string, unknown>;
   audio_sync?: AudioSyncReport | null;
   alerts: QAClickableAlert[];

@@ -233,7 +233,10 @@ def test_nvcodec_zero_copy_probe_and_pinned_fallback_three_lane_pipeline(tmp_pat
     # 1. Probe success with simulated PyNvVideoCodec 2.2.4
     class _FakeNvEncoderOk:
         def Encode(self, frame: Any) -> bytes:
-            assert frame.dtype == torch.uint16
+            y, uv = [plane.__cuda_array_interface__ for plane in frame.cuda()]
+            assert y["shape"] == (128, 256, 1)
+            assert uv["shape"] == (64, 128, 2)
+            assert uv["data"][0] - y["data"][0] == 128 * 256 * 2
             return b"\x00\x00\x00\x01\x40\x01"
 
         def EndEncode(self) -> bytes:
@@ -344,6 +347,31 @@ def test_nvcodec_zero_copy_probe_and_pinned_fallback_three_lane_pipeline(tmp_pat
         assert "lane3_commit_s" in results[idx]
 
 
+def test_three_lane_drains_after_infer_or_commit_failure(tmp_path: Path) -> None:
+    src = tmp_path / "source.mkv"
+    src.write_bytes(b"segment")
+
+    def infer(prefetched: Any) -> Lane2Result:
+        return Lane2Result(
+            prefetched.segment_index, prefetched.local_mkv_path, tmp_path / "out",
+            tmp_path / "done", {}, prefetched.scratch_dir,
+        )
+
+    def fail(_: Any) -> Any:
+        raise RuntimeError("injected failure")
+
+    for gpu, commit in ((fail, lambda _: {}), (infer, fail)):
+        pipeline = ThreeLaneZeroIdlePipeline(
+            prefetch_fn=lambda i: stage_segment_to_tmp(src, segment_index=i, tmp_root=tmp_path),
+            gpu_infer_fn=gpu,
+            commit_fn=commit,
+        )
+        with pytest.raises(RuntimeError, match="injected failure"):
+            pipeline.run(range(12))
+        assert not list(tmp_path.glob("lane1_seg_*"))
+
+
+
 def test_adaptive_router_switches_strictly_at_camera_cuts_and_upscales_2x_to_1800x1200() -> None:
     """Adaptive router switches strictly on real camera cuts: dark smoke -> 2.0x, texture/face -> 2.5x."""
     rng = np.random.default_rng(123)
@@ -389,6 +417,14 @@ def test_adaptive_router_switches_strictly_at_camera_cuts_and_upscales_2x_to_180
     assert plan.per_chunk_scale == {0: "2.0x", 1: "2.5x", 2: "2.0x"}
     assert plan.ratio_2_0x == pytest.approx(40.0 / 60.0, abs=1e-3)
     assert plan.estimated_vae_pixel_saving_pct > 20.0
+
+    split_inside_shot = analyze_proxy_frames(
+        proxy,
+        routing_mode="adaptive_2x_2_5x",
+        chunk_useful_ranges=[(0, 0, 10), (1, 10, 40), (2, 40, 60)],
+    )
+    assert split_inside_shot.per_chunk_scale == {0: "2.5x", 1: "2.5x", 2: "2.0x"}
+    assert split_inside_shot.ratio_2_0x == pytest.approx(20 / 60)
 
     # Verify exact 2.0x tile geometry (512x752 over 960x1440 = -37.33% pixels vs 640x960)
     geom_2x = resolve_work_geometry_for_scale("2.0x", output_h=1200, output_w=1800)

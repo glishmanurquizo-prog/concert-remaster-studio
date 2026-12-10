@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, apiFetchBlob, apiRequest } from "../lib/api";
+import { ApiError, apiFetchBlob, apiFetchBlobWithHeaders, apiRequest } from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
   type BatchDetail,
@@ -7,6 +7,7 @@ import {
   type CinemaFinishOverrides,
   type CinemaFinishPresetName,
   type CustomCinemaFinishPreset,
+  type IntelligenceLevel,
   type MpvActionResult,
   type QAClickableAlert,
   type QAReport,
@@ -226,6 +227,8 @@ export function QAViewerPanel({
     depth_sculpt: 0.3,
   });
   const [labDebugMask, setLabDebugMask] = useState<boolean>(false);
+  const [labIntelligenceLevel, setLabIntelligenceLevel] = useState<IntelligenceLevel>("analytic_v1");
+  const [labDepthBackend, setLabDepthBackend] = useState<string>("analytic_v1");
   const [labBusy, setLabBusy] = useState<boolean>(false);
   const [labError, setLabError] = useState<string | null>(null);
   const [labRenderedQuality, setLabRenderedQuality] = useState<PreviewQuality>("fast");
@@ -361,6 +364,8 @@ export function QAViewerPanel({
       setLabGlowShield(v.glow_shield);
       setLabSkinRecovery(v.skin_recovery);
       setLabDepthSculpt(v.depth_sculpt);
+      const specMatch = CINEMA_FINISH_PRESETS.find((p) => p.name === resolved.name);
+      setLabIntelligenceLevel(specMatch?.intelligence_level ?? "analytic_v1");
       setLabBaseline(v);
       setSaveDialogOpen(false);
       setSaveError(null);
@@ -464,6 +469,10 @@ export function QAViewerPanel({
       setLabGlowShield(next.glow_shield);
       setLabSkinRecovery(next.skin_recovery);
       setLabDepthSculpt(next.depth_sculpt);
+      const baseSpec = CINEMA_FINISH_PRESETS.find((p) => p.name === base.name);
+      setLabIntelligenceLevel(
+        ov.intelligence_level ?? custom.intelligence_level ?? baseSpec?.intelligence_level ?? "analytic_v1"
+      );
       setLabBaseline(next);
       setSaveDialogOpen(false);
       setSaveError(null);
@@ -491,6 +500,7 @@ export function QAViewerPanel({
       setSaveError(null);
       try {
         const currentValues = {
+          intelligence_level: labIntelligenceLevel,
           cas_sharpness: Number(labCas.toFixed(4)),
           soft_toe: Number(labSoftToe.toFixed(5)),
           filmic_contrast: Number(labContrast.toFixed(4)),
@@ -511,7 +521,9 @@ export function QAViewerPanel({
         });
         setLabSelectedCustomId(saved.preset_id);
         setLabSelectedLabel(saved.name);
-        setLabBaseline(currentValues);
+        const { intelligence_level: _savedIntel, ...numericBaseline } = currentValues;
+        void _savedIntel;
+        setLabBaseline(numericBaseline);
         setSaveDialogOpen(false);
         setSaveNameInput("");
       } catch (err) {
@@ -536,6 +548,7 @@ export function QAViewerPanel({
       labGlowShield,
       labSkinRecovery,
       labDepthSculpt,
+      labIntelligenceLevel,
       labPreset,
       onSaveCustomFinishPreset,
     ]
@@ -925,6 +938,7 @@ export function QAViewerPanel({
         glow_shield: labGlowShield.toFixed(4),
         skin_recovery: labSkinRecovery.toFixed(4),
         depth_sculpt: labDepthSculpt.toFixed(4),
+        intelligence_level: labIntelligenceLevel,
         debug_mask: labDebugMask ? "true" : "false",
       });
       if (cbVal > 0) {
@@ -949,6 +963,7 @@ export function QAViewerPanel({
       labGlowShield,
       labSkinRecovery,
       labDepthSculpt,
+      labIntelligenceLevel,
       labDebugMask,
     ]
   );
@@ -987,8 +1002,14 @@ export function QAViewerPanel({
     setLabError(null);
     const t0 = performance.now();
 
-    apiFetchBlob(nextReq.url, controller.signal)
-      .then((blob) => createImageBitmap(blob))
+    apiFetchBlobWithHeaders(nextReq.url, controller.signal)
+      .then(async ({ blob, headers }) => {
+        const backendHdr = headers.get("X-Depth-Backend");
+        if (backendHdr) {
+          setLabDepthBackend(backendHdr);
+        }
+        return createImageBitmap(blob);
+      })
       .then((bmp) => {
         const committed = committedPairRef.current;
         const stale =
@@ -1119,6 +1140,7 @@ export function QAViewerPanel({
     labGlowShield,
     labSkinRecovery,
     labDepthSculpt,
+    labIntelligenceLevel,
     labDebugMask,
     schedulePreviewFetch,
   ]);
@@ -1415,10 +1437,14 @@ export function QAViewerPanel({
   const vaeDecodeSec = qaReport?.telemetry?.vae_decode_s;
   const nvencSec = qaReport?.telemetry?.nvenc_s;
   const effectiveScale = qaReport?.telemetry?.effective_scale_mode;
+  const qaIntelligenceLevel = qaReport?.telemetry?.intelligence_level;
+  const qaDepthBackend = qaReport?.telemetry?.depth_backend;
   const hasSiliconMetrics =
     vaeAccelMode !== undefined ||
     megaCacheHit !== undefined ||
     nvcodecZeroCopy !== undefined ||
+    qaIntelligenceLevel !== undefined ||
+    qaDepthBackend !== undefined ||
     typeof vaeEncodeSec === "number" ||
     typeof ditSec === "number" ||
     typeof vaeDecodeSec === "number";
@@ -2300,8 +2326,37 @@ export function QAViewerPanel({
                 </button>
               </div>
 
-              {/* 3 Clean Category Tabs + Ver Todos */}
+              {/* 3 Clean Category Tabs + ADR-09 Level Selector + Ver Todos */}
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="segmented-track">
+                  {(
+                    [
+                      { id: "analytic_v1" as IntelligenceLevel, label: "Nivel 1 Analitico" },
+                      { id: "neural_3d_v2" as IntelligenceLevel, label: "Nivel 2 Cine 3D" },
+                      { id: "span_ultra" as IntelligenceLevel, label: "Nivel 3 Ultra SPAN+3D" },
+                    ] as const
+                  ).map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      onClick={() => {
+                        ensureCinemaTrackVisible();
+                        setLabIntelligenceLevel(lvl.id);
+                      }}
+                      className={`segmented-item px-2.5 py-1 text-[11px] ${
+                        labIntelligenceLevel === lvl.id ? "segmented-item-active" : ""
+                      }`}
+                    >
+                      {lvl.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono-tabular text-[10px]" style={{ color: "var(--accent-cyan)" }}>
+                  Motor 3D: {labDepthBackend} · Nivel: {labIntelligenceLevel}
+                </span>
+              </div>
+
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="segmented-track">
                   {(
                     [
@@ -2325,7 +2380,7 @@ export function QAViewerPanel({
                 </div>
                 <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
                   {labTab === "inteligencia_3d"
-                    ? "ADR-09 Nivel 1 · Dehaze / Glow Shield / Piel / 3D"
+                    ? "ADR-09 Nivel 1/2/3 · Dehaze / Glow Shield / Piel / 3D"
                     : labTab === "color_cine"
                     ? "Etalonaje FP32 · AgX / CAT16 / LUT 2383"
                     : labTab === "detalle_grano"
@@ -2742,7 +2797,94 @@ export function QAViewerPanel({
                             </span>
                           </div>
                         )}
+                        {typeof qaIntelligenceLevel === "string" && (
+                          <div>
+                            <span style={{ color: "var(--text-muted)" }}>ADR-09 Nivel: </span>
+                            <span style={{ color: "var(--accent-cyan)" }}>{qaIntelligenceLevel}</span>
+                          </div>
+                        )}
+                        {typeof qaDepthBackend === "string" && (
+                          <div>
+                            <span style={{ color: "var(--text-muted)" }}>Depth Backend: </span>
+                            <span style={{ color: "var(--text-strong)" }}>{qaDepthBackend}</span>
+                          </div>
+                        )}
                       </div>
+                    </div>
+                  )}
+
+                  {(qaReport.vfi || qaReport.atoms.fps_float >= 50) && (
+                    <div
+                      className="mt-3 rounded-2xl p-3"
+                      style={{
+                        background: "var(--glass-card-bg)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span
+                          className="font-display text-xs font-semibold"
+                          style={{ color: "var(--text-strong)" }}
+                        >
+                          Auditor VFI RIFE v4.25 (59.94p)
+                        </span>
+                        <span
+                          className="font-mono-tabular text-[10px] font-bold"
+                          style={{
+                            color: qaReport.vfi?.passed
+                              ? "var(--accent-cyan)"
+                              : "var(--accent-indigo)",
+                          }}
+                        >
+                          {qaReport.vfi ? qaReport.vfi.status : "59.94p"}
+                        </span>
+                      </div>
+                      {qaReport.vfi ? (
+                        <div className="grid grid-cols-2 gap-2 font-mono-tabular text-[11px]">
+                          <div>
+                            <span style={{ color: "var(--text-muted)" }}>False Freeze: </span>
+                            <span
+                              style={{
+                                color:
+                                  qaReport.vfi.false_freeze_pct < 0.8
+                                    ? "var(--accent-cyan)"
+                                    : "var(--accent-indigo)",
+                              }}
+                            >
+                              {qaReport.vfi.false_freeze_pct.toFixed(2)}% (&lt;0.8%)
+                            </span>
+                          </div>
+                          <div>
+                            <span style={{ color: "var(--text-muted)" }}>Linear Blend: </span>
+                            <span
+                              style={{
+                                color:
+                                  qaReport.vfi.linear_blend_pct < 0.5
+                                    ? "var(--accent-cyan)"
+                                    : "var(--accent-indigo)",
+                              }}
+                            >
+                              {qaReport.vfi.linear_blend_pct.toFixed(2)}% (&lt;0.5%)
+                            </span>
+                          </div>
+                          <div>
+                            <span style={{ color: "var(--text-muted)" }}>FLASH / CUT: </span>
+                            <span style={{ color: "var(--text-strong)" }}>
+                              {qaReport.vfi.flash_count} / {qaReport.vfi.cut_count}
+                            </span>
+                          </div>
+                          <div>
+                            <span style={{ color: "var(--text-muted)" }}>WHIP / INTERP: </span>
+                            <span style={{ color: "var(--text-strong)" }}>
+                              {qaReport.vfi.whip_pan_count} / {qaReport.vfi.interpolate_count}
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          Esperando vfi_decisions.json para auditar tripletas 59.94p.
+                        </div>
+                      )}
                     </div>
                   )}
 

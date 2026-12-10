@@ -63,6 +63,14 @@ export async function apiFetchBlob(
   path: string,
   signal?: AbortSignal
 ): Promise<Blob> {
+  const { blob } = await apiFetchBlobWithHeaders(path, signal);
+  return blob;
+}
+
+export async function apiFetchBlobWithHeaders(
+  path: string,
+  signal?: AbortSignal
+): Promise<{ blob: Blob; headers: Headers }> {
   const token = initSessionToken();
   const headers = new Headers();
   headers.set("X-Studio-Session", token);
@@ -77,7 +85,7 @@ export async function apiFetchBlob(
     const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
     throw new ApiError(response.status, body);
   }
-  return response.blob();
+  return { blob: await response.blob(), headers: response.headers };
 }
 
 export function buildWebSocketUrl(lastSeq: number): string {

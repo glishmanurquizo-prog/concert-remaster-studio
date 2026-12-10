@@ -98,12 +98,14 @@ class BatchEstimateRequest(BaseModel):
     preset_id: str = "archival-45m-oklab-10bit"
     temporal_policy: TemporalPolicy = TemporalPolicy.STANDARD_2997
     enable_rife_vfi: bool = False
+    enable_rife: bool | None = None
     max_usd_cap: float = Field(default=10.0, gt=0.0)
     max_daily_usd: float | None = Field(default=None, gt=0.0)
     current_volume_gib: float = Field(default=0.0, ge=0.0)
     budget_override_ack: StrictBool = False
     cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET
     cinema_finish_overrides: dict[str, Any] | None = None
+    intelligence_level: Literal["off", "analytic_v1", "neural_3d_v2", "span_ultra"] | None = None
     audio_profile: Literal["purista", "dsp_clasico", "hibrido_ia"] = "purista"
     deliverables: list[Literal["mkv_flac", "mp4_aac"]] = Field(
         default_factory=lambda: ["mkv_flac", "mp4_aac"]
@@ -558,18 +560,20 @@ def create_app(
 
     @app.post("/api/batches/estimate")
     async def post_batches_estimate(body: BatchEstimateRequest) -> dict[str, Any]:
+        eff_rife = bool(body.enable_rife_vfi or body.enable_rife)
         try:
             return orchestrator.estimate_batch(
                 body.asset_ids,
                 preset_id=body.preset_id,
                 temporal_policy=body.temporal_policy,
-                enable_rife_vfi=body.enable_rife_vfi,
+                enable_rife_vfi=eff_rife,
                 max_usd_cap=body.max_usd_cap,
                 max_daily_usd=body.max_daily_usd,
                 current_volume_gib=body.current_volume_gib,
                 budget_override_ack=body.budget_override_ack,
                 cinema_finish_preset=body.cinema_finish_preset,
                 cinema_finish_overrides=body.cinema_finish_overrides,
+                intelligence_level=body.intelligence_level,
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
                 vsr_routing_mode=body.vsr_routing_mode,
@@ -580,13 +584,14 @@ def create_app(
 
     @app.post("/api/batches")
     async def post_batches(body: BatchCreateRequest) -> JSONResponse:
+        eff_rife = bool(body.enable_rife_vfi or body.enable_rife)
         try:
             status_code, payload = await orchestrator.create_and_launch_batch(
                 name=body.name,
                 asset_ids=body.asset_ids,
                 preset_id=body.preset_id,
                 temporal_policy=body.temporal_policy,
-                enable_rife_vfi=body.enable_rife_vfi,
+                enable_rife_vfi=eff_rife,
                 max_usd_cap=body.max_usd_cap,
                 max_daily_usd=body.max_daily_usd,
                 current_volume_gib=body.current_volume_gib,
@@ -595,6 +600,7 @@ def create_app(
                 canary_start_sec=body.canary_start_sec,
                 cinema_finish_preset=body.cinema_finish_preset,
                 cinema_finish_overrides=body.cinema_finish_overrides,
+                intelligence_level=body.intelligence_level,
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
                 vsr_routing_mode=body.vsr_routing_mode,
@@ -847,10 +853,11 @@ def create_app(
         telemetry.setdefault("filename", str(rec.get("filename") or fallback_name))
 
         is_canary = str(rec.get("preset_id") or "") == "canary-129f"
-        expected_frames: int | None = 129 if is_canary else (
+        rife_enabled = int(rec.get("enable_rife_vfi") or 0) == 1
+        expected_frames: int | None = (258 if rife_enabled else 129) if is_canary else (
             int(rec["total_frames"]) if int(rec.get("total_frames") or 0) > 0 else None
         )
-        if not is_canary and expected_frames and int(rec.get("enable_rife_vfi") or 0) == 1:
+        if not is_canary and expected_frames and rife_enabled:
             expected_frames = expected_frames * 2
 
         return {
@@ -975,7 +982,7 @@ def create_app(
         if song_id:
             ctx = _load_song_qa_context(song_id, require_master=False)
             paths = [p for p in (ctx["master_path"], ctx["premaster_path"]) if p is not None]
-            removed = frame_extractor.clear_cache(paths)
+            removed = frame_extractor.clear_cache(paths, song_id=song_id)
         else:
             removed = frame_extractor.clear_cache()
         return {
@@ -1064,6 +1071,7 @@ def create_app(
         glow_shield: float | None = Query(default=None, ge=0.0, le=1.0),
         skin_recovery: float | None = Query(default=None, ge=0.0, le=0.75),
         depth_sculpt: float | None = Query(default=None, ge=0.0, le=1.0),
+        intelligence_level: Literal["off", "analytic_v1", "neural_3d_v2", "span_ultra"] | None = Query(default=None),
         debug_mask: bool = Query(default=False),
     ) -> Response:
         """Apply ADR-08 + ADR-09 Level 1 Cinema Finish live on local GPU/CPU ($0.00 Modal).
@@ -1106,6 +1114,8 @@ def create_app(
             overrides["skin_recovery"] = float(skin_recovery)
         if depth_sculpt is not None:
             overrides["depth_sculpt"] = float(depth_sculpt)
+        if intelligence_level is not None:
+            overrides["intelligence_level"] = intelligence_level
 
         try:
             custom_row = db.get_custom_finish_preset(preset)
@@ -1162,8 +1172,9 @@ def create_app(
         target_w = ref_meta.width if ref_meta.width > 0 else 1800
         target_h = ref_meta.height if ref_meta.height > 0 else 1200
 
-        def _render_preview_webp() -> tuple[bytes, float]:
+        def _render_preview_webp() -> tuple[bytes, float, str]:
             t_start = time.monotonic()
+            preview_tel: dict[str, Any] = {}
             with preview_compute_lock:
                 frame_chw = frame_extractor.extract_frame_rgb_fp32(
                     src_path,
@@ -1181,6 +1192,15 @@ def create_app(
                     scale_factor = float(frame_chw.shape[2]) / float(target_w)
                     eff_cfg = scale_smart_config_for_resolution(finish_cfg, scale_factor)
 
+                scene_3d = None
+                if not eff_cfg.bypass and eff_cfg.intelligence_level in ("neural_3d_v2", "span_ultra"):
+                    scene_3d = frame_extractor.get_local_3d_proxy_maps(
+                        song_id,
+                        frame,
+                        frame_chw,
+                        subsample=eff_cfg.guided_upsample_subsample,
+                    )
+
                 compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 frame_dev = (
                     frame_chw.to(device=compute_device, non_blocking=True)
@@ -1192,6 +1212,8 @@ def create_app(
                     eff_cfg,
                     return_debug_mask=debug_mask,
                     frame_idx=frame,
+                    scene_3d=scene_3d,
+                    telemetry_out=preview_tel,
                 )
                 preview_chw = result[1] if debug_mask else result
                 assert not isinstance(preview_chw, tuple)
@@ -1202,10 +1224,11 @@ def create_app(
                     method=0,
                 )
             elapsed_ms = (time.monotonic() - t_start) * 1000.0
-            return webp, elapsed_ms
+            depth_backend = str(preview_tel.get("depth_backend") or "analytic_v1")
+            return webp, elapsed_ms, depth_backend
 
         try:
-            webp_bytes, elapsed_ms = await asyncio.to_thread(_render_preview_webp)
+            webp_bytes, elapsed_ms, depth_backend = await asyncio.to_thread(_render_preview_webp)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -1227,6 +1250,8 @@ def create_app(
                 "X-Cinema-Finish-Source": resolved_source,
                 "X-Cinema-Finish-Quality": quality,
                 "X-Cinema-Finish-Ms": f"{elapsed_ms:.1f}",
+                "X-Depth-Backend": depth_backend,
+                "X-Intelligence-Level": finish_cfg.intelligence_level,
             },
         )
 

@@ -7,6 +7,7 @@ import {
   type BatchEstimateResponse,
   type CinemaFinishOverrides,
   type CustomCinemaFinishPreset,
+  type IntelligenceLevel,
   type MediaAsset,
   type PresetRecord,
   type TemporalPolicy,
@@ -29,6 +30,7 @@ interface RecipePanelProps {
     max_usd_cap: number;
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
+    intelligence_level?: IntelligenceLevel;
     audio_profile?: AudioProfile;
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
@@ -45,6 +47,7 @@ interface RecipePanelProps {
     canary_start_sec: number;
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
+    intelligence_level?: IntelligenceLevel;
     audio_profile?: AudioProfile;
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
@@ -163,6 +166,23 @@ const VAE_ACCEL_OPTIONS: Array<{
   { value: "eager", label: "eager", hint: "Reversion segura sin compilador" },
 ];
 
+const INTELLIGENCE_LEVEL_OPTIONS: Array<{
+  value: IntelligenceLevel;
+  label: string;
+  hint: string;
+}> = [
+  { value: "analytic_v1", label: "Nivel 1 Analitico", hint: "0 pesos extra · Rapido" },
+  { value: "neural_3d_v2", label: "Nivel 2 Cine 3D", hint: "Depth-Small FP16 + BiRefNet + YuNet/BiSeNet" },
+  { value: "span_ultra", label: "Nivel 3 Master Ultra", hint: "Cine 3D + SPAN 2x ch48" },
+];
+
+const INTELLIGENCE_LEVEL_LABELS: Record<IntelligenceLevel, string> = {
+  off: "Bypass (Nivel 0)",
+  analytic_v1: "Nivel 1 Analitico",
+  neural_3d_v2: "Nivel 2 Cine 3D",
+  span_ultra: "Nivel 3 Master Ultra (SPAN+3D)",
+};
+
 export function RecipePanel({
   presets,
   customFinishPresets,
@@ -185,6 +205,7 @@ export function RecipePanel({
   const [cinemaFinishOverrides, setCinemaFinishOverrides] = useState<
     CinemaFinishOverrides | undefined
   >(undefined);
+  const [intelligenceLevel, setIntelligenceLevel] = useState<IntelligenceLevel>("analytic_v1");
   const [deletingCustomId, setDeletingCustomId] = useState<string | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
   const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
@@ -195,7 +216,8 @@ export function RecipePanel({
   const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>("compiled_graph");
   const [audioProfile, setAudioProfile] = useState<AudioProfile>("purista");
   const [audioRemuxBusy, setAudioRemuxBusy] = useState(false);
-  const [enableRife, setEnableRife] = useState(false);
+  const [rifeRequested, setEnableRife] = useState(false);
+  const enableRife = rifeRequested && temporalPolicy !== "59.94p_hero_2x";
   const [maxUsdCap, setMaxUsdCap] = useState(10.0);
   const [dispatchCloud, setDispatchCloud] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -261,6 +283,7 @@ export function RecipePanel({
       max_usd_cap: maxUsdCap,
       cinema_finish_preset: cinemaFinishPreset,
       cinema_finish_overrides: cinemaFinishOverrides,
+      intelligence_level: intelligenceLevel,
       audio_profile: audioProfile,
       vsr_routing_mode: vsrRoutingMode,
       vae_accel_mode: vaeAccelMode,
@@ -286,6 +309,7 @@ export function RecipePanel({
     maxUsdCap,
     cinemaFinishPreset,
     cinemaFinishOverrides,
+    intelligenceLevel,
     audioProfile,
     vsrRoutingMode,
     vaeAccelMode,
@@ -309,6 +333,7 @@ export function RecipePanel({
         canary_start_sec: isCanary ? canaryStartSec : 0,
         cinema_finish_preset: cinemaFinishPreset,
         cinema_finish_overrides: cinemaFinishOverrides,
+        intelligence_level: intelligenceLevel,
         audio_profile: audioProfile,
         vsr_routing_mode: vsrRoutingMode,
         vae_accel_mode: vaeAccelMode,
@@ -550,6 +575,7 @@ export function RecipePanel({
                     onClick={() => {
                       setCinemaFinishPreset(profile.name);
                       setCinemaFinishOverrides(undefined);
+                      setIntelligenceLevel(profile.intelligence_level);
                     }}
                     className={`cursor-pointer rounded-2xl p-3.5 text-left transition-all ${
                       active ? "glass-card-active" : "glass-card"
@@ -614,6 +640,49 @@ export function RecipePanel({
               })}
             </div>
 
+            {/* ADR-09 Intelligence Level Selector (Nivel 1 / Nivel 2 Cine 3D / Nivel 3 Ultra SPAN+3D) */}
+            <div
+              className="mt-4 border-t pt-4"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span
+                  className="font-display text-xs font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Nivel de Inteligencia 3D (ADR-09)
+                </span>
+                <span className="font-mono-tabular text-[10px]" style={{ color: "var(--accent-cyan)" }}>
+                  {INTELLIGENCE_LEVEL_LABELS[intelligenceLevel]}
+                </span>
+              </div>
+              <div className="segmented-track grid w-full grid-cols-1 gap-1 sm:grid-cols-3">
+                {INTELLIGENCE_LEVEL_OPTIONS.map((opt) => {
+                  const active = intelligenceLevel === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setIntelligenceLevel(opt.value)}
+                      className={`segmented-item flex flex-col items-center px-2 py-2 text-center ${
+                        active ? "segmented-item-active" : ""
+                      }`}
+                    >
+                      <span className="font-display text-xs font-semibold">{opt.label}</span>
+                      <span
+                        className="mt-0.5 font-mono-tabular text-[10px]"
+                        style={{
+                          color: active ? "var(--accent-cyan)" : "var(--text-muted)",
+                        }}
+                      >
+                        {opt.hint}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Saved User Custom Cinema Finish Presets */}
             <div
               className="mt-4 border-t pt-4"
@@ -669,6 +738,8 @@ export function RecipePanel({
                             onClick={() => {
                               setCinemaFinishPreset(custom.preset_id);
                               setCinemaFinishOverrides(undefined);
+                              const base = CINEMA_FINISH_PRESETS.find((profile) => profile.name === custom.base_preset);
+                              setIntelligenceLevel(custom.intelligence_level ?? base?.intelligence_level ?? "off");
                             }}
                             className="min-w-0 flex-1 cursor-pointer text-left"
                           >
@@ -896,7 +967,7 @@ export function RecipePanel({
                     Interpolacion RIFE v4.25 (59.94 fps)
                   </div>
                   <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    TensorRT FP16 con detector anti-flash en GPU caliente (+$0.030/min).
+                    Interpolación con detector anti-flash. El monitor muestra el motor utilizado.
                   </p>
                 </div>
 
@@ -904,7 +975,7 @@ export function RecipePanel({
                   type="button"
                   role="switch"
                   aria-checked={enableRife}
-                  disabled={isCanary || temporalPolicy === "59.94p_hero_2x"}
+                  disabled={temporalPolicy === "59.94p_hero_2x"}
                   data-checked={enableRife ? "true" : "false"}
                   onClick={() => setEnableRife((prev) => !prev)}
                   className="studio-switch"
@@ -1101,6 +1172,28 @@ export function RecipePanel({
                   title={finishLabel}
                 >
                   {finishLabel}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-2 text-xs">
+                <span style={{ color: "var(--text-secondary)" }}>Nivel Inteligencia (ADR-09)</span>
+                <span
+                  className="truncate text-right font-mono-tabular font-semibold"
+                  style={{ color: "var(--accent-cyan)" }}
+                >
+                  {INTELLIGENCE_LEVEL_LABELS[intelligenceLevel]}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-2 text-xs">
+                <span style={{ color: "var(--text-secondary)" }}>Interpolacion RIFE v4.25</span>
+                <span
+                  className="truncate text-right font-mono-tabular font-semibold"
+                  style={{
+                    color: enableRife ? "var(--accent-cyan)" : "var(--text-muted)",
+                  }}
+                >
+                  {enableRife ? "Activa · 2× FPS del origen" : "Desactivada"}
                 </span>
               </div>
 

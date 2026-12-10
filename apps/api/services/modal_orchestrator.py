@@ -55,6 +55,7 @@ from core.vsr_cloud.adaptive_router import (
 from core.vsr_cloud.budget_guard import (
     BudgetDecision,
     BudgetPolicy,
+    IntelligenceLevelPolicy,
     SongEstimateInput,
     TemporalPolicy,
     VsrRoutingPolicy,
@@ -106,6 +107,11 @@ _SILICON_TELEMETRY_KEYS: tuple[str, ...] = (
     "work_resolution",
     "output_resolution",
     "upscale_2x_backend",
+    "intelligence_level",
+    "depth_backend",
+    "enable_rife",
+    "vfi_decisions_relpath",
+    "vfi_summary",
 )
 
 
@@ -225,8 +231,10 @@ class ModalOrchestrator:
         enable_rife_vfi: bool,
         preset_mode: str = "production",
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
+        intelligence_level: str = "off",
     ) -> tuple[list[SongEstimateInput], list[dict[str, Any]]]:
         routing_policy = VsrRoutingPolicy(normalize_vsr_routing_mode(vsr_routing_mode))
+        intel_policy = IntelligenceLevelPolicy(intelligence_level)
         if preset_mode == "canary_129f":
             canary_assets: list[dict[str, Any]] = []
             if asset_ids:
@@ -251,9 +259,10 @@ class ModalOrchestrator:
                         song_id=canary_assets[0]["id"] if canary_assets else "canary_129f",
                         duration_s=4.304,
                         temporal_policy=TemporalPolicy.STANDARD_2997,
-                        enable_rife_vfi=False,
+                        enable_rife_vfi=enable_rife_vfi,
                         estimated_temp_gib=0.25,
                         vsr_routing_mode=routing_policy,
+                        intelligence_level=intel_policy,
                     )
                 ],
                 canary_assets,
@@ -292,6 +301,7 @@ class ModalOrchestrator:
                     enable_rife_vfi=enable_rife_vfi,
                     estimated_temp_gib=round(est_gib, 3),
                     vsr_routing_mode=routing_policy,
+                    intelligence_level=intel_policy,
                 )
             )
         return inputs, ordered_assets
@@ -300,23 +310,28 @@ class ModalOrchestrator:
         self,
         cinema_finish_preset: str,
         cinema_finish_overrides: dict[str, Any] | None = None,
-    ) -> tuple[str, str, dict[str, Any]]:
+        *,
+        intelligence_level: str | None = None,
+    ) -> tuple[str, str, dict[str, Any], str]:
         """Resolve factory or user-saved custom Cinema Finish preset for Modal dispatch.
 
-        Returns ``(selected_name, modal_base_preset, merged_overrides)``.
+        Returns ``(selected_name, modal_base_preset, merged_overrides, resolved_intelligence_level)``.
         """
+        extra_ov = dict(cinema_finish_overrides or {})
+        if intelligence_level is not None:
+            extra_ov["intelligence_level"] = intelligence_level
+
         custom = self.db.get_custom_finish_preset(cinema_finish_preset)
         if custom is not None:
             merged: dict[str, Any] = {
                 **dict(custom.get("overrides") or {}),
-                **dict(cinema_finish_overrides or {}),
+                **extra_ov,
             }
             cfg = resolve_smart_cinema_config(str(custom["base_preset"]), merged or None)
-            return str(custom["name"]), cfg.preset_name, merged
+            return str(custom["name"]), cfg.preset_name, merged, cfg.intelligence_level
 
-        clean_ov = dict(cinema_finish_overrides or {})
-        cfg = resolve_smart_cinema_config(cinema_finish_preset, clean_ov or None)
-        return cfg.preset_name, cfg.preset_name, clean_ov
+        cfg = resolve_smart_cinema_config(cinema_finish_preset, extra_ov or None)
+        return cfg.preset_name, cfg.preset_name, extra_ov, cfg.intelligence_level
 
     def estimate_batch(
         self,
@@ -331,15 +346,19 @@ class ModalOrchestrator:
         budget_override_ack: bool = False,
         cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET,
         cinema_finish_overrides: dict[str, Any] | None = None,
+        intelligence_level: str | None = None,
         audio_profile: AudioProfile = "purista",
         deliverables: list[str] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
     ) -> dict[str, Any]:
+        enable_rife_vfi = enable_rife_vfi and temporal_policy != TemporalPolicy.HERO_5994
         norm_routing = normalize_vsr_routing_mode(vsr_routing_mode)
         norm_vae_accel = normalize_vae_accel_mode(vae_accel_mode)
-        selected_name, modal_base_preset, merged_overrides = self._resolve_finish_preset(
-            cinema_finish_preset, cinema_finish_overrides
+        selected_name, modal_base_preset, merged_overrides, resolved_intel = self._resolve_finish_preset(
+            cinema_finish_preset,
+            cinema_finish_overrides,
+            intelligence_level=intelligence_level,
         )
         preset = self._get_preset(preset_id)
         preset_mode = str(preset["config"].get("mode", "production"))
@@ -349,6 +368,7 @@ class ModalOrchestrator:
             enable_rife_vfi=enable_rife_vfi,
             preset_mode=preset_mode,
             vsr_routing_mode=norm_routing,
+            intelligence_level=resolved_intel,
         )
         spent_today = self.db.get_spent_today_usd()
         daily_cap = (
@@ -387,18 +407,27 @@ class ModalOrchestrator:
             stage1_usd = 0.0012
             stage2_gpu_usd = round(canary_gpu_sec * gpu_rate, 6)
             stage2_cpu_ram_usd = round(canary_gpu_sec * cpu_ram_rate, 6)
+            canary_vfi_usd = (
+                round((4.304 / 60.0) * rate_card.vfi_rife_addon_usd_per_video_min, 6)
+                if enable_rife_vfi
+                else 0.0
+            )
             seal_usd = round(4.0 * worker_rate, 6)
-            canary_est_usd = round(stage1_usd + stage2_gpu_usd + stage2_cpu_ram_usd + seal_usd, 6)
+            canary_est_usd = round(
+                stage1_usd + stage2_gpu_usd + stage2_cpu_ram_usd + canary_vfi_usd + seal_usd, 6
+            )
             canary_buf_usd = round(canary_est_usd * policy.safety_margin, 6)
             est_dict.update(
                 {
                     "stage1_usd": stage1_usd,
                     "stage2_gpu_usd": stage2_gpu_usd,
                     "stage2_cpu_ram_usd": stage2_cpu_ram_usd,
-                    "vfi_usd": 0.0,
+                    "vfi_usd": canary_vfi_usd,
                     "seal_usd": seal_usd,
                     "estimated_usd": canary_est_usd,
                     "buffered_usd": canary_buf_usd,
+                    "intelligence_level": resolved_intel,
+                    "enable_rife_vfi": bool(enable_rife_vfi),
                 }
             )
             reasons = []
@@ -422,11 +451,17 @@ class ModalOrchestrator:
 
         # Conservative ETA estimate in seconds across up to 9 RTX-PRO-6000 slots
         if preset_mode == "canary_129f":
-            eta_s = round((30.0 + (CANARY_ESTIMATED_GPU_SEC - 30.0) * routing_factor) + 12.0, 1)
+            eta_s = round(
+                (30.0 + (CANARY_ESTIMATED_GPU_SEC - 30.0) * routing_factor)
+                + (6.0 if enable_rife_vfi else 0.0)
+                + 12.0,
+                1,
+            )
         else:
             total_min = decision.estimate.total_video_minutes
             parallel_factor = min(9.0, max(1.0, float(len(inputs) * 2)))
-            eta_s = round((total_min * 44.0 * routing_factor) / parallel_factor + 18.0, 1)
+            rife_sec = (total_min * 6.0) if enable_rife_vfi else 0.0
+            eta_s = round((total_min * 44.0 * routing_factor + rife_sec) / parallel_factor + 18.0, 1)
 
         return {
             "allowed": allowed,
@@ -441,6 +476,8 @@ class ModalOrchestrator:
             "cinema_finish_preset": selected_name,
             "cinema_finish_base_preset": modal_base_preset,
             "cinema_finish_overrides": merged_overrides,
+            "intelligence_level": resolved_intel,
+            "enable_rife_vfi": bool(enable_rife_vfi),
             "audio_profile": audio_profile,
             "deliverables": list(deliverables or ["mkv_flac", "mp4_aac"]),
             "vsr_routing_mode": norm_routing,
@@ -480,6 +517,7 @@ class ModalOrchestrator:
         canary_start_sec: float = 0.0,
         cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET,
         cinema_finish_overrides: dict[str, Any] | None = None,
+        intelligence_level: str | None = None,
         audio_profile: AudioProfile = "purista",
         deliverables: list[str] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
@@ -488,10 +526,15 @@ class ModalOrchestrator:
         """Validate Kill-Switch & FinOps budget guard (409 on block) and persist batch atomically."""
         if canary_start_sec < 0.0:
             raise ValueError("canary_start_sec debe ser mayor o igual a 0.0.")
+        enable_rife_vfi = enable_rife_vfi and temporal_policy != TemporalPolicy.HERO_5994
         norm_routing = normalize_vsr_routing_mode(vsr_routing_mode)
         norm_vae_accel = normalize_vae_accel_mode(vae_accel_mode)
-        selected_finish_name, modal_base_preset, clean_overrides = self._resolve_finish_preset(
-            cinema_finish_preset, cinema_finish_overrides
+        selected_finish_name, modal_base_preset, clean_overrides, resolved_intel = (
+            self._resolve_finish_preset(
+                cinema_finish_preset,
+                cinema_finish_overrides,
+                intelligence_level=intelligence_level,
+            )
         )
         frozen_response = {
             "detail": "Cola local congelada por Kill-Switch activo.",
@@ -511,6 +554,7 @@ class ModalOrchestrator:
             budget_override_ack=budget_override_ack,
             cinema_finish_preset=modal_base_preset,
             cinema_finish_overrides=clean_overrides or None,
+            intelligence_level=resolved_intel,
             vsr_routing_mode=norm_routing,
             vae_accel_mode=norm_vae_accel,
         )
@@ -605,13 +649,14 @@ class ModalOrchestrator:
                         id, batch_id, asset_id, status, temporal_policy, enable_rife_vfi,
                         total_segments, completed_segments, estimated_usd, canary_start_sec,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, '29.97p', 0, 1, 0, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, '29.97p', ?, 1, 0, ?, ?, ?, ?)
                     """,
                     (
                         song_id,
                         batch_id,
                         canary_asset_id,
                         "queued",
+                        1 if enable_rife_vfi else 0,
                         est["estimated_usd"],
                         float(canary_start_sec),
                         now,
@@ -711,6 +756,7 @@ class ModalOrchestrator:
                     cinema_finish_overrides=clean_overrides or None,
                     vsr_routing_mode=norm_routing,
                     vae_accel_mode=norm_vae_accel,
+                    enable_rife=enable_rife_vfi,
                 ),
                 name=f"dispatch-{batch_id}",
             )
@@ -1041,6 +1087,7 @@ class ModalOrchestrator:
         cinema_finish_overrides: dict[str, Any] | None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        enable_rife: bool = False,
     ) -> list[str]:
         cancelled = threading.Event()
         trimmed_clip = None
@@ -1071,6 +1118,7 @@ class ModalOrchestrator:
                         cinema_finish_overrides=cinema_finish_overrides,
                         vsr_routing_mode=vsr_routing_mode,
                         vae_accel_mode=vae_accel_mode,
+                        enable_rife=enable_rife,
                         trimmed_clip=trimmed_clip,
                         cancelled=cancelled,
                     )
@@ -1119,6 +1167,7 @@ class ModalOrchestrator:
         cinema_finish_overrides: dict[str, Any] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        enable_rife: bool = False,
         trimmed_clip: Path | None = None,
         cancelled: threading.Event | None = None,
     ) -> list[str]:
@@ -1186,6 +1235,7 @@ class ModalOrchestrator:
                     "cinema_finish_overrides": cinema_finish_overrides,
                     "vae_accel_mode": vae_accel_mode,
                     "vsr_routing_mode": vsr_routing_mode,
+                    "enable_rife": bool(enable_rife),
                 }
             elif canary:
                 canary_kwargs = {
@@ -1196,6 +1246,7 @@ class ModalOrchestrator:
                     "cinema_finish_overrides": cinema_finish_overrides,
                     "vae_accel_mode": vae_accel_mode,
                     "vsr_routing_mode": vsr_routing_mode,
+                    "enable_rife": bool(enable_rife),
                 }
             elif (not canary) and assets:
                 # Deduplicate full-song uploads by stable fingerprint in Modal Volume v2.
@@ -1272,6 +1323,8 @@ class ModalOrchestrator:
                             extra_kw["vae_accel_mode"] = vae_accel_mode
                         if has_var_kw or "vsr_routing_mode" in sig.parameters:
                             extra_kw["vsr_routing_mode"] = vsr_routing_mode
+                        if has_var_kw or "enable_rife" in sig.parameters:
+                            extra_kw["enable_rife"] = bool(enable_rife)
                         call_id = self._spawn_segment_cb(batch_id, seg_idx, width, height, **extra_kw)
                     else:
                         worker_cls = modal.Cls.from_name(
@@ -1286,6 +1339,7 @@ class ModalOrchestrator:
                             cinema_finish_overrides=cinema_finish_overrides,
                             vae_accel_mode=vae_accel_mode,
                             vsr_routing_mode=vsr_routing_mode,
+                            enable_rife=bool(enable_rife),
                         )
                         call_id = str(fc.object_id)
 
@@ -2158,6 +2212,13 @@ class ModalOrchestrator:
                 local_dest = dest_root / Path(remote_relpath).name
                 self.download_remote_file_atomic(remote_relpath, local_dest, client=client)
 
+                vfi_dec_rel = str(result.get("vfi_decisions_relpath") or "")
+                if vfi_dec_rel:
+                    with contextlib.suppress(Exception):
+                        local_vfi_dest = local_dest.with_name(f"{local_dest.stem}_vfi_decisions.json")
+                        self.download_remote_file_atomic(vfi_dec_rel, local_vfi_dest, client=client)
+
+                expected_canary_packets = 258 if bool(result.get("enable_rife")) else 129
                 # Verify real downloaded MP4 with ffprobe (always on real Modal downloads or explicit verifier)
                 if self._verify_mp4_cb is not None:
                     local_packets = self._verify_mp4_cb(local_dest)
@@ -2165,9 +2226,9 @@ class ModalOrchestrator:
                         raise RuntimeError(f"Verificacion ffprobe fallo para {local_dest}")
                 elif self._download_stream_cb is None:
                     local_packets = count_video_packets(local_dest)
-                    if local_packets != 129:
+                    if local_packets != expected_canary_packets:
                         raise RuntimeError(
-                            f"MP4 canario descargado invalido: {local_packets} != 129 cuadros."
+                            f"MP4 canario descargado invalido: {local_packets} != {expected_canary_packets} cuadros."
                         )
                 return result, remote_relpath, local_dest
 
@@ -2356,10 +2417,15 @@ class ModalOrchestrator:
             assets = [dict(r) for r in asset_rows]
 
             canary_start_row = conn.execute(
-                "SELECT canary_start_sec FROM songs WHERE batch_id = ? ORDER BY created_at ASC LIMIT 1",
+                "SELECT canary_start_sec, enable_rife_vfi, temporal_policy FROM songs WHERE batch_id = ? ORDER BY created_at ASC LIMIT 1",
                 (batch_id,),
             ).fetchone()
             saved_canary_start_sec = float(canary_start_row["canary_start_sec"] or 0.0) if canary_start_row else 0.0
+            saved_enable_rife = (
+                canary_start_row is not None
+                and int(canary_start_row["enable_rife_vfi"] or 0) == 1
+                and canary_start_row["temporal_policy"] != TemporalPolicy.HERO_5994
+            )
 
             pending_segs = conn.execute(
                 """
@@ -2444,6 +2510,7 @@ class ModalOrchestrator:
                 cinema_finish_overrides=modal_retry_overrides or None,
                 vsr_routing_mode=saved_vsr_routing_mode,
                 vae_accel_mode=saved_vae_accel_mode,
+                enable_rife=saved_enable_rife,
             ),
             name=f"retry-dispatch-{batch_id}",
         )
@@ -2771,6 +2838,15 @@ class ModalOrchestrator:
             if isinstance(loaded, dict):
                 parsed_overrides = loaded
         out["cinema_finish_overrides"] = parsed_overrides
+        try:
+            resolved_cfg = resolve_smart_cinema_config(
+                str(out.get("cinema_finish_base_preset") or out["cinema_finish_preset"]),
+                parsed_overrides or None,
+            )
+            out["intelligence_level"] = resolved_cfg.intelligence_level
+        except Exception:
+            out["intelligence_level"] = str(parsed_overrides.get("intelligence_level") or "off")
+        out["enable_rife_vfi"] = any(int(s.get("enable_rife_vfi") or 0) == 1 for s in song_list)
         out["audio_profile"] = str(out.get("audio_profile") or "purista")
         parsed_deliverables: list[str] = ["mkv_flac", "mp4_aac"]
         with contextlib.suppress(Exception):

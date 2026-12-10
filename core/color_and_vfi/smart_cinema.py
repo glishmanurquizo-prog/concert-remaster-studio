@@ -23,7 +23,7 @@ import logging
 import math
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -57,10 +57,15 @@ from core.color_and_vfi.cinema_finish import (
     scale_config_for_resolution,
 )
 from core.color_and_vfi.oklab_p010 import linear_rgb_to_oklab, oklab_to_linear_rgb
+from core.color_and_vfi.smart_cinema_3d import (
+    Scene3DMaps,
+    SmartCinema3DEngine,
+    StabilizedConcertAutoColor,
+)
 
 logger = logging.getLogger(__name__)
 
-IntelligenceLevel = Literal["off", "analytic_v1", "span_ultra"]
+IntelligenceLevel = Literal["off", "analytic_v1", "neural_3d_v2", "span_ultra"]
 
 DEFAULT_SPAN_WEIGHTS_PATH = Path("/cache/models/finishing/detail/2xSPAN_ch48_clean.safetensors")
 SPAN_REPO_ID = "oylo-io/2xSPAN_ch48_clean"
@@ -109,9 +114,15 @@ class SmartCinemaConfig(CinemaFinishConfig):
     span_tile_size: int = 640
     span_tile_overlap: int = 32
 
+    # Level 2/3 Neural 3D & Stabilized Auto-Color (ADR-09)
+    depth3d_weights_dir: str | None = None
+    auto_color_strength: float = 0.0
+    face_span_attenuation: float = 0.55
+    guided_upsample_subsample: int = 4
+
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.intelligence_level not in ("off", "analytic_v1", "span_ultra"):
+        if self.intelligence_level not in ("off", "analytic_v1", "neural_3d_v2", "span_ultra"):
             raise ValueError(f"Unsupported intelligence_level: {self.intelligence_level!r}")
         if not (0.0 <= self.dehaze_strength <= 0.85):
             raise ValueError(f"dehaze_strength must be in [0.0, 0.85], got {self.dehaze_strength}.")
@@ -131,6 +142,16 @@ class SmartCinemaConfig(CinemaFinishConfig):
             raise ValueError(
                 f"skin_cat16_d_max must be in (0.0, 0.55] per ADR-09, got {self.skin_cat16_d_max}."
             )
+        if not (0.0 <= self.auto_color_strength <= 0.50):
+            raise ValueError(
+                f"auto_color_strength must be in [0.0, 0.50], got {self.auto_color_strength}."
+            )
+        if not (0.0 <= self.face_span_attenuation <= 0.85):
+            raise ValueError(
+                f"face_span_attenuation must be in [0.0, 0.85], got {self.face_span_attenuation}."
+            )
+        if self.guided_upsample_subsample < 1:
+            raise ValueError("guided_upsample_subsample must be >= 1.")
         if self.span_tile_size < 64 or self.span_tile_overlap < 0:
             raise ValueError("Invalid SPAN tile geometry.")
 
@@ -155,6 +176,10 @@ _SMART_ONLY_FIELDS: frozenset[str] = frozenset(
         "span_weights_path",
         "span_tile_size",
         "span_tile_overlap",
+        "depth3d_weights_dir",
+        "auto_color_strength",
+        "face_span_attenuation",
+        "guided_upsample_subsample",
     }
 )
 
@@ -253,6 +278,15 @@ def resolve_smart_cinema_config(
 
     if smart_updates["intelligence_level"] == "span_ultra":
         base_kwargs["enable_neural_detail"] = True
+    elif smart_updates["intelligence_level"] in ("off", "analytic_v1", "neural_3d_v2") and explicit_level:
+        if not (overrides or {}).get("enable_neural_detail"):
+            base_kwargs["enable_neural_detail"] = False
+    if (
+        smart_updates["intelligence_level"] in ("neural_3d_v2", "span_ultra")
+        and "auto_color_strength" not in (overrides or {})
+        and "auto_color_strength" not in smart_updates
+    ):
+        smart_updates["auto_color_strength"] = 0.16 if smart_updates["intelligence_level"] == "neural_3d_v2" else 0.0
     return SmartCinemaConfig(**base_kwargs, **smart_updates)
 
 
@@ -425,11 +459,15 @@ def apply_depth_sculpt_3d(
     specular_protect: float = 0.85,
     radius_small: int = 3,
     radius_large: int = 7,
+    subject_matte: torch.Tensor | None = None,
+    depth_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Deepen low-structure background smoke and sculpt midtone subject relief in linear light.
 
     Strictly bounded to ``bg_depth_ev in [-0.25, 0.0]`` and ``fg_sculpt_ev in [0.0, +0.22]``,
     protecting specular metal highlights (cymbals, stage hardware) via ``specular_protect``.
+    When neural 3D ``subject_matte`` / ``depth_map`` are provided (ADR-09 Level 2/3), they
+    refine the foreground/background separation cleanly.
     """
     _validate_not_bf16(rgb_bchw, "rgb_bchw")
     amount = max(0.0, min(1.0, float(depth_sculpt)))
@@ -453,17 +491,32 @@ def apply_depth_sculpt_3d(
     struct = (0.6 * var7 + 0.4 * var15)
     struct_map = (struct / (struct + 4e-4)).clamp(0.0, 1.0)
 
+    if subject_matte is not None or depth_map is not None:
+        neural_fg = subject_matte if subject_matte is not None else depth_map
+        assert neural_fg is not None
+        n_fg = neural_fg.to(device=x.device, dtype=torch.float32)
+        if n_fg.ndim == 3:
+            n_fg = n_fg.unsqueeze(0)
+        if n_fg.shape[2:] != y.shape[2:]:
+            n_fg = F.interpolate(n_fg, size=y.shape[2:], mode="bilinear", align_corners=False)
+        n_fg = n_fg[:, :1].clamp(0.0, 1.0)
+        fg_prior = (0.72 * n_fg + 0.28 * struct_map).clamp(0.0, 1.0)
+        bg_prior = (1.0 - fg_prior).clamp(0.0, 1.0)
+    else:
+        fg_prior = struct_map
+        bg_prior = 1.0 - struct_map
+
     peak_c = x.amax(dim=1, keepdim=True)
     spec_guard = 1.0 - spec_p * _smoothstep(0.74, 0.94, peak_c)
 
     bg_mask = (
-        (1.0 - struct_map)
+        bg_prior
         * (1.0 - _smoothstep(0.30, 0.58, y))
         * _smoothstep(0.03, 0.10, y)
         * spec_guard
     )
     fg_mask = (
-        struct_map
+        fg_prior
         * _smoothstep(0.12, 0.28, y)
         * (1.0 - _smoothstep(0.76, 0.92, y))
         * spec_guard
@@ -488,6 +541,7 @@ def apply_skin_recovery_cat16(
     skin_recovery: float = 0.0,
     d_max: float = 0.55,
     stabilized_gains: torch.Tensor | None = None,
+    face_mask: torch.Tensor | None = None,
     _estimate_only: bool = False,
 ) -> torch.Tensor:
     """Rescue magenta/blue-shifted facial skin tones via OkLCh gate + CAT16 partial adaptation.
@@ -525,6 +579,15 @@ def apply_skin_recovery_cat16(
     dh_band = torch.atan2(torch.sin(hue - 0.35), torch.cos(hue - 0.35))
     h_gate = torch.exp(-0.5 * (dh_band / 0.75).square()) * _smoothstep(0.008, 0.030, a)
     skin_mask = (l_gate * c_gate * h_gate).clamp(0.0, 1.0)  # (B, H, W)
+    if face_mask is not None:
+        fm = face_mask.to(device=dev, dtype=torch.float32)
+        if fm.ndim == 3:
+            fm = fm.unsqueeze(0)
+        if fm.shape[2:] != L.shape[1:]:
+            fm = F.interpolate(fm, size=L.shape[1:], mode="bilinear", align_corners=False)
+        fm_bhw = fm[:, 0].clamp(0.0, 1.0)
+        # YuNet/BiSeNet face parsing reinforces facial skin while l_gate guarantees 0.0 on black bg
+        skin_mask = (0.35 * skin_mask + 0.65 * (l_gate * fm_bhw)).clamp(0.0, 1.0)
 
     # 1. Partial CAT16 chromatic adaptation correcting magenta/blue illuminant cast on skin
     m_rgb_xyz = torch.tensor(_M_709_TO_XYZ, dtype=torch.float32, device=dev)
@@ -1059,8 +1122,11 @@ class Span2xDetailRefiner:
         cfg: CinemaFinishConfig | None = None,
         *,
         blend: float = 0.35,
+        subject_matte: torch.Tensor | None = None,
+        face_mask: torch.Tensor | None = None,
+        face_attenuation: float = 0.55,
     ) -> torch.Tensor:
-        """Inject ONLY SPAN high-pass residual through the ADR-08 dual detail mask."""
+        """Inject ONLY SPAN high-pass residual through dual detail mask, subject matte & face attenuation."""
         x = rgb_bchw.to(dtype=torch.float32).clamp(0.0, 1.0)
         if not self.available or blend <= 0.0:
             return x
@@ -1069,6 +1135,21 @@ class Span2xDetailRefiner:
             x = x.unsqueeze(0)
         hp = self.extract_highpass_residual(x)
         mask = compute_dual_detail_mask(x, cfg)
+        if subject_matte is not None:
+            sm = subject_matte.to(device=x.device, dtype=torch.float32)
+            if sm.ndim == 3:
+                sm = sm.unsqueeze(0)
+            if sm.shape[2:] != x.shape[2:]:
+                sm = F.interpolate(sm, size=x.shape[2:], mode="bilinear", align_corners=False)
+            mask = mask * (0.30 + 0.70 * sm[:, :1].clamp(0.0, 1.0))
+        if face_mask is not None and face_attenuation > 0.0:
+            fm = face_mask.to(device=x.device, dtype=torch.float32)
+            if fm.ndim == 3:
+                fm = fm.unsqueeze(0)
+            if fm.shape[2:] != x.shape[2:]:
+                fm = F.interpolate(fm, size=x.shape[2:], mode="bilinear", align_corners=False)
+            att = max(0.0, min(0.85, float(face_attenuation)))
+            mask = mask * (1.0 - att * fm[:, :1].clamp(0.0, 1.0))
         out = (x + float(blend) * hp * mask).clamp(0.0, 1.0)
         return out.squeeze(0) if squeeze_b else out
 
@@ -1089,8 +1170,11 @@ def apply_level1_scene_intelligence(
     *,
     stabilized_veil: torch.Tensor | None = None,
     stabilized_gains: torch.Tensor | None = None,
+    stabilized_auto_color_stats: torch.Tensor | None = None,
+    scene_3d: Scene3DMaps | None = None,
+    auto_color: StabilizedConcertAutoColor | None = None,
 ) -> torch.Tensor:
-    """Apply ADR-09 Level 1 stages (Dehaze + Depth Sculpt + CAT16 Skin Recovery) on ``(B,3,H,W)``."""
+    """Apply ADR-09 Level 1/2 stages (Dehaze + 3D Depth Sculpt + CAT16 Skin + Auto-Color) on ``(B,3,H,W)``."""
     if cfg.bypass or cfg.intelligence_level == "off":
         return rgb_bchw
     x = rgb_bchw.to(dtype=torch.float32).clamp(0.0, 1.0)
@@ -1113,6 +1197,8 @@ def apply_level1_scene_intelligence(
             specular_protect=cfg.specular_protect,
             radius_small=cfg.depth_radius_small,
             radius_large=cfg.depth_radius_large,
+            subject_matte=scene_3d.subject_matte_hr if scene_3d is not None else None,
+            depth_map=scene_3d.depth_hr if scene_3d is not None else None,
         )
 
     if cfg.skin_recovery > 0.0:
@@ -1121,19 +1207,31 @@ def apply_level1_scene_intelligence(
             skin_recovery=cfg.skin_recovery,
             d_max=cfg.skin_cat16_d_max,
             stabilized_gains=stabilized_gains,
+            face_mask=scene_3d.face_mask_hr if scene_3d is not None else None,
         )
+
+    if cfg.intelligence_level in ("neural_3d_v2", "span_ultra") and cfg.auto_color_strength > 0.0:
+        ac = auto_color or StabilizedConcertAutoColor(strength=cfg.auto_color_strength)
+        x, lut_name = ac.apply(
+            x,
+            stabilized_stats=stabilized_auto_color_stats,
+            strength_override=cfg.auto_color_strength,
+        )
+        if scene_3d is not None:
+            scene_3d.auto_color_lut_name = lut_name
 
     return x
 
 
 class SmartCinemaPipeline:
-    """Streaming ADR-09 + ADR-08 pipeline combining Level 1 Intelligence, SPAN 2x, Grading & Grain."""
+    """Streaming ADR-09 + ADR-08 pipeline combining Level 1/2 3D Intelligence, SPAN 2x, Grading & Grain."""
 
     def __init__(
         self,
         config: SmartCinemaConfig | None = None,
         *,
         span_refiner: Span2xDetailRefiner | None = None,
+        engine_3d: SmartCinema3DEngine | None = None,
         lut_override: CubeLUT3D | None = None,
     ) -> None:
         self.config = config or SmartCinemaConfig(**{
@@ -1142,11 +1240,30 @@ class SmartCinemaPipeline:
         })
         self.lut_override = lut_override
         self.span_refiner = span_refiner
+        self.engine_3d = engine_3d
+        self.auto_color = StabilizedConcertAutoColor(strength=self.config.auto_color_strength)
         self.telemetry: dict[str, Any] = {
             "intelligence_level": self.config.intelligence_level,
+            "depth_backend": "off" if self.config.intelligence_level == "off" else "analytic_v1",
+            "neural_3d_active": False,
+            "neural_3d_fallback_reason": "",
             "span_active": False,
             "span_fallback_reason": "",
+            "auto_color_lut": "off",
         }
+
+        if not self.config.bypass and self.config.intelligence_level in ("neural_3d_v2", "span_ultra"):
+            if self.engine_3d is None:
+                self.engine_3d = SmartCinema3DEngine(
+                    weights_dir=self.config.depth3d_weights_dir,
+                    subsample=self.config.guided_upsample_subsample,
+                )
+            self.telemetry["depth_backend"] = self.engine_3d.depth_backend
+            self.telemetry["neural_3d_active"] = bool(self.engine_3d.available)
+            if not self.engine_3d.available and self.engine_3d.fallback_reasons:
+                self.telemetry["neural_3d_fallback_reason"] = "; ".join(
+                    self.engine_3d.fallback_reasons
+                )
 
         if not self.config.bypass and self.config.intelligence_level == "span_ultra" and self.span_refiner is None:
             refiner = Span2xDetailRefiner.get_cached(
@@ -1169,9 +1286,14 @@ class SmartCinemaPipeline:
         trim_left: int = 0,
         trim_right: int = 0,
         frame_index_offset: int = 0,
+        defer_grain: bool = False,
     ) -> Iterator[torch.Tensor]:
-        """Stream frames in bounded micro-batches (``<= 8``) through Level 1 -> ADR-08 + SPAN 2x."""
-        cfg = self.config
+        """Stream frames in bounded micro-batches (``<= 8``) through Level 1/2/3 -> ADR-08 + SPAN 2x.
+
+        Set ``defer_grain=True`` when ``enable_rife=True`` so 35mm film grain is strictly
+        applied AFTER Practical-RIFE v4.25 interpolation (ADR-02 / ADR-09 closing order).
+        """
+        cfg = replace(self.config, apply_grain=False) if (defer_grain and self.config.apply_grain) else self.config
         if cfg.bypass and trim_left == 0 and trim_right == 0:
             for chunk in frames_iter:
                 if chunk.shape[0] > 0:
@@ -1179,15 +1301,49 @@ class SmartCinemaPipeline:
             return
 
         batch_limit = min(MAX_STREAM_BATCH_SIZE, max(1, int(cfg.batch_size)))
-        neural_fn = (
-            self.span_refiner
-            if (cfg.intelligence_level == "span_ultra" and self.span_refiner is not None and self.span_refiner.available)
-            else None
-        )
+        latest_scene_3d: dict[str, Scene3DMaps | None] = {"maps": None}
+
+        if cfg.intelligence_level == "span_ultra" and self.span_refiner is not None and self.span_refiner.available:
+            refiner = self.span_refiner
+
+            def _masked_span_fn(rgb_bchw: torch.Tensor) -> torch.Tensor:
+                refined = refiner.infer_tiled_2x_downscaled(rgb_bchw)
+                maps = latest_scene_3d["maps"]
+                if maps is None or (maps.subject_matte_hr is None and maps.face_mask_hr is None):
+                    return refined
+                mod = torch.ones(
+                    (rgb_bchw.shape[0], 1, rgb_bchw.shape[2], rgb_bchw.shape[3]),
+                    dtype=torch.float32,
+                    device=rgb_bchw.device,
+                )
+                if maps.subject_matte_hr is not None:
+                    sm = maps.subject_matte_hr[: rgb_bchw.shape[0]].to(
+                        device=rgb_bchw.device, dtype=torch.float32
+                    )
+                    if sm.shape[2:] != rgb_bchw.shape[2:]:
+                        sm = F.interpolate(sm, size=rgb_bchw.shape[2:], mode="bilinear", align_corners=False)
+                    mod = mod * (0.30 + 0.70 * sm[:, :1].clamp(0.0, 1.0))
+                if maps.face_mask_hr is not None and cfg.face_span_attenuation > 0.0:
+                    fm = maps.face_mask_hr[: rgb_bchw.shape[0]].to(
+                        device=rgb_bchw.device, dtype=torch.float32
+                    )
+                    if fm.shape[2:] != rgb_bchw.shape[2:]:
+                        fm = F.interpolate(fm, size=rgb_bchw.shape[2:], mode="bilinear", align_corners=False)
+                    mod = mod * (1.0 - float(cfg.face_span_attenuation) * fm[:, :1].clamp(0.0, 1.0))
+                return (rgb_bchw + mod * (refined - rgb_bchw)).clamp(0.0, 1.0)
+
+            neural_fn: Any = _masked_span_fn
+        else:
+            neural_fn = None
 
         def _level1_stage() -> Iterator[torch.Tensor]:
             stabilize_veil = not cfg.bypass and cfg.intelligence_level != "off" and cfg.dehaze_strength > 0
             stabilize_skin = not cfg.bypass and cfg.intelligence_level != "off" and cfg.skin_recovery > 0
+            stabilize_ac = (
+                not cfg.bypass
+                and cfg.intelligence_level in ("neural_3d_v2", "span_ultra")
+                and cfg.auto_color_strength > 0.0
+            )
             stabilizer = EditorialTemporalStabilizer(
                 radius=cfg.temporal_stabilizer_radius,
                 hampel_k=cfg.temporal_hampel_k,
@@ -1202,7 +1358,25 @@ class SmartCinemaPipeline:
 
             def render(laid_out: torch.Tensor, **params: torch.Tensor) -> torch.Tensor:
                 bchw = laid_out.permute(0, 3, 1, 2) if channels_last else laid_out
-                smart_out = apply_level1_scene_intelligence(bchw, cfg, **params)
+                maps = (
+                    self.engine_3d.infer_scene_maps(bchw)
+                    if (
+                        not cfg.bypass
+                        and cfg.intelligence_level in ("neural_3d_v2", "span_ultra")
+                        and self.engine_3d is not None
+                    )
+                    else None
+                )
+                latest_scene_3d["maps"] = maps
+                smart_out = apply_level1_scene_intelligence(
+                    bchw,
+                    cfg,
+                    scene_3d=maps,
+                    auto_color=self.auto_color,
+                    **params,
+                )
+                if maps is not None and maps.auto_color_lut_name:
+                    self.telemetry["auto_color_lut"] = maps.auto_color_lut_name
                 return smart_out.permute(0, 2, 3, 1).contiguous() if channels_last else smart_out
 
             def emit() -> torch.Tensor:
@@ -1212,11 +1386,16 @@ class SmartCinemaPipeline:
                 frame, params, cut = pending.popleft()
                 current = stable[len(past) : len(past) + 1]
                 past.append((params, cut))
-                overrides = {}
+                overrides: dict[str, torch.Tensor] = {}
+                col = 0
                 if stabilize_veil:
-                    overrides["stabilized_veil"] = current[:, :1]
+                    overrides["stabilized_veil"] = current[:, col : col + 1]
+                    col += 1
                 if stabilize_skin:
-                    overrides["stabilized_gains"] = current[:, -3:]
+                    overrides["stabilized_gains"] = current[:, col : col + 3]
+                    col += 3
+                if stabilize_ac:
+                    overrides["stabilized_auto_color_stats"] = current[:, col : col + 4]
                 return render(frame.to(device=device), **overrides)
 
             for chunk in frames_iter:
@@ -1224,7 +1403,7 @@ class SmartCinemaPipeline:
                     continue
                 _validate_not_bf16(chunk, "frames")
                 for sub in chunk.split(batch_limit):
-                    if not (stabilize_veil or stabilize_skin):
+                    if not (stabilize_veil or stabilize_skin or stabilize_ac):
                         yield render(sub)
                         continue
                     device = sub.device
@@ -1233,9 +1412,13 @@ class SmartCinemaPipeline:
                     if stabilize_veil:
                         estimates.append(dehazer.estimate_frame_veil(batch))
                     if stabilize_skin:
-                        estimates.append(apply_skin_recovery_cat16(
-                            batch, skin_recovery=cfg.skin_recovery, _estimate_only=True
-                        ))
+                        estimates.append(
+                            apply_skin_recovery_cat16(
+                                batch, skin_recovery=cfg.skin_recovery, _estimate_only=True
+                            )
+                        )
+                    if stabilize_ac:
+                        estimates.append(self.auto_color.extract_frame_stats(batch))
                     compact = torch.cat(estimates, dim=1).cpu()
                     thumbnails = F.adaptive_avg_pool2d(batch.float(), (16, 16)).cpu()
                     # Hold lookahead on host so it does not accumulate full CUDA frames.
@@ -1271,21 +1454,41 @@ def preview_smart_single_frame(
     frame_idx: int = 0,
     span_refiner: Span2xDetailRefiner | None = None,
     lut_override: CubeLUT3D | None = None,
+    scene_3d: Scene3DMaps | None = None,
+    engine_3d: SmartCinema3DEngine | None = None,
+    telemetry_out: dict[str, Any] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Single-frame preview combining ADR-09 Level 1 + ADR-08 grading/grain for local A/B Viewer."""
+    """Single-frame preview combining ADR-09 Level 1/2/3 + ADR-08 grading/grain for local A/B Viewer."""
     _validate_not_bf16(frame_chw, "frame_chw")
+    if telemetry_out is not None:
+        telemetry_out["intelligence_level"] = cfg.intelligence_level
+        telemetry_out["depth_backend"] = "off" if cfg.intelligence_level == "off" else "analytic_v1"
+
     if cfg.bypass and not return_debug_mask:
         return frame_chw
 
     squeeze_b = frame_chw.ndim == 3
     bchw = frame_chw.unsqueeze(0) if squeeze_b else frame_chw
 
+    maps = scene_3d
+    if (
+        maps is None
+        and not cfg.bypass
+        and cfg.intelligence_level in ("neural_3d_v2", "span_ultra")
+        and engine_3d is not None
+    ):
+        maps = engine_3d.infer_scene_maps(bchw)
+
+    if maps is not None and telemetry_out is not None:
+        telemetry_out["depth_backend"] = maps.depth_backend
+        telemetry_out["neural_3d_active"] = maps.neural_3d_active
+
     if not cfg.bypass and cfg.intelligence_level != "off":
-        x_l1 = apply_level1_scene_intelligence(bchw, cfg)
+        x_l1 = apply_level1_scene_intelligence(bchw, cfg, scene_3d=maps)
     else:
         x_l1 = bchw.to(dtype=torch.float32).clamp(0.0, 1.0)
 
-    neural_fn = None
+    neural_fn: Any = None
     if not cfg.bypass and cfg.intelligence_level == "span_ultra":
         ref = span_refiner or Span2xDetailRefiner.get_cached(
             cfg.span_weights_path,
@@ -1294,7 +1497,29 @@ def preview_smart_single_frame(
             tile_overlap=cfg.span_tile_overlap,
         )
         if ref.available:
-            neural_fn = ref
+            if maps is not None and (maps.subject_matte_hr is not None or maps.face_mask_hr is not None):
+                def _masked_preview_span(t_bchw: torch.Tensor) -> torch.Tensor:
+                    up = ref.infer_tiled_2x_downscaled(t_bchw)
+                    mod = torch.ones(
+                        (t_bchw.shape[0], 1, t_bchw.shape[2], t_bchw.shape[3]),
+                        dtype=torch.float32,
+                        device=t_bchw.device,
+                    )
+                    if maps.subject_matte_hr is not None:
+                        sm = maps.subject_matte_hr[: t_bchw.shape[0]].to(device=t_bchw.device, dtype=torch.float32)
+                        if sm.shape[2:] != t_bchw.shape[2:]:
+                            sm = F.interpolate(sm, size=t_bchw.shape[2:], mode="bilinear", align_corners=False)
+                        mod = mod * (0.30 + 0.70 * sm[:, :1].clamp(0.0, 1.0))
+                    if maps.face_mask_hr is not None and cfg.face_span_attenuation > 0.0:
+                        fm = maps.face_mask_hr[: t_bchw.shape[0]].to(device=t_bchw.device, dtype=torch.float32)
+                        if fm.shape[2:] != t_bchw.shape[2:]:
+                            fm = F.interpolate(fm, size=t_bchw.shape[2:], mode="bilinear", align_corners=False)
+                        mod = mod * (1.0 - float(cfg.face_span_attenuation) * fm[:, :1].clamp(0.0, 1.0))
+                    return (t_bchw + mod * (up - t_bchw)).clamp(0.0, 1.0)
+
+                neural_fn = _masked_preview_span
+            else:
+                neural_fn = ref
 
     if return_debug_mask and cfg.bypass:
         mask = compute_dual_detail_mask(x_l1, cfg)

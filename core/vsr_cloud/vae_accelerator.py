@@ -201,14 +201,15 @@ class PortableMegaCache:
     def load(self) -> bool:
         """Load serialized Mega-Cache artifacts into ``torch.compiler`` on worker startup."""
         self.hit = False
+        self.loaded_bytes = 0
         self.last_error = None
         load_fn = getattr(self._compiler_api, "load_cache_artifacts", None)
         if not callable(load_fn):
             self.last_error = "torch.compiler.load_cache_artifacts no disponible en este runtime."
             return False
-        if not self.artifacts_path.is_file() or self.artifacts_path.stat().st_size == 0:
-            return False
         try:
+            if not self.artifacts_path.is_file() or self.artifacts_path.stat().st_size == 0:
+                return False
             payload = self.artifacts_path.read_bytes()
             if self.manifest_path.is_file():
                 meta = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -449,8 +450,7 @@ class VaeSiliconAccelerator:
 
     def _degrade_to_eager(self, reason: str) -> None:
         self.effective_mode = "eager"
-        if not self.fallback_reason:
-            self.fallback_reason = reason
+        self.fallback_reason = reason
         self._graphs.clear()
         self._compiled_callables.clear()
 
@@ -686,6 +686,11 @@ class VaeSiliconAccelerator:
             yield self
             return
 
+        # Comfy's encoder and decoder own mutable Python causal caches. Only
+        # the explicit tensor-state adapter can safely replay a static graph.
+        if self.effective_mode == "compiled_graph":
+            self.effective_mode = "compiled"
+            self.fallback_reason = "ComfyUI SeedVR2 conserva el estado causal interno; usando torch.compile sin CUDA Graphs."
         cache_key = f"comfy_{phase}_{tile_hw[0]}x{tile_hw[1]}"
         orig_mod = target_mod
         compiled_mod = self.get_compiled_callable(cache_key, orig_mod)

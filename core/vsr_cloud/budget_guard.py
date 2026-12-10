@@ -54,6 +54,15 @@ _VSR_ROUTING_GPU_MULTIPLIER: dict[VsrRoutingPolicy, float] = {
 }
 
 
+class IntelligenceLevelPolicy(StrEnum):
+    """ADR-09 scene-aware finishing intelligence level."""
+
+    OFF = "off"
+    ANALYTIC_V1 = "analytic_v1"
+    NEURAL_3D_V2 = "neural_3d_v2"
+    SPAN_ULTRA = "span_ultra"
+
+
 class SongEstimateInput(BaseModel):
     """Input descriptor for pre-calculating one song's cloud remaster cost."""
 
@@ -63,6 +72,7 @@ class SongEstimateInput(BaseModel):
     enable_rife_vfi: bool = False
     estimated_temp_gib: float = Field(default=4.5, ge=0.0)
     vsr_routing_mode: VsrRoutingPolicy = VsrRoutingPolicy.FIXED_2_5X
+    intelligence_level: IntelligenceLevelPolicy = IntelligenceLevelPolicy.OFF
 
 
 class BudgetPolicy(BaseModel):
@@ -92,6 +102,8 @@ class CostEstimate(BaseModel):
     safety_margin: float
     projected_volume_gib: float
     rate_card_source: RateCardSource
+    intelligence_level: str = "off"
+    enable_rife_vfi: bool = False
 
 
 class BudgetDecision(BaseModel):
@@ -183,6 +195,10 @@ def estimate_batch_cost(
         safety_margin=safety_margin,
         projected_volume_gib=current_volume_gib + temp_gib,
         rate_card_source=rc.source,
+        intelligence_level=songs[0].intelligence_level.value,
+        enable_rife_vfi=any(
+            s.enable_rife_vfi and s.temporal_policy != TemporalPolicy.HERO_5994 for s in songs
+        ),
     )
 
 

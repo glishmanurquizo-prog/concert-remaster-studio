@@ -415,19 +415,27 @@ def analyze_proxy_frames(
             )
         )
 
-    # Map shot decisions cleanly onto Stage 1 chunks (strictly quality-safe when mixed)
+    # Adjacent chunks spanning the same shot must use the same scale. A mixed
+    # chunk promotes its entire group to 2.5x until an exact cut at a boundary.
     per_chunk_scale: dict[int, ScaleTier] = {}
-    if chunk_useful_ranges is not None:
-        for seg_idx, u_start, u_end in chunk_useful_ranges:
-            overlapping = [
-                s for s in shots if s.end_frame > u_start and s.start_frame < u_end
-            ]
-            if overlapping and all(s.scale_tier == "2.0x" for s in overlapping):
-                per_chunk_scale[int(seg_idx)] = "2.0x"
-            else:
-                per_chunk_scale[int(seg_idx)] = "2.5x"
+    frames_2x = sum(shot.frame_count for shot in shots if shot.scale_tier == "2.0x")
+    if chunk_useful_ranges:
+        groups: list[list[tuple[int, int, int]]] = []
+        shot_cuts = set(cuts)
+        for chunk in sorted(chunk_useful_ranges, key=lambda item: item[1]):
+            if not groups or chunk[1] in shot_cuts:
+                groups.append([])
+            groups[-1].append(chunk)
+        frames_2x = 0
+        for group in groups:
+            start, end = group[0][1], group[-1][2]
+            overlapping = [shot for shot in shots if shot.end_frame > start and shot.start_frame < end]
+            tier = "2.0x" if overlapping and all(shot.scale_tier == "2.0x" for shot in overlapping) else "2.5x"
+            for seg_idx, u_start, u_end in group:
+                per_chunk_scale[int(seg_idx)] = tier
+                if tier == "2.0x":
+                    frames_2x += u_end - u_start
 
-    frames_2x = sum(s.frame_count for s in shots if s.scale_tier == "2.0x")
     ratio_2x = frames_2x / float(max(1, total_frames))
     ratio_25x = 1.0 - ratio_2x
     # 512x752 vs 640x960 tiles saves 37.33% VAE pixels on 2.0x shots

@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from core.color_and_vfi.smart_cinema_3d import LocalOnnxProxyEngine, Scene3DMaps
 from core.qa_lab.mp4_atoms import _parse_fraction_safe
 
 
@@ -143,6 +144,8 @@ class FrameExtractor:
         max_cache_entries: int = 160,
         prefetch_radius: int = 15,
         prefetch_workers: int = 2,
+        onnx_proxies_dir: Path | str | None = None,
+        local_proxy_engine: LocalOnnxProxyEngine | None = None,
     ) -> None:
         self.max_cache_entries = max(32, int(max_cache_entries))
         self.prefetch_radius = max(0, int(prefetch_radius))
@@ -153,9 +156,25 @@ class FrameExtractor:
         self._rgb_fast_cache: OrderedDict[tuple[str, int, int, int, int, int, float, str, bool], torch.Tensor] = OrderedDict()
         self._meta_cache: OrderedDict[tuple[str, int, int], SourceColorMeta] = OrderedDict()
         self._inflight: set[tuple[str, int, int, int, float, str, bool]] = set()
+        self._local_proxy_engine = local_proxy_engine or LocalOnnxProxyEngine(
+            proxies_dir=onnx_proxies_dir
+        )
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(prefetch_workers)),
             thread_name_prefix="qa-frame-prefetch",
+        )
+
+    def get_local_3d_proxy_maps(
+        self,
+        song_id: str,
+        frame_index: int,
+        frame_chw: torch.Tensor,
+        *,
+        subsample: int = 4,
+    ) -> Scene3DMaps:
+        """Return RAM-cached local ONNX Depth-Anything-V2-Small + MODNet maps (or clean analytic_v1 fallback)."""
+        return self._local_proxy_engine.get_or_compute(
+            song_id, frame_index, frame_chw, subsample=subsample
         )
 
     def get_source_meta(self, video_path: Path) -> SourceColorMeta:
@@ -552,8 +571,14 @@ class FrameExtractor:
                 cache.popitem(last=False)
         return frame_chw
 
-    def clear_cache(self, paths: list[Path] | tuple[Path, ...] | None = None) -> dict[str, int]:
-        """Clear all or path-filtered LRU WebP, RGB FP32, fast RGB, and ffprobe metadata caches."""
+    def clear_cache(
+        self,
+        paths: list[Path] | tuple[Path, ...] | None = None,
+        *,
+        song_id: str | None = None,
+    ) -> dict[str, int]:
+        """Clear all or path-filtered LRU WebP, RGB FP32, fast RGB, local 3D proxy, and ffprobe metadata caches."""
+        removed_proxy = self._local_proxy_engine.clear_cache(song_id=song_id if paths is not None else None)
         with self._lock:
             self._cache_generation += 1
             if paths is None:
@@ -562,6 +587,7 @@ class FrameExtractor:
                     "rgb_full": len(self._rgb_cache),
                     "rgb_fast": len(self._rgb_fast_cache),
                     "meta": len(self._meta_cache),
+                    "depth3d_proxy": removed_proxy,
                 }
                 self._cache.clear()
                 self._rgb_cache.clear()
@@ -592,7 +618,8 @@ class FrameExtractor:
                 "rgb_full": removed_full,
                 "rgb_fast": removed_fast,
                 "meta": removed_meta,
-                "total": removed_webp + removed_full + removed_fast + removed_meta,
+                "depth3d_proxy": removed_proxy,
+                "total": removed_webp + removed_full + removed_fast + removed_meta + removed_proxy,
             }
 
     def close(self) -> None:

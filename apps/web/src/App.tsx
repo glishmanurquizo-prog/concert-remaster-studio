@@ -21,6 +21,7 @@ import type {
   DriveStageProgress,
   DriveStageResponse,
   HealthStatus,
+  IntelligenceLevel,
   KillSwitchReport,
   LogEntry,
   MediaAsset,
@@ -598,6 +599,7 @@ export function App() {
       max_usd_cap: number;
       cinema_finish_preset: string;
       cinema_finish_overrides?: CinemaFinishOverrides;
+      intelligence_level?: IntelligenceLevel;
       audio_profile?: AudioProfile;
       vsr_routing_mode?: VsrRoutingMode;
       vae_accel_mode?: VaeAccelMode;
@@ -622,6 +624,7 @@ export function App() {
     canary_start_sec: number;
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
+    intelligence_level?: IntelligenceLevel;
     audio_profile?: AudioProfile;
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;

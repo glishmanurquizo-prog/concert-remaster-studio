@@ -69,6 +69,29 @@ class NvCodecProbeResult:
         }
 
 
+class _CudaPlane:
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self.__cuda_array_interface__ = {
+            "shape": tuple(tensor.shape),
+            "strides": tuple(step * tensor.element_size() for step in tensor.stride()),
+            "typestr": "<u2",
+            "data": (tensor.data_ptr(), False),
+            "version": 3,
+        }
+
+
+class _NvCodecP010Frame:
+    def __init__(self, packed: torch.Tensor, width: int, height: int) -> None:
+        self.packed = packed
+        self.planes = [
+            _CudaPlane(packed[:height].view(height, width, 1)),
+            _CudaPlane(packed[height:].view(height // 2, width // 2, 2)),
+        ]
+
+    def cuda(self) -> list[_CudaPlane]:
+        return self.planes
+
+
 def _build_nvcodec_encoder_params(
     *,
     width: int,
@@ -89,11 +112,9 @@ def _build_nvcodec_encoder_params(
         "constqp": "7",
         "gop": 30,
         "bf": 0,
-        "fps": float(fps),
-        "colour_primaries": 1,
-        "transfer_characteristics": 1,
-        "matrix_coefficients": 1,
-        "video_full_range_flag": 0,
+        # The SDK takes integer FPS. The raw HEVC remux supplies the
+        # exact rational timestamps and applies the BT.709 VUI.
+        "fps": round(fps),
     }
 
 
@@ -151,13 +172,15 @@ def probe_nvcodec_zero_copy(
 
     try:
         params = _build_nvcodec_encoder_params(width=width, height=height, fps=fps)
-        encoder = create_enc(**params)
         device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        if device.type == "cuda":
+            params["cudastream"] = torch.cuda.current_stream(device).cuda_stream
+        encoder = create_enc(**params)
         # Single tiny MSB-aligned P010 frame (height * 3 // 2, width) uint16
         probe_frame = torch.full((height * 3 // 2, width), 64 << 6, dtype=torch.uint16, device=device)
-        pkt_a = encoder.Encode(probe_frame)
+        pkt_a = encoder.Encode(_NvCodecP010Frame(probe_frame, width, height))
         pkt_b = encoder.EndEncode()
-        total_bytes = len(bytes(pkt_a or b"")) + len(bytes(pkt_b or b""))
+        total_bytes = sum(len(bytes(pkt)) for pkt in (pkt_a, pkt_b) if pkt is not None)
         if total_bytes <= 0:
             raise RuntimeError("PyNvVideoCodec devolvio bitstream HEVC vacio durante la sonda.")
         return NvCodecProbeResult(
@@ -210,8 +233,6 @@ def build_hevc_remux_cmd(
         raw_hevc_path,
         "-c:v",
         "copy",
-        "-tag:v",
-        "hvc1",
         "-color_primaries",
         "bt709",
         "-color_trc",
@@ -224,7 +245,7 @@ def build_hevc_remux_cmd(
         bsf,
     ]
     if Path(output_path).suffix.lower() == ".mp4":
-        cmd.extend(["-movflags", "+write_colr+faststart"])
+        cmd.extend(["-tag:v", "hvc1", "-movflags", "+write_colr+faststart"])
     if dar and dar not in ("", "N/A", "0:1"):
         cmd.extend(["-aspect", dar.replace("/", ":")])
     cmd.append(output_path)
@@ -243,7 +264,7 @@ class Lane3EncodeReport:
     fallback_reason: str | None = None
 
 
-def _batch_to_pinned_le_bytes(batch: P010FrameBatch, *, use_pinned: bool) -> bytes:
+def _batch_to_pinned_le_bytes(batch: P010FrameBatch, *, use_pinned: bool) -> bytes | memoryview:
     """Transfer P010LE tensor via ``pin_memory=True`` double-buffer when on CUDA."""
     packed = batch.packed.detach().contiguous()
     if use_pinned and packed.device.type == "cuda":
@@ -251,7 +272,7 @@ def _batch_to_pinned_le_bytes(batch: P010FrameBatch, *, use_pinned: bool) -> byt
         host_buf.copy_(packed, non_blocking=True)
         torch.cuda.current_stream(packed.device).synchronize()
         arr = host_buf.numpy()
-        return np.asarray(arr, dtype="<u2").tobytes()
+        return memoryview(np.asarray(arr, dtype="<u2")).cast("B")
     return batch.to_le_bytes()
 
 
@@ -280,12 +301,21 @@ def encode_p010_batches_lane3(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     use_zero_copy = bool(probe and probe.zero_copy_active)
 
+    encoder = None
+    fallback_reason = probe.fallback_reason if probe is not None else "probe_not_run"
+    t0 = time.monotonic()
     if use_zero_copy:
-        t0 = time.monotonic()
         try:
             mod = nvcodec_module or importlib.import_module("PyNvVideoCodec")
             params = _build_nvcodec_encoder_params(width=width, height=height, fps=fps)
+            if torch.cuda.is_available():
+                params["cudastream"] = torch.cuda.current_stream().cuda_stream
             encoder = mod.CreateEncoder(**params)
+        except Exception as exc:
+            fallback_reason = f"No se pudo inicializar PyNvVideoCodec para {width}x{height}: {exc}"
+
+    if encoder is not None:
+        try:
             frames_count = 0
             with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp_dir:
                 raw_hevc = Path(tmp_dir) / f"{output_path.stem}.hevc"
@@ -295,12 +325,12 @@ def encode_p010_batches_lane3(
                         packed = batch.packed.detach().contiguous()
                         t_frames = int(packed.shape[0])
                         for idx in range(t_frames):
-                            pkt = encoder.Encode(packed[idx])
-                            if pkt:
+                            pkt = encoder.Encode(_NvCodecP010Frame(packed[idx], width, height))
+                            if pkt is not None:
                                 fh.write(bytes(pkt))
                             frames_count += 1
                     tail = encoder.EndEncode()
-                    if tail:
+                    if tail is not None:
                         fh.write(bytes(tail))
 
                 remux_cmd = build_hevc_remux_cmd(
@@ -331,9 +361,8 @@ def encode_p010_batches_lane3(
             raise RuntimeError(f"PyNvVideoCodec Zero-Copy fallo en tiempo de ejecucion: {exc}") from exc
 
     # Fallback Path B: Double-buffer pin_memory=True + dedicated Lane 3 thread -> hevc_nvenc p6
-    t0 = time.monotonic()
     frames_count = 0
-    buf_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=2)
+    buf_queue: queue.Queue[bytes | memoryview | None] = queue.Queue(maxsize=2)
     writer_error: list[BaseException] = []
     use_pinned = torch.cuda.is_available()
 
@@ -354,6 +383,17 @@ def encode_p010_batches_lane3(
         ):
             assert encoder_proc.stdin is not None
 
+            writer_done = threading.Event()
+
+            def _enqueue(payload: bytes | memoryview | None) -> bool:
+                while not writer_done.is_set():
+                    try:
+                        buf_queue.put(payload, timeout=0.1)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
             def _lane3_writer() -> None:
                 try:
                     assert encoder_proc.stdin is not None
@@ -365,6 +405,8 @@ def encode_p010_batches_lane3(
                             pipe.write(chunk)
                 except BaseException as exc:
                     writer_error.append(exc)
+                finally:
+                    writer_done.set()
 
             writer_thread = threading.Thread(
                 target=_lane3_writer, name="lane3-nvenc-writer", daemon=True
@@ -374,11 +416,15 @@ def encode_p010_batches_lane3(
                 for batch in batches:
                     if writer_error:
                         break
-                    frames_count += int(batch.packed.shape[0])
                     payload = _batch_to_pinned_le_bytes(batch, use_pinned=use_pinned)
-                    buf_queue.put(payload)
+                    if not _enqueue(payload):
+                        break
+                    frames_count += int(batch.packed.shape[0])
+            except BaseException:
+                encoder_proc.kill()
+                raise
             finally:
-                buf_queue.put(None)
+                _enqueue(None)
                 writer_thread.join()
 
             if writer_error:
@@ -404,7 +450,7 @@ def encode_p010_batches_lane3(
         frames_encoded=frames_count,
         nvenc_s=round(t_enc_done - t0, 4),
         commit_s=round(t_commit_done - t_enc_done, 4),
-        fallback_reason=probe.fallback_reason if probe is not None else "probe_not_run",
+        fallback_reason=fallback_reason,
     )
 
 
@@ -492,21 +538,22 @@ class ThreeLaneZeroIdlePipeline:
                 q_l1_to_l2.put(None)
 
         def _lane3_commit() -> None:
-            try:
-                while True:
-                    res = q_l2_to_l3.get()
-                    if res is None:
-                        break
-                    t_c0 = time.monotonic()
-                    committed = self._commit_fn(res)
-                    commit_s = round(time.monotonic() - t_c0, 4)
-                    committed.setdefault("lane3_commit_s", commit_s)
-                    results.append(committed)
+            while True:
+                res = q_l2_to_l3.get()
+                if res is None:
+                    break
+                try:
+                    if not stop_event.is_set():
+                        t_c0 = time.monotonic()
+                        committed = self._commit_fn(res)
+                        committed.setdefault("lane3_commit_s", round(time.monotonic() - t_c0, 4))
+                        results.append(committed)
+                except BaseException as exc:
+                    errors.append(exc)
+                    stop_event.set()
+                finally:
                     if res.scratch_dir is not None:
                         shutil.rmtree(res.scratch_dir, ignore_errors=True)
-            except BaseException as exc:
-                errors.append(exc)
-                stop_event.set()
 
         t_l1 = threading.Thread(target=_lane1_prefetch, name="lane1-prefetch", daemon=True)
         t_l3 = threading.Thread(target=_lane3_commit, name="lane3-commit", daemon=True)
@@ -518,18 +565,21 @@ class ThreeLaneZeroIdlePipeline:
                 prefetched = q_l1_to_l2.get()
                 if prefetched is None:
                     break
-                if stop_event.is_set():
-                    if prefetched.scratch_dir is not None:
+                handed_off = False
+                try:
+                    if not stop_event.is_set():
+                        t_gpu0 = time.monotonic()
+                        l2_out = self._gpu_infer_fn(prefetched)
+                        l2_out.telemetry["lane1_prefetch_s"] = round(prefetched.prefetch_s, 4)
+                        l2_out.telemetry["lane2_gpu_s"] = round(time.monotonic() - t_gpu0, 4)
+                        q_l2_to_l3.put(l2_out)
+                        handed_off = True
+                except BaseException as exc:
+                    errors.append(exc)
+                    stop_event.set()
+                finally:
+                    if not handed_off and prefetched.scratch_dir is not None:
                         shutil.rmtree(prefetched.scratch_dir, ignore_errors=True)
-                    continue
-                t_gpu0 = time.monotonic()
-                l2_out = self._gpu_infer_fn(prefetched)
-                l2_out.telemetry["lane1_prefetch_s"] = round(prefetched.prefetch_s, 4)
-                l2_out.telemetry["lane2_gpu_s"] = round(time.monotonic() - t_gpu0, 4)
-                q_l2_to_l3.put(l2_out)
-        except BaseException as exc:
-            errors.append(exc)
-            stop_event.set()
         finally:
             q_l2_to_l3.put(None)
             t_l1.join()
@@ -554,7 +604,11 @@ def stage_segment_to_tmp(
     tmp_root.mkdir(parents=True, exist_ok=True)
     scratch_dir = Path(tempfile.mkdtemp(prefix=f"lane1_seg_{segment_index:04d}_", dir=str(tmp_root)))
     dst = scratch_dir / src_mkv.name
-    shutil.copyfile(src_mkv, dst)
+    try:
+        shutil.copyfile(src_mkv, dst)
+    except BaseException:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        raise
     return PrefetchedSegment(
         segment_index=segment_index,
         local_mkv_path=dst,

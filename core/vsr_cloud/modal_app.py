@@ -31,6 +31,7 @@ import inspect
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -199,6 +200,8 @@ LEGAL_LICENSE_BLACKLIST: tuple[str, ...] = (
     "cc_by_nc",
     "cc-by-nc-sa",
     "cc-by-nc-nd",
+    "non-commercial",
+    "noncommercial",
     "gpl-3.0",
     "gplv3",
     "gpl-3",
@@ -208,12 +211,52 @@ LEGAL_LICENSE_BLACKLIST: tuple[str, ...] = (
     "agpl-3",
     "agpl3",
     "2xliveactionv1",
+    "ridcp",
+    "video-depth-anything-base",
+    "video-depth-anything-large",
+    "jonathandinu/face-parsing",
+    "jonathandinu",
+    "robustvideomatting",
+    "robust-video-matting",
+    "fastsam",
 )
+
+# Exact token-level blacklist (avoids false positives on substrings while blocking RVM / NC)
+LEGAL_TOKEN_BLACKLIST: frozenset[str] = frozenset({"rvm", "nc", "ridcp", "fastsam"})
 
 SPAN_DEFAULT_REPO_ID = "oylo-io/2xSPAN_ch48_clean"
 SPAN_DEFAULT_FILENAME = "2xSPAN_ch48_clean.safetensors"
 SPAN_DEFAULT_LICENSE = "Apache-2.0"
 SPAN_DEFAULT_REVISION = "97799fd2fcf111e4c157ef6cc9d35215b691eada"
+
+VIDEO_DEPTH_CODE_SHA = "4f5ae23172ba60fd7bc11ef671cca678842c7072"
+BIREFNET_CODE_SHA = "99c33412e3f58e1f33187abdc8c435c645243690"
+
+# Commercial-clean (Apache-2.0 / MIT) Level 2 3D checkpoints synced under /cache/models/finishing/depth3d/
+DEPTH3D_DEFAULT_MODELS: tuple[dict[str, str], ...] = (
+    {
+        "key": "video_depth_anything_small",
+        "repo_id": "depth-anything/Video-Depth-Anything-Small",
+        "filename": "video_depth_anything_vits.pth",
+        "local_filename": "video_depth_anything_vits.pth",
+        "license": "Apache-2.0",
+    },
+    {
+        "key": "birefnet_lite_matting",
+        "repo_id": "ZhengPeng7/BiRefNet_lite-matting",
+        "filename": "model.safetensors",
+        "local_filename": "birefnet_lite_matting.safetensors",
+        "license": "MIT",
+        "revision": BIREFNET_CODE_SHA,
+    },
+    {
+        "key": "yunet_mit",
+        "repo_id": "opencv/face_detection_yunet",
+        "filename": "face_detection_yunet_2023mar.onnx",
+        "local_filename": "face_detection_yunet_2023mar.onnx",
+        "license": "MIT",
+    },
+)
 
 
 def validate_model_license_policy(
@@ -223,19 +266,26 @@ def validate_model_license_policy(
     url: str | None = None,
 ) -> None:
     """Block prohibited non-commercial or copyleft weights (CC-BY-NC, GPL-3.0, AGPL-3.0) per ADR-09."""
-    haystack = " ".join(
+    raw_parts = [
         part.strip().lower()
         for part in (repo_id or "", license_id or "", url or "")
         if part and part.strip()
-    )
-    haystack = haystack.replace("_", "-").replace(" ", "-")
+    ]
+    joined = " ".join(raw_parts)
+    haystack = joined.replace("_", "-").replace(" ", "-")
     for forbidden in LEGAL_LICENSE_BLACKLIST:
-        if forbidden in haystack:
+        if forbidden in haystack or forbidden in joined:
             raise ValueError(
                 f"Bloqueo legal ADR-09: licencia/repositorio prohibido ({forbidden!r}) en "
                 f"repo={repo_id!r}, license={license_id!r}. Usar solo pesos comerciales limpios "
-                f"(ej. {SPAN_DEFAULT_REPO_ID} {SPAN_DEFAULT_LICENSE})."
+                f"(Apache-2.0 / MIT, ej. {SPAN_DEFAULT_REPO_ID} {SPAN_DEFAULT_LICENSE})."
             )
+    tokens = {tok for tok in re.split(r"[^a-z0-9.]+", joined) if tok}
+    for tok in sorted(tokens & LEGAL_TOKEN_BLACKLIST):
+        raise ValueError(
+            f"Bloqueo legal ADR-09: licencia/modelo en lista negra ({tok!r}) en "
+            f"repo={repo_id!r}, license={license_id!r}. Usar solo modelos Apache-2.0 / MIT."
+        )
 
 VERSIONS_LOCK_PATH = Path(__file__).resolve().parent / "versions.lock.json"
 
@@ -1512,8 +1562,16 @@ def _stream_stage2_nvenc(
     sar: str = "1:1",
     dar: str | None = None,
     nvcodec_probe: NvCodecProbeResult | None = None,
+    enable_rife: bool = False,
+    vfi_decisions_path: Path | None = None,
+    use_rife_right_overlap: bool = False,
+    closing_telemetry_out: dict[str, Any] | None = None,
 ) -> Lane3EncodeReport:
-    """Stream up to 8 P010LE frames at a time through Lane 3 (PyNvVideoCodec or double-buffered NVENC p6)."""
+    """Stream up to 8 P010LE frames at a time through Lane 3 (PyNvVideoCodec or double-buffered NVENC p6).
+
+    Strictly enforces ADR-02 / ADR-09 closing order:
+    ``SmartCinema Color/3D/SPAN -> RIFE v4.25 (59.94 fps if enabled) -> 35mm Grain -> Bayer 8x8 -> P010LE``.
+    """
     import torch
 
     from core.color_and_vfi.oklab_p010 import (
@@ -1525,6 +1583,10 @@ def _stream_stage2_nvenc(
         SmartCinemaPipeline,
         resolve_smart_cinema_config,
     )
+    from core.color_and_vfi.vfi_rife import (
+        ClosingChainTrace,
+        iter_closing_chain_p010le,
+    )
 
     if rest_ext.dtype != torch.float16 or ref_ext.dtype != torch.float16:
         raise ValueError("Stage 2 requires FP16 restored frames and reference frames.")
@@ -1534,20 +1596,28 @@ def _stream_stage2_nvenc(
         )
     finish_cfg = resolve_smart_cinema_config(cinema_finish_preset, cinema_finish_overrides)
     smart_pipeline = None if finish_cfg.bypass else SmartCinemaPipeline(finish_cfg)
-    if smart_pipeline is not None and smart_pipeline.telemetry.get("span_fallback_reason"):
-        print(f"[ADR-09] {smart_pipeline.telemetry['span_fallback_reason']}", flush=True)
+    if smart_pipeline is not None:
+        if smart_pipeline.telemetry.get("span_fallback_reason"):
+            print(f"[ADR-09] {smart_pipeline.telemetry['span_fallback_reason']}", flush=True)
+        if smart_pipeline.telemetry.get("neural_3d_fallback_reason"):
+            print(f"[ADR-09-3D] {smart_pipeline.telemetry['neural_3d_fallback_reason']}", flush=True)
+
     _, height, width, _ = rest_ext.shape
+    effective_fps = 2 * fps if enable_rife else fps
+    trace = ClosingChainTrace(enable_rife=bool(enable_rife))
 
     def _p010_batch_generator() -> Iterator[Any]:
-        if finish_cfg.bypass or smart_pipeline is None:
+        if (finish_cfg.bypass or smart_pipeline is None) and not enable_rife:
             yield from iter_oklab_p010le(
                 rest_ext, ref_ext, trim_left=trim_left, trim_right=trim_right
             )
             return
+
         # Consume 1 real overlap frame on each border when available for
         # seamless 3-tap temporal HP damping across Stage 2 segment seams.
-        left_ctx = 1 if trim_left >= 1 else 0
-        right_ctx = 1 if trim_right >= 1 else 0
+        left_ctx = 1 if (not finish_cfg.bypass and trim_left >= 1) else 0
+        rife_lookahead = enable_rife and use_rife_right_overlap and trim_right > 0
+        right_ctx = int(trim_right > 0 and (not finish_cfg.bypass or rife_lookahead))
         matched_stream = iter_oklab_matched_rgb(
             rest_ext,
             ref_ext,
@@ -1555,6 +1625,24 @@ def _stream_stage2_nvenc(
             trim_right=trim_right - right_ctx,
             batch_frames=finish_cfg.batch_size,
         )
+        if enable_rife:
+            yield from iter_closing_chain_p010le(
+                matched_stream,
+                finish_cfg,
+                enable_rife=True,
+                output_fps=effective_fps,
+                channels_last=True,
+                trim_left=left_ctx,
+                trim_right=right_ctx,
+                use_rife_right_overlap=rife_lookahead,
+                frame_index_offset=frame_index_offset,
+                smart_pipeline=smart_pipeline,
+                vfi_decisions_path=vfi_decisions_path,
+                trace=trace,
+            )
+            return
+
+        assert smart_pipeline is not None
         finished_stream = smart_pipeline.iter_stream(
             matched_stream,
             channels_last=True,
@@ -1566,12 +1654,12 @@ def _stream_stage2_nvenc(
             yield rgb_fp32_to_p010le_gpu(finished_rgb, apply_dither=True)
 
     eff_sar, eff_dar = resolve_output_sar_dar(width, height, sar=sar, dar=dar)
-    return encode_p010_batches_lane3(
+    report = encode_p010_batches_lane3(
         _p010_batch_generator(),
         output_path=output,
         width=width,
         height=height,
-        fps=fps,
+        fps=effective_fps,
         sar=eff_sar,
         dar=eff_dar,
         probe=nvcodec_probe,
@@ -1580,6 +1668,24 @@ def _stream_stage2_nvenc(
         preset=FALLBACK_NVENC_PRESET,
         hevc_metadata_bsf=build_hevc_bt709_metadata_bsf(eff_sar),
     )
+    if closing_telemetry_out is not None:
+        closing_telemetry_out["intelligence_level"] = finish_cfg.intelligence_level
+        closing_telemetry_out["depth_backend"] = (
+            smart_pipeline.telemetry.get("depth_backend", "analytic_v1")
+            if smart_pipeline is not None
+            else "off"
+        )
+        closing_telemetry_out["enable_rife"] = bool(enable_rife)
+        closing_telemetry_out["closing_stage_order"] = list(trace.stage_order)
+        if trace.vfi_manifest is not None:
+            closing_telemetry_out["vfi_summary"] = {
+                "fps": trace.vfi_manifest.fps,
+                "backend": trace.vfi_manifest.backend,
+                "source_frames": trace.vfi_manifest.source_frames,
+                "output_frames": trace.vfi_manifest.output_frames,
+                "counts": dict(trace.vfi_manifest.counts),
+            }
+    return report
 
 
 def build_stage3_master_nvenc_cmd(
@@ -2367,6 +2473,9 @@ def run_seedvr2_video_inference(
     vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
     work_scale_override: str | None = None,
     nvcodec_probe: NvCodecProbeResult | None = None,
+    enable_rife: bool = False,
+    vfi_decisions_path: Path | None = None,
+    use_rife_right_overlap: bool = False,
 ) -> dict[str, Any]:
     """Execute full end-to-end SeedVR2 inference + Oklab P010LE streaming without ``.pt`` files."""
     import torch
@@ -2526,15 +2635,17 @@ def run_seedvr2_video_inference(
     # 6. Anti-black / anti-NaN visual sanity gate (24 sampled frames)
     visual_report = verify_visual_sanity_gate(rest_ext)
 
-    # 7. Stream rest_ext & ref_ext (FP16) through Oklab -> Cinema Finish (<=8f) -> Lane 3 P010LE NVENC
+    # 7. Stream rest_ext & ref_ext (FP16) through Oklab -> SmartCinema -> [RIFE v4.25 -> 35mm Grain] -> P010LE NVENC
     eff_probe = nvcodec_probe if nvcodec_probe is not None else getattr(backend, "nvcodec_probe", None)
+    effective_fps = 2 * fps if enable_rife else fps
     print(
-        f"[Oklab+NVENC] streaming p010le fps={format_rational_fps(fps)} "
-        f"cinema_finish={cinema_finish_preset!r} "
+        f"[Oklab+NVENC] streaming p010le fps={format_rational_fps(effective_fps)} "
+        f"cinema_finish={cinema_finish_preset!r} enable_rife={enable_rife} "
         f"zero_copy={bool(eff_probe and eff_probe.zero_copy_active)}",
         flush=True,
     )
     stream_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    closing_telemetry: dict[str, Any] = {}
     t_nv0 = time.monotonic()
     lane3_report = _stream_stage2_nvenc(
         output_stage2_path,
@@ -2549,12 +2660,17 @@ def run_seedvr2_video_inference(
         sar=sar,
         dar=dar,
         nvcodec_probe=eff_probe,
+        enable_rife=enable_rife,
+        vfi_decisions_path=vfi_decisions_path,
+        use_rife_right_overlap=use_rife_right_overlap,
+        closing_telemetry_out=closing_telemetry,
     )
     if lane3_report is None:
+        base_out_frames = max(0, n_in - trim_left - trim_right)
         lane3_report = Lane3EncodeReport(
             nvcodec_zero_copy_active=bool(eff_probe and eff_probe.zero_copy_active),
             encoder_backend="mock_stream",
-            frames_encoded=max(0, n_in - trim_left - trim_right),
+            frames_encoded=base_out_frames * 2 if enable_rife else base_out_frames,
             nvenc_s=round(time.monotonic() - t_nv0, 4),
             commit_s=0.0,
             fallback_reason=eff_probe.fallback_reason if eff_probe is not None else None,
@@ -2567,11 +2683,12 @@ def run_seedvr2_video_inference(
 
     # 8. Confirm exact packet count with ffprobe BEFORE reporting success
     verified_frames = count_video_packets(output_stage2_path)
-    expected = (
+    base_expected = (
         expected_useful_frames
         if expected_useful_frames is not None
         else (n_in - trim_left - trim_right)
     )
+    expected = base_expected * 2 if enable_rife else base_expected
     if verified_frames != expected:
         raise RuntimeError(
             f"Packet count mismatch on {output_stage2_path}: "
@@ -2603,9 +2720,13 @@ def run_seedvr2_video_inference(
         "tile_count": len(tiles),
         "tile_hw": [tiles[0].height, tiles[0].width],
         "dit_pass_count": len(dit_passes),
-        "fps": format_rational_fps(fps),
+        "fps": format_rational_fps(effective_fps),
+        "enable_rife": bool(enable_rife),
         "verified_frames": verified_frames,
         "cinema_finish_preset": cinema_finish_preset,
+        "intelligence_level": closing_telemetry.get("intelligence_level"),
+        "depth_backend": closing_telemetry.get("depth_backend"),
+        "vfi_summary": closing_telemetry.get("vfi_summary"),
         "visual_gate": visual_report.model_dump(),
         "peak_host_ram_gib": round(mem.peak_host_ram_gib, 4),
         "peak_vram_gb": mem.peak_vram_gb(),
@@ -3052,7 +3173,7 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
 
     base = (
         modal.Image.debian_slim(python_version=lock.runtime.python_version)
-        .apt_install("git", "ffmpeg", "libgl1", "libglib2.0-0")
+        .apt_install("git", "curl", "ffmpeg", "libgl1", "libglib2.0-0")
         .env(BLACKWELL_ENV)
         .pip_install(
             "torch",
@@ -3067,6 +3188,27 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             f"python3 -c {shlex.quote(f'exec({filter_reqs_script!r})')}",
             "pip install --no-cache-dir -r /tmp/comfy_reqs.txt",
             "pip install --no-cache-dir huggingface_hub safetensors einops scipy psutil pydantic numpy",
+            "pip install --no-cache-dir easydict opencv-python-headless onnxruntime transformers timm kornia",
+            f"mkdir -p {APP_CODE_DIR}/crs_birefnet",
+            *(
+                f"curl -fsSL https://huggingface.co/ZhengPeng7/BiRefNet_lite-matting/raw/"
+                f"{BIREFNET_CODE_SHA}/{name} -o {APP_CODE_DIR}/crs_birefnet/{name}"
+                for name in ("birefnet.py", "BiRefNet_config.py")
+            ),
+            "git init /tmp/video_depth_anything",
+            "git -C /tmp/video_depth_anything fetch --depth 1 "
+            f"https://github.com/DepthAnything/Video-Depth-Anything.git {VIDEO_DEPTH_CODE_SHA}",
+            "git -C /tmp/video_depth_anything checkout FETCH_HEAD",
+            f"mkdir -p {APP_CODE_DIR} && cp -r /tmp/video_depth_anything/video_depth_anything {APP_CODE_DIR}/",
+            f"cp -r /tmp/video_depth_anything/utils {APP_CODE_DIR}/video_depth_anything/",
+            "sed -i 's/^from utils.util import /from .utils.util import /' "
+            f"{APP_CODE_DIR}/video_depth_anything/video_depth.py",
+            with_build_scratch_env(
+                f"PYTHONPATH={APP_CODE_DIR} python3 -c "
+                "'from video_depth_anything.video_depth import VideoDepthAnything; "
+                "from crs_birefnet.birefnet import BiRefNet'"
+            ),
+            "rm -rf /tmp/video_depth_anything",
             with_build_scratch_env(
                 f"pip install --no-cache-dir {shlex.quote(lock.runtime.pynvcodec_spec)}"
             ),
@@ -3104,8 +3246,10 @@ def stage0_sync_weights(
     span_filename: str = SPAN_DEFAULT_FILENAME,
     span_license: str = SPAN_DEFAULT_LICENSE,
     sync_span: bool = True,
+    sync_depth3d: bool = True,
+    depth3d_models: Sequence[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Verify or download locked SeedVR2 & Apache-2.0 SPAN 2x weights with strict legal gate."""
+    """Verify or download locked SeedVR2, Apache-2.0 SPAN 2x, and Level 2 3D weights with strict legal gate."""
     from huggingface_hub import hf_hub_download, model_info  # type: ignore[import-untyped]
 
     def checked_revision(repo: str, revision: str | None = None) -> str | None:
@@ -3114,7 +3258,17 @@ def stage0_sync_weights(
         validate_model_license_policy(repo, license_id=license_id)
         return info.sha
 
+    # 1. Hard pre-download legal gate for ALL configured repositories (before any network call)
     validate_model_license_policy(hf_repo_id)
+    selected_depth3d = list(depth3d_models) if depth3d_models is not None else list(DEPTH3D_DEFAULT_MODELS)
+    if sync_depth3d:
+        for spec in selected_depth3d:
+            validate_model_license_policy(
+                str(spec.get("repo_id", "")),
+                license_id=spec.get("license"),
+                url=spec.get("filename"),
+            )
+
     span_revision = None
     if sync_span:
         validate_model_license_policy(span_repo_id, license_id=span_license, url=span_filename)
@@ -3161,6 +3315,28 @@ def stage0_sync_weights(
             )
             atomic_commit_file(tmp_span, span_dest)
         synced["span_2x"] = str(span_dest)
+
+    if sync_depth3d:
+        depth3d_root = Path(CACHE_MOUNT) / "models" / "finishing" / "depth3d"
+        depth3d_root.mkdir(parents=True, exist_ok=True)
+        for spec in selected_depth3d:
+            key = str(spec.get("key") or Path(str(spec["filename"])).stem)
+            repo = str(spec["repo_id"])
+            remote_name = str(spec["filename"])
+            local_name = str(spec.get("local_filename") or Path(remote_name).name)
+            dest = depth3d_root / local_name
+            if not dest.is_file() or dest.stat().st_size == 0:
+                rev = checked_revision(repo, spec.get("revision"))
+                tmp_file = Path(
+                    hf_hub_download(
+                        repo_id=repo,
+                        filename=remote_name,
+                        local_dir=f"/tmp/hf_depth3d/{key}",
+                        revision=rev,
+                    )
+                )
+                atomic_commit_file(tmp_file, dest)
+            synced[f"depth3d:{key}"] = str(dest)
 
     cache_vol.commit()
     return {
@@ -3338,6 +3514,7 @@ class SeedVR2Worker:
         cinema_finish_overrides: dict[str, Any] | None = None,
         vae_accel_mode: str | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
+        enable_rife: bool = False,
     ) -> dict[str, Any]:
         """Run real ComfyUI + SeedVR2-3B MXFP8 inference on Stage 1 ``seg_XXXX.mkv``."""
         assert self.session is not None
@@ -3354,8 +3531,9 @@ class SeedVR2Worker:
                 f"Missing Stage 1 lossless segment MKV at {input_mkv} (zero .pt fallback)."
             )
 
-        fps = Fraction(fps_num, fps_den)
+        fps = _parse_ratio_fraction(manifest.get("fps")) or Fraction(fps_num, fps_den)
         output_mp4 = seg_dir / f"{prefix}.mp4"
+        vfi_decisions_file = (seg_dir / f"{prefix}_vfi_decisions.json") if enable_rife else None
         expected_useful = int(chunk["useful_end"]) - int(chunk["useful_start"])
         eff_routing = manifest.get("vsr_routing_mode", vsr_routing_mode)
         work_scale = chunk.get("work_scale")
@@ -3388,10 +3566,16 @@ class SeedVR2Worker:
                 vsr_routing_mode=eff_routing,
                 work_scale_override=work_scale,
                 nvcodec_probe=getattr(self, "nvcodec_probe", None),
+                enable_rife=enable_rife,
+                vfi_decisions_path=vfi_decisions_file,
+                use_rife_right_overlap=int(chunk.get("read_end", chunk["useful_end"])) > int(chunk["useful_end"]),
             )
         finally:
             if prefetched.scratch_dir is not None:
                 shutil.rmtree(prefetched.scratch_dir, ignore_errors=True)
+
+        if vfi_decisions_file is not None and vfi_decisions_file.is_file():
+            telemetry["vfi_decisions_relpath"] = f"{job_id}/segments/{vfi_decisions_file.name}"
 
         telemetry["lane1_prefetch_s"] = prefetched.prefetch_s
         accel_obj = getattr(self.session, "vae_accelerator", None)
@@ -3425,13 +3609,14 @@ class SeedVR2Worker:
         cinema_finish_overrides: dict[str, Any] | None = None,
         vae_accel_mode: str | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
+        enable_rife: bool = False,
     ) -> list[dict[str, Any]]:
         """Execute multiple segments on one warm worker via overlapped 3-lane Zero-Idle pipeline."""
         assert self.session is not None
         job_dir = Path(WORK_MOUNT) / job_id
         seg_dir = job_dir / "segments"
         manifest = json.loads((job_dir / "stage1_manifest.json").read_text(encoding="utf-8"))
-        fps = Fraction(fps_num, fps_den)
+        fps = _parse_ratio_fraction(manifest.get("fps")) or Fraction(fps_num, fps_den)
         eff_routing = manifest.get("vsr_routing_mode", vsr_routing_mode)
         tmp_root = Path(tempfile.gettempdir())
 
@@ -3451,6 +3636,7 @@ class SeedVR2Worker:
             chunk = prefetched.meta["chunk"]
             expected_useful = int(chunk["useful_end"]) - int(chunk["useful_start"])
             temp_out = (prefetched.scratch_dir or tmp_root) / f"{prefix}.mp4"
+            vfi_decisions_file = (seg_dir / f"{prefix}_vfi_decisions.json") if enable_rife else None
             telemetry = run_seedvr2_video_inference(
                 self.session,
                 video_path=prefetched.local_mkv_path,
@@ -3471,8 +3657,16 @@ class SeedVR2Worker:
                 vsr_routing_mode=eff_routing,
                 work_scale_override=chunk.get("work_scale"),
                 nvcodec_probe=getattr(self, "nvcodec_probe", None),
+                enable_rife=enable_rife,
+                vfi_decisions_path=vfi_decisions_file,
+                use_rife_right_overlap=int(chunk.get("read_end", chunk["useful_end"])) > int(chunk["useful_end"]),
             )
+            if vfi_decisions_file is not None and vfi_decisions_file.is_file():
+                telemetry["vfi_decisions_relpath"] = f"{job_id}/segments/{vfi_decisions_file.name}"
             telemetry["job_id"] = job_id
+            accel_obj = self.session.vae_accelerator
+            if accel_obj is not None and accel_obj.save_mega_cache():
+                telemetry["mega_cache_saved"] = True
             return Lane2Result(
                 segment_index=seg_idx,
                 temp_output_path=temp_out,
@@ -3483,10 +3677,6 @@ class SeedVR2Worker:
             )
 
         def _commit(res: Lane2Result) -> dict[str, Any]:
-            accel_obj = getattr(self.session, "vae_accelerator", None)
-            if accel_obj is not None and hasattr(accel_obj, "save_mega_cache"):
-                if accel_obj.save_mega_cache(commit_cb=None):
-                    res.telemetry["mega_cache_saved"] = True
             return commit_lane3_segment(
                 res,
                 atomic_commit_fn=atomic_commit_file,
@@ -3548,6 +3738,9 @@ def _execute_stage3_seal(
     tmp_mp4 = Path(f"/tmp/{job_id}_master.mp4.tmp")
 
     input_meta = probe_video_stream_metadata(concat_list_path, concat=True)
+    input_fps = _parse_ratio_fraction(input_meta["r_frame_rate"])
+    if input_fps == 2 * fps:
+        fps = input_fps
     sar, dar = resolve_output_sar_dar(
         input_meta["width"],
         input_meta["height"],
@@ -3658,8 +3851,9 @@ def canary_129f(
     cinema_finish_overrides: dict[str, Any] | None = None,
     vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
     vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
+    enable_rife: bool = False,
 ) -> dict[str, Any]:
-    """Run real 129-frame CFR 30000/1001 ComfyUI + SeedVR2-3B MXFP8 canary and seal 10-bit MP4."""
+    """Run real 129-frame CFR 30000/1001 (or 258f 60000/1001 with RIFE v4.25) canary and seal 10-bit MP4."""
     t0 = time.monotonic()
     lock = load_versions_lock()
     ast_res = run_build_time_vae_smoke_test(COMFYUI_DIR)
@@ -3690,6 +3884,8 @@ def canary_129f(
         source_dar=str(source_meta.get("dar") or ""),
     )
     fps = Fraction(fps_num, fps_den)
+    seal_fps = 2 * fps if enable_rife else fps
+    expected_sealed_frames = 258 if enable_rife else 129
 
     session = ComfySeedVR2Session(
         lock=lock, comfy_dir=Path(COMFYUI_DIR), vae_accel_mode=vae_accel_mode
@@ -3698,6 +3894,7 @@ def canary_129f(
 
     safe_stem = "".join(c if (c.isalnum() or c in "-_") else "_" for c in (stem or "canary_129f"))
     s2_out = Path(f"/tmp/{safe_stem}_canary_129f_s2.mp4")
+    tmp_vfi_decisions = Path(f"/tmp/{safe_stem}_canary_129f_vfi_decisions.json") if enable_rife else None
 
     inference_report = run_seedvr2_video_inference(
         session,
@@ -3718,12 +3915,15 @@ def canary_129f(
         vae_accel_mode=vae_accel_mode,
         vsr_routing_mode=vsr_routing_mode,
         nvcodec_probe=session.nvcodec_probe,
+        enable_rife=enable_rife,
+        vfi_decisions_path=tmp_vfi_decisions,
     )
     if session.vae_accelerator is not None:
         if session.vae_accelerator.save_mega_cache(commit_cb=None):
             inference_report["mega_cache_saved"] = True
 
     # Seal 10-bit BT.709 Master directly into /work/canary/<stem>/ cloning SAR/DAR
+    # (60 Mbps @ 60000/1001 when enable_rife=True, 45 Mbps @ 30000/1001 otherwise)
     canary_dir = Path(WORK_MOUNT) / "canary" / safe_stem
     canary_dir.mkdir(parents=True, exist_ok=True)
     concat_file = Path(f"/tmp/{safe_stem}_canary_concat.txt")
@@ -3733,7 +3933,7 @@ def canary_129f(
     s3_cmd = build_stage3_master_nvenc_cmd(
         str(concat_file),
         str(tmp_sealed),
-        fps=fps,
+        fps=seal_fps,
         sar=effective_sar,
         dar=effective_dar or None,
     )
@@ -3742,10 +3942,19 @@ def canary_129f(
         raise RuntimeError(f"Canary Stage 3 Master NVENC failed: {p3.stderr.strip()}")
 
     dest_mp4 = atomic_commit_file(tmp_sealed, canary_dir / f"{safe_stem}_canary_129f.mp4")
+    vfi_decisions_relpath: str | None = None
+    if tmp_vfi_decisions is not None and tmp_vfi_decisions.is_file():
+        dest_vfi = atomic_commit_file(
+            tmp_vfi_decisions, canary_dir / f"{safe_stem}_canary_129f_vfi_decisions.json"
+        )
+        vfi_decisions_relpath = f"canary/{safe_stem}/{dest_vfi.name}"
+
     sealed_meta = probe_video_stream_metadata(dest_mp4)
     verified_frames = int(sealed_meta["nb_read_packets"])
-    if verified_frames != 129:
-        raise RuntimeError(f"Canary sealed MP4 frame count mismatch: {verified_frames} != 129")
+    if verified_frames != expected_sealed_frames:
+        raise RuntimeError(
+            f"Canary sealed MP4 frame count mismatch: {verified_frames} != {expected_sealed_frames}"
+        )
     if int(sealed_meta["width"]) != target_w or int(sealed_meta["height"]) != target_h:
         raise RuntimeError(
             f"Canary sealed MP4 resolution mismatch: "
@@ -3757,12 +3966,15 @@ def canary_129f(
 
     return {
         **inference_report,
-        "status": "PASS" if (ast_res.passed and verified_frames == 129) else "FAIL",
-        "frames": 129,
+        "status": "PASS" if (ast_res.passed and verified_frames == expected_sealed_frames) else "FAIL",
+        "frames": expected_sealed_frames,
         "width": target_w,
         "height": target_h,
         "verified_frames": verified_frames,
         "remote_output_relpath": remote_relpath,
+        "vfi_decisions_relpath": vfi_decisions_relpath,
+        "enable_rife": bool(enable_rife),
+        "fps": format_rational_fps(seal_fps),
         "output": str(dest_mp4),
         "comfyui_sha": lock.comfyui.commit_sha,
         "vae_ast_ok": ast_res.passed,
@@ -3792,6 +4004,7 @@ def spawn_durable_stage2_segments(
     cinema_finish_overrides: dict[str, Any] | None = None,
     vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
     vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
+    enable_rife: bool = False,
 ) -> list[str]:
     """Spawn durable Stage 2 segment jobs on deployed App and return ``modal_call_id`` list."""
     worker_cls = modal.Cls.from_name(app_name, "SeedVR2Worker")
@@ -3809,6 +4022,7 @@ def spawn_durable_stage2_segments(
             cinema_finish_overrides=cinema_finish_overrides,
             vae_accel_mode=vae_accel_mode,
             vsr_routing_mode=vsr_routing_mode,
+            enable_rife=enable_rife,
         )
         call_ids.append(str(fc.object_id))
     return call_ids

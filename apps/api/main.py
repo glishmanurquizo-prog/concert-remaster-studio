@@ -108,6 +108,8 @@ class BatchEstimateRequest(BaseModel):
     deliverables: list[Literal["mkv_flac", "mp4_aac"]] = Field(
         default_factory=lambda: ["mkv_flac", "mp4_aac"]
     )
+    vsr_routing_mode: Literal["fixed_2_5x", "adaptive_2x_2_5x", "fixed_2_0x"] = "fixed_2_5x"
+    vae_accel_mode: Literal["compiled_graph", "compiled", "eager"] = "compiled_graph"
 
 
 class BatchCreateRequest(BatchEstimateRequest):
@@ -570,6 +572,8 @@ def create_app(
                 cinema_finish_overrides=body.cinema_finish_overrides,
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
+                vsr_routing_mode=body.vsr_routing_mode,
+                vae_accel_mode=body.vae_accel_mode,
             )
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -593,6 +597,8 @@ def create_app(
                 cinema_finish_overrides=body.cinema_finish_overrides,
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
+                vsr_routing_mode=body.vsr_routing_mode,
+                vae_accel_mode=body.vae_accel_mode,
             )
             return JSONResponse(status_code=status_code, content=payload)
         except (ValueError, KeyError) as exc:

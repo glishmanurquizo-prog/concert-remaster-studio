@@ -1407,6 +1407,21 @@ export function QAViewerPanel({
   const peakRam = qaReport?.telemetry?.peak_host_ram_gib;
   const peakVram = qaReport?.telemetry?.peak_vram_gb;
   const actualUsd = qaReport?.telemetry?.actual_usd;
+  const vaeAccelMode = qaReport?.telemetry?.vae_accel_mode;
+  const megaCacheHit = qaReport?.telemetry?.mega_cache_hit;
+  const nvcodecZeroCopy = qaReport?.telemetry?.nvcodec_zero_copy_active;
+  const vaeEncodeSec = qaReport?.telemetry?.vae_encode_s;
+  const ditSec = qaReport?.telemetry?.dit_s;
+  const vaeDecodeSec = qaReport?.telemetry?.vae_decode_s;
+  const nvencSec = qaReport?.telemetry?.nvenc_s;
+  const effectiveScale = qaReport?.telemetry?.effective_scale_mode;
+  const hasSiliconMetrics =
+    vaeAccelMode !== undefined ||
+    megaCacheHit !== undefined ||
+    nvcodecZeroCopy !== undefined ||
+    typeof vaeEncodeSec === "number" ||
+    typeof ditSec === "number" ||
+    typeof vaeDecodeSec === "number";
 
   return (
     <div className="section-enter space-y-5">
@@ -2663,6 +2678,73 @@ export function QAViewerPanel({
                       </div>
                     </div>
                   </div>
+
+                  {hasSiliconMetrics && (
+                    <div
+                      className="rounded-2xl p-3"
+                      style={{
+                        background: "var(--glass-card-bg)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span
+                          className="font-display text-xs font-semibold"
+                          style={{ color: "var(--text-strong)" }}
+                        >
+                          Aceleracion de Silicio (ADR-10)
+                        </span>
+                        {typeof effectiveScale === "string" && (
+                          <span
+                            className="font-mono-tabular text-[10px] font-semibold"
+                            style={{ color: "var(--accent-cyan)" }}
+                          >
+                            Escala {effectiveScale}
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 font-mono-tabular text-[11px]">
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>VAE Accel: </span>
+                          <span style={{ color: "var(--accent-cyan)" }}>
+                            {typeof vaeAccelMode === "string" ? vaeAccelMode : "N/A"}
+                          </span>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Mega-Cache: </span>
+                          <span style={{ color: "var(--text-strong)" }}>
+                            {megaCacheHit === true ? "HIT" : megaCacheHit === false ? "COLD" : "N/A"}
+                          </span>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Zero-Copy NVENC: </span>
+                          <span style={{ color: "var(--accent-blue)" }}>
+                            {nvcodecZeroCopy === true
+                              ? "PyNvVideoCodec"
+                              : nvcodecZeroCopy === false
+                              ? "Fallback Pinned p6"
+                              : "N/A"}
+                          </span>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Encode/DiT/Decode: </span>
+                          <span style={{ color: "var(--text-strong)" }}>
+                            {typeof vaeEncodeSec === "number" ? `${vaeEncodeSec.toFixed(2)}s` : "-"} /{" "}
+                            {typeof ditSec === "number" ? `${ditSec.toFixed(2)}s` : "-"} /{" "}
+                            {typeof vaeDecodeSec === "number" ? `${vaeDecodeSec.toFixed(2)}s` : "-"}
+                          </span>
+                        </div>
+                        {typeof nvencSec === "number" && (
+                          <div className="col-span-2">
+                            <span style={{ color: "var(--text-muted)" }}>Carril 3 NVENC: </span>
+                            <span style={{ color: "var(--text-strong)" }}>
+                              {nvencSec.toFixed(2)}s
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {qaReport.audio_sync && (
                     <div

@@ -39,6 +39,21 @@ _TEMPORAL_FRAME_MULTIPLIER: dict[TemporalPolicy, float] = {
 }
 
 
+class VsrRoutingPolicy(StrEnum):
+    """ADR-10 Phase A+ VSR spatial routing impacting Stage 2 VAE/DiT GPU time and USD."""
+
+    FIXED_2_5X = "fixed_2_5x"          # 1.00x native 1800x1200 (640x960 tiles)
+    ADAPTIVE_2X_2_5X = "adaptive_2x_2_5x"  # ~0.73x (-20% to -35% time/USD)
+    FIXED_2_0X = "fixed_2_0x"          # ~0.65x (-35% time/USD)
+
+
+_VSR_ROUTING_GPU_MULTIPLIER: dict[VsrRoutingPolicy, float] = {
+    VsrRoutingPolicy.FIXED_2_5X: 1.0,
+    VsrRoutingPolicy.ADAPTIVE_2X_2_5X: 0.73,
+    VsrRoutingPolicy.FIXED_2_0X: 0.65,
+}
+
+
 class SongEstimateInput(BaseModel):
     """Input descriptor for pre-calculating one song's cloud remaster cost."""
 
@@ -47,6 +62,7 @@ class SongEstimateInput(BaseModel):
     temporal_policy: TemporalPolicy = TemporalPolicy.STANDARD_2997
     enable_rife_vfi: bool = False
     estimated_temp_gib: float = Field(default=4.5, ge=0.0)
+    vsr_routing_mode: VsrRoutingPolicy = VsrRoutingPolicy.FIXED_2_5X
 
 
 class BudgetPolicy(BaseModel):
@@ -136,9 +152,10 @@ def estimate_batch_cost(
         s1_sec = minutes * rc.stage1_cpu_sec_per_video_min
         stage1_usd += s1_sec * stage1_cpu_rate
 
-        # Stage 2 Blackwell VSR scaled by temporal policy
+        # Stage 2 Blackwell VSR scaled by temporal policy & ADR-10 adaptive routing
         mult = _TEMPORAL_FRAME_MULTIPLIER[song.temporal_policy]
-        s2_sec = minutes * rc.stage2_gpu_sec_per_video_min_2997p * mult
+        routing_mult = _VSR_ROUTING_GPU_MULTIPLIER[song.vsr_routing_mode]
+        s2_sec = minutes * rc.stage2_gpu_sec_per_video_min_2997p * mult * routing_mult
         stage2_gpu_usd += s2_sec * gpu_rate
         stage2_cpu_ram_usd += s2_sec * cpu_ram_rate
 

@@ -10,6 +10,8 @@ import {
   type MediaAsset,
   type PresetRecord,
   type TemporalPolicy,
+  type VaeAccelMode,
+  type VsrRoutingMode,
 } from "../types/studio";
 
 interface RecipePanelProps {
@@ -28,6 +30,8 @@ interface RecipePanelProps {
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
     audio_profile?: AudioProfile;
+    vsr_routing_mode?: VsrRoutingMode;
+    vae_accel_mode?: VaeAccelMode;
   }) => Promise<BatchEstimateResponse>;
   onLaunchBatch: (payload: {
     name: string;
@@ -42,6 +46,8 @@ interface RecipePanelProps {
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
     audio_profile?: AudioProfile;
+    vsr_routing_mode?: VsrRoutingMode;
+    vae_accel_mode?: VaeAccelMode;
   }) => Promise<void>;
   onAudioOnlyRemux: (payload: {
     asset_ids: string[];
@@ -127,6 +133,36 @@ const AUDIO_PROFILE_OPTIONS: Array<{
   { value: "hibrido_ia", label: "Perfil C · Hibrido IA", hint: "Opt-in BS-RoFormer (fallback B)" },
 ];
 
+const VSR_ROUTING_OPTIONS: Array<{
+  value: VsrRoutingMode;
+  label: string;
+  badge: string;
+  hint: string;
+}> = [
+  {
+    value: "fixed_2_5x",
+    label: "2.5x Nativo (Maxima Pureza)",
+    badge: "1800x1200 · 640x960",
+    hint: "Lienzo nativo 2.5x en todos los planos con paridad bit-a-bit de referencia.",
+  },
+  {
+    value: "adaptive_2x_2_5x",
+    label: "Adaptativo 2.0x/2.5x (-20% a -35% tiempo/USD)",
+    badge: "FASE A+ · CORTE REAL",
+    hint: "Enruta humo oscuro/planos abiertos a 2.0x (1440x960 -> 1800x1200) y rostros/textura a 2.5x.",
+  },
+];
+
+const VAE_ACCEL_OPTIONS: Array<{
+  value: VaeAccelMode;
+  label: string;
+  hint: string;
+}> = [
+  { value: "compiled_graph", label: "compiled_graph", hint: "Compile + Grafos INIT/ACTIVE + Mega-Cache" },
+  { value: "compiled", label: "compiled", hint: "Solo torch.compile max-autotune" },
+  { value: "eager", label: "eager", hint: "Reversion segura sin compilador" },
+];
+
 export function RecipePanel({
   presets,
   customFinishPresets,
@@ -155,6 +191,8 @@ export function RecipePanel({
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
+  const [vsrRoutingMode, setVsrRoutingMode] = useState<VsrRoutingMode>("fixed_2_5x");
+  const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>("compiled_graph");
   const [audioProfile, setAudioProfile] = useState<AudioProfile>("purista");
   const [audioRemuxBusy, setAudioRemuxBusy] = useState(false);
   const [enableRife, setEnableRife] = useState(false);
@@ -224,6 +262,8 @@ export function RecipePanel({
       cinema_finish_preset: cinemaFinishPreset,
       cinema_finish_overrides: cinemaFinishOverrides,
       audio_profile: audioProfile,
+      vsr_routing_mode: vsrRoutingMode,
+      vae_accel_mode: vaeAccelMode,
     })
       .then((res) => {
         if (!active) return;
@@ -247,6 +287,8 @@ export function RecipePanel({
     cinemaFinishPreset,
     cinemaFinishOverrides,
     audioProfile,
+    vsrRoutingMode,
+    vaeAccelMode,
     isCanary,
     onEstimate,
   ]);
@@ -268,6 +310,8 @@ export function RecipePanel({
         cinema_finish_preset: cinemaFinishPreset,
         cinema_finish_overrides: cinemaFinishOverrides,
         audio_profile: audioProfile,
+        vsr_routing_mode: vsrRoutingMode,
+        vae_accel_mode: vaeAccelMode,
       });
       setOverrideModal(null);
     } catch (err) {
@@ -691,6 +735,66 @@ export function RecipePanel({
             </div>
           </div>
 
+          {/* ADR-10 VSR Adaptive Routing Selector (2.5x Native vs Adaptive 2.0x/2.5x) */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2
+                  className="font-display text-sm font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Enrutamiento VSR (ADR-10)
+                </h2>
+                <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  Aceleracion Fase A+ en fronteras de corte real de camara con salida uniforme 1800x1200.
+                </p>
+              </div>
+              <span className="gemini-gradient-badge">ADR-10 · BLACKWELL</span>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {VSR_ROUTING_OPTIONS.map((opt) => {
+                const active = vsrRoutingMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setVsrRoutingMode(opt.value)}
+                    className={`cursor-pointer rounded-2xl p-3.5 text-left transition-all ${
+                      active ? "glass-card-active" : "glass-card"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span
+                        className="font-display text-xs font-semibold leading-snug"
+                        style={{ color: "var(--text-strong)" }}
+                      >
+                        {opt.label}
+                      </span>
+                      <span
+                        className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold"
+                        style={{
+                          background: active
+                            ? "var(--accent-cyan-soft-bg)"
+                            : "var(--glass-track-bg)",
+                          color: active ? "var(--accent-cyan)" : "var(--text-muted)",
+                        }}
+                      >
+                        {opt.badge}
+                      </span>
+                    </div>
+                    <p
+                      className="mt-1.5 text-[11px] leading-relaxed"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {opt.hint}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* ADR-05 Concert Audio Profile Selector */}
           <div className="glass-panel rounded-3xl p-5">
             <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -893,6 +997,43 @@ export function RecipePanel({
                     </div>
                   </div>
 
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <label
+                        className="text-[11px] font-medium"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        Aceleracion Causal 3D VAE (VAE_ACCEL_MODE)
+                      </label>
+                      <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        Mega-Cache + Grafos CUDA INIT/ACTIVE
+                      </span>
+                    </div>
+                    <div className="segmented-track grid w-full grid-cols-1 gap-1 sm:grid-cols-3">
+                      {VAE_ACCEL_OPTIONS.map((opt) => {
+                        const active = vaeAccelMode === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setVaeAccelMode(opt.value)}
+                            className={`segmented-item flex flex-col items-center px-2 py-1.5 text-center ${
+                              active ? "segmented-item-active" : ""
+                            }`}
+                          >
+                            <span className="font-mono-tabular text-[11px] font-semibold">{opt.label}</span>
+                            <span
+                              className="mt-0.5 text-[9px]"
+                              style={{ color: active ? "var(--accent-cyan)" : "var(--text-muted)" }}
+                            >
+                              {opt.hint}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div
                     className="flex items-center justify-between gap-4 rounded-2xl p-3.5"
                     style={{
@@ -960,6 +1101,23 @@ export function RecipePanel({
                   title={finishLabel}
                 >
                   {finishLabel}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-2 text-xs">
+                <span style={{ color: "var(--text-secondary)" }}>Enrutamiento VSR (ADR-10)</span>
+                <span
+                  className="truncate text-right font-mono-tabular font-semibold"
+                  style={{
+                    color:
+                      vsrRoutingMode === "adaptive_2x_2_5x"
+                        ? "var(--accent-cyan)"
+                        : "var(--text-strong)",
+                  }}
+                >
+                  {vsrRoutingMode === "adaptive_2x_2_5x"
+                    ? `Adaptativo 2.0x/2.5x (-${estimate?.routing_savings_pct ?? 27}% GPU)`
+                    : "2.5x Nativo (1800x1200)"}
                 </span>
               </div>
 

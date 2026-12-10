@@ -695,6 +695,57 @@ export function MonitorPanel({
                               />
                             </div>
 
+                            {song.telemetry &&
+                              (song.telemetry.vae_accel_mode !== undefined ||
+                                song.telemetry.mega_cache_hit !== undefined ||
+                                song.telemetry.nvcodec_zero_copy_active !== undefined ||
+                                typeof song.telemetry.vae_encode_s === "number") && (
+                                <div
+                                  className="mt-2 grid grid-cols-2 gap-1.5 rounded-lg p-2 font-mono-tabular text-[10px] sm:grid-cols-4"
+                                  style={{
+                                    background: "var(--glass-card-bg)",
+                                    border: "1px solid var(--border-subtle)",
+                                  }}
+                                >
+                                  <div>
+                                    <span style={{ color: "var(--text-muted)" }}>VAE Accel: </span>
+                                    <span style={{ color: "var(--accent-cyan)" }}>
+                                      {String(song.telemetry.vae_accel_mode ?? "N/A")}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span style={{ color: "var(--text-muted)" }}>Mega-Cache: </span>
+                                    <span style={{ color: "var(--text-strong)" }}>
+                                      {song.telemetry.mega_cache_hit ? "HIT" : "COLD"}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span style={{ color: "var(--text-muted)" }}>Zero-Copy NVENC: </span>
+                                    <span style={{ color: "var(--accent-blue)" }}>
+                                      {song.telemetry.nvcodec_zero_copy_active
+                                        ? "ACTIVO"
+                                        : "FALLBACK P6"}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span style={{ color: "var(--text-muted)" }}>Enc/DiT/Dec: </span>
+                                    <span style={{ color: "var(--text-strong)" }}>
+                                      {typeof song.telemetry.vae_encode_s === "number"
+                                        ? `${song.telemetry.vae_encode_s.toFixed(1)}s`
+                                        : "-"}
+                                      /
+                                      {typeof song.telemetry.dit_s === "number"
+                                        ? `${song.telemetry.dit_s.toFixed(1)}s`
+                                        : "-"}
+                                      /
+                                      {typeof song.telemetry.vae_decode_s === "number"
+                                        ? `${song.telemetry.vae_decode_s.toFixed(1)}s`
+                                        : "-"}
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+
                             {song.status === "done" && song.output_mp4_path && (
                               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                                 <span

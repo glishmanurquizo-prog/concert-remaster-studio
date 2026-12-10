@@ -18,6 +18,7 @@
     "cuda_version": "13.0",
     "pytorch_index_url": "https://download.pytorch.org/whl/cu130",
     "comfy_kitchen_spec": "comfy-kitchen[cublas]>=0.2.42",
+    "pynvcodec_spec": "PyNvVideoCodec==2.2.4",
     "modal_sdk_min_version": "1.7.0",
     "nvidia_driver_capabilities": "compute,video,utility"
   },
@@ -43,7 +44,10 @@
       "tile_size_hw": [640, 960],
       "tile_overlap_hw": [80, 112],
       "reference_canvas_hw": [1200, 1808],
-      "empirical_notes": "VAEEncode fp16_conv3d verified -11.7% latency at PSNR 55.05 dB with 2x2 static 640x960 ov=(80,112) over 1200x1808"
+      "tile_size_2x_hw": [512, 752],
+      "tile_overlap_2x_hw": [64, 64],
+      "reference_canvas_2x_hw": [960, 1440],
+      "empirical_notes": "VAEEncode fp16_conv3d verified -11.7% latency at PSNR 55.05 dB with 2x2 static 640x960 ov=(80,112) over 1200x1808; 2.0x adaptive uses 512x752 ov=(64,64) over 960x1440 (-37.3% VAE pixels)"
     },
     "sm_100": {
       "gpu_name": "B200",

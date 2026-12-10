@@ -27,7 +27,9 @@ import type {
   PresetRecord,
   StudioEvent,
   TemporalPolicy,
+  VaeAccelMode,
   VaultStatusResponse,
+  VsrRoutingMode,
 } from "./types/studio";
 
 const THEME_STORAGE_KEY = "crs_studio_theme";
@@ -597,6 +599,8 @@ export function App() {
       cinema_finish_preset: string;
       cinema_finish_overrides?: CinemaFinishOverrides;
       audio_profile?: AudioProfile;
+      vsr_routing_mode?: VsrRoutingMode;
+      vae_accel_mode?: VaeAccelMode;
     }) => {
       return apiRequest<BatchEstimateResponse>("/api/batches/estimate", {
         method: "POST",
@@ -619,6 +623,8 @@ export function App() {
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
     audio_profile?: AudioProfile;
+    vsr_routing_mode?: VsrRoutingMode;
+    vae_accel_mode?: VaeAccelMode;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
       method: "POST",

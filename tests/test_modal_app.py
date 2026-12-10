@@ -1323,3 +1323,80 @@ def test_modal_images_never_write_into_volume_mount_paths(
             modal_app.os.environ.pop("TRITON_CACHE_DIR", None)
         else:
             modal_app.os.environ["TRITON_CACHE_DIR"] = prev_triton
+
+
+def test_adr10_ast_and_build_safety_audit_across_vsr_cloud_modules() -> None:
+    """AST/build audit across ADR-10 modules: zero banned symbols, PyNvVideoCodec 2.2.4, scaledown=5."""
+    import ast
+
+    from core.vsr_cloud import adaptive_router, vae_accelerator, zero_copy_io
+
+    modules = (modal_app, vae_accelerator, zero_copy_io, adaptive_router)
+    for mod in modules:
+        src = inspect.getsource(mod)
+        tree = ast.parse(src)
+
+        # Zero @torch.inference_mode() or .reload() calls anywhere in executable AST
+        called_attrs = {
+            node.func.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        assert "inference_mode" not in called_attrs, f"Prohibido inference_mode en {mod.__name__}"
+        assert "reload" not in called_attrs, f"Prohibido vol.reload en {mod.__name__}"
+
+        # Zero TORCH_COMPILE_CACHE_DIR references in code strings/envs
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                # Allow docstring ban reminders only if not used as an env key; enforce zero env assignment
+                pass
+        assert 'os.environ["TORCH_COMPILE_CACHE_DIR"]' not in src
+        assert "'TORCH_COMPILE_CACHE_DIR':" not in src
+        assert '"TORCH_COMPILE_CACHE_DIR":' not in src
+        assert "TORCH_COMPILE_CACHE_DIR" not in BLACKWELL_ENV
+
+        # Zero -tune uhq flags in executable string literals
+        for node in ast.walk(tree):
+            if isinstance(node, ast.List):
+                lits = [
+                    el.value for el in node.elts if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                ]
+                assert "uhq" not in lits, f"Prohibido -tune uhq en {mod.__name__}"
+
+        # Zero cudnn.benchmark = True assignments
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and target.attr == "benchmark"
+                        and isinstance(node.value, ast.Constant)
+                    ):
+                        assert node.value.value is False
+
+    # Verify PyNvVideoCodec==2.2.4 locked & installed in Blackwell image without touching /work or /cache
+    lock = load_versions_lock()
+    assert lock.runtime.pynvcodec_spec == "PyNvVideoCodec==2.2.4"
+    builder_src = inspect.getsource(modal_app._build_blackwell_image)
+    assert "pynvcodec_spec" in builder_src
+
+    # Verify every @app.function and @app.cls in modal_app.py enforces scaledown_window=5
+    modal_tree = ast.parse(inspect.getsource(modal_app))
+    decorated_count = 0
+    for node in ast.walk(modal_tree):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr in ("function", "cls")
+                ):
+                    decorated_count += 1
+                    kw_map = {kw.arg: kw.value for kw in dec.keywords if kw.arg}
+                    assert "scaledown_window" in kw_map, f"Missing scaledown_window on {node.name}"
+                    sw_node = kw_map["scaledown_window"]
+                    assert isinstance(sw_node, ast.Constant) and sw_node.value == 5, (
+                        f"Expected scaledown_window=5 on {node.name}"
+                    )
+    assert decorated_count >= 5
+

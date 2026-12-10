@@ -164,6 +164,8 @@ class StudioDatabase:
             ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("audio_profile", "TEXT NOT NULL DEFAULT 'purista'"),
             ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
+            ("vsr_routing_mode", "TEXT NOT NULL DEFAULT 'fixed_2_5x'"),
+            ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'compiled_graph'"),
         )
         missing = [(col, ddl) for col, ddl in additions if col not in existing]
         if not missing:

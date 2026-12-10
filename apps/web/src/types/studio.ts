@@ -2,6 +2,36 @@ export type TrafficLight = "VERDE" | "AMARILLO" | "ROJO";
 
 export type TemporalPolicy = "29.97p" | "23.976p" | "59.94p_hero_2x";
 
+export type VsrRoutingMode = "fixed_2_5x" | "adaptive_2x_2_5x" | "fixed_2_0x";
+
+export type VaeAccelMode = "compiled_graph" | "compiled" | "eager";
+
+export interface SiliconTelemetry {
+  vae_accel_mode?: VaeAccelMode | string;
+  vae_accel_requested?: VaeAccelMode | string;
+  mega_cache_hit?: boolean;
+  mega_cache_key?: string;
+  mega_cache_saved?: boolean;
+  nvcodec_zero_copy_active?: boolean;
+  nvcodec_encoder_backend?: string;
+  nvcodec_fallback_reason?: string | null;
+  vae_encode_s?: number;
+  dit_s?: number;
+  vae_decode_s?: number;
+  nvenc_s?: number;
+  lane1_prefetch_s?: number;
+  lane2_gpu_s?: number;
+  lane3_nvenc_s?: number;
+  lane3_commit_s?: number;
+  peak_vram_gb?: number;
+  peak_host_ram_gib?: number;
+  vsr_routing_mode?: VsrRoutingMode | string;
+  effective_scale_mode?: string;
+  work_resolution?: string;
+  output_resolution?: string;
+  upscale_2x_backend?: string;
+}
+
 export type CinemaFinishPresetName =
   | "Archival Puro (Bypass 100%)"
   | "Archival Anti-Banding"
@@ -312,6 +342,9 @@ export interface BatchEstimateResponse {
   cinema_finish_preset?: string;
   cinema_finish_base_preset?: CinemaFinishPresetName;
   cinema_finish_overrides?: CinemaFinishOverrides;
+  vsr_routing_mode?: VsrRoutingMode;
+  vae_accel_mode?: VaeAccelMode;
+  routing_savings_pct?: number;
 }
 
 export interface SegmentRecord {
@@ -343,6 +376,7 @@ export interface SongRecord {
   canary_start_sec?: number;
   qa_report_path?: string | null;
   error_message?: string | null;
+  telemetry?: SiliconTelemetry & Record<string, unknown>;
   segments: SegmentRecord[];
 }
 
@@ -363,6 +397,8 @@ export interface BatchDetail {
   error_message?: string | null;
   cinema_finish_preset?: string;
   cinema_finish_overrides?: CinemaFinishOverrides;
+  vsr_routing_mode?: VsrRoutingMode;
+  vae_accel_mode?: VaeAccelMode;
   songs: SongRecord[];
 }
 

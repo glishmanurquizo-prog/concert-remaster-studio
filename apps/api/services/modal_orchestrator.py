@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -35,6 +36,13 @@ from apps.api.db.connection import StudioDatabase, utc_now_iso
 from apps.api.services.recovery import ReconciliationReport, reconcile_batch_state
 from apps.api.services.vault import CredentialVault
 from apps.api.services.ws_hub import StudioWebSocketHub
+from core.audio_master import (
+    AudioProfile,
+    remux_dual_deliverables,
+    run_audio_mastering_pipeline,
+    verify_av_sync,
+)
+from core.audio_master.analyzer import measure_ebur128
 from core.color_and_vfi.cinema_finish import (
     DEFAULT_CINEMA_FINISH_PRESET,
     STUDIO_PRESETS,
@@ -59,6 +67,7 @@ from core.vsr_cloud.kill_switch import (
 from core.vsr_cloud.modal_app import (
     APP_NAME,
     WORK_VOL_NAME,
+    atomic_write_bytes,
     count_video_packets,
     plan_stage1_chunks,
 )
@@ -276,6 +285,8 @@ class ModalOrchestrator:
         budget_override_ack: bool = False,
         cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET,
         cinema_finish_overrides: dict[str, Any] | None = None,
+        audio_profile: AudioProfile = "purista",
+        deliverables: list[str] | None = None,
     ) -> dict[str, Any]:
         selected_name, modal_base_preset, merged_overrides = self._resolve_finish_preset(
             cinema_finish_preset, cinema_finish_overrides
@@ -373,6 +384,8 @@ class ModalOrchestrator:
             "cinema_finish_preset": selected_name,
             "cinema_finish_base_preset": modal_base_preset,
             "cinema_finish_overrides": merged_overrides,
+            "audio_profile": audio_profile,
+            "deliverables": list(deliverables or ["mkv_flac", "mp4_aac"]),
         }
 
     def _get_preset(self, preset_id: str) -> dict[str, Any]:
@@ -407,6 +420,8 @@ class ModalOrchestrator:
         canary_start_sec: float = 0.0,
         cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET,
         cinema_finish_overrides: dict[str, Any] | None = None,
+        audio_profile: AudioProfile = "purista",
+        deliverables: list[str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Validate Kill-Switch & FinOps budget guard (409 on block) and persist batch atomically."""
         if canary_start_sec < 0.0:
@@ -474,8 +489,9 @@ class ModalOrchestrator:
                     id, name, preset_id, status, max_usd_cap, max_daily_usd,
                     estimated_usd, buffered_usd, actual_usd, budget_override_ack,
                     kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset, cinema_finish_overrides_json,
+                    audio_profile, deliverables_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -490,6 +506,8 @@ class ModalOrchestrator:
                     selected_finish_name,
                     modal_base_preset,
                     json.dumps(clean_overrides, ensure_ascii=False),
+                    audio_profile,
+                    json.dumps(list(deliverables or ["mkv_flac", "mp4_aac"]), ensure_ascii=False),
                     now,
                     now,
                 ),
@@ -1922,19 +1940,10 @@ class ModalOrchestrator:
             return round(max(0.1, time.monotonic() - started), 3)
         return 0.1
 
-    async def _record_segment_ledger_and_emit(
-        self,
-        *,
-        batch_id: str,
-        song_id: str,
-        segment_id: str,
-        stage: str,
-        elapsed_sec: float,
-        live_containers: int = 0,
-        meta: dict[str, Any] | None = None,
-        tag: str = "GPU",
+    def _record_segment_charge(
+        self, *, batch_id: str, song_id: str, segment_id: str, stage: str,
+        elapsed_sec: float, meta: dict[str, Any] | None, conn: sqlite3.Connection | None = None,
     ) -> float:
-        """Record real elapsed_sec * rate_usd_sec in ``cost_ledger`` and broadcast ``cost.tick``."""
         rate_usd_sec = self.get_rate_card().worker_usd_per_sec()
         usd_amount = round(max(0.0, elapsed_sec) * rate_usd_sec, 6)
         self.db.record_cost_entry_once(
@@ -1946,7 +1955,30 @@ class ModalOrchestrator:
             song_id=song_id,
             segment_id=segment_id,
             meta={**(meta or {}), "rate_usd_sec": round(rate_usd_sec, 8)},
+            conn=conn,
         )
+        return usd_amount
+
+    async def _record_segment_ledger_and_emit(
+        self,
+        *,
+        batch_id: str,
+        song_id: str,
+        segment_id: str,
+        stage: str,
+        elapsed_sec: float,
+        live_containers: int = 0,
+        meta: dict[str, Any] | None = None,
+        tag: str = "GPU",
+        recorded_usd: float | None = None,
+    ) -> float:
+        """Record real elapsed_sec * rate_usd_sec in ``cost_ledger`` and broadcast ``cost.tick``."""
+        usd_amount = recorded_usd
+        if usd_amount is None:
+            usd_amount = self._record_segment_charge(
+                batch_id=batch_id, song_id=song_id, segment_id=segment_id, stage=stage,
+                elapsed_sec=elapsed_sec, meta=meta,
+            )
         spent_today = round(self.db.get_spent_today_usd(), 6)
         await self.ws_hub.emit(
             "cost.tick",
@@ -2040,7 +2072,20 @@ class ModalOrchestrator:
             "start_sec": result.get("start_sec", song.get("canary_start_sec", 0.0)),
             "preset_mode": "canary_129f",
         }
+        charge_meta = {
+            "modal_call_id": call_id, "gpu": "RTX-PRO-6000",
+            "verified_frames": result.get("verified_frames"),
+        }
         with self.db.write_tx() as conn:
+            current = conn.execute(
+                "SELECT status, modal_call_id FROM segments WHERE id = ?", (seg_id,)
+            ).fetchone()
+            if current is None or current["status"] not in ("running", "done") or current["modal_call_id"] != call_id:
+                return None
+            charge = self._record_segment_charge(
+                batch_id=batch_id, song_id=song_id, segment_id=seg_id, stage="canary_129f",
+                elapsed_sec=elapsed_sec, meta=charge_meta, conn=conn,
+            )
             conn.execute(
                 "UPDATE segments SET status = 'done', finished_at = ?, elapsed_s = ? WHERE id = ?",
                 (now, round(elapsed_sec, 3), seg_id),
@@ -2067,11 +2112,7 @@ class ModalOrchestrator:
             stage="canary_129f",
             elapsed_sec=elapsed_sec,
             live_containers=0,
-            meta={
-                "modal_call_id": call_id,
-                "gpu": "RTX-PRO-6000",
-                "verified_frames": result.get("verified_frames"),
-            },
+            recorded_usd=charge,
             tag="STAGE-3",
         )
         await self.ws_hub.emit_log(
@@ -2159,6 +2200,10 @@ class ModalOrchestrator:
                 raise KeyError(f"Lote no encontrado: {batch_id}")
             if batch_row["status"] != "failed":
                 raise PermissionError("Solo se puede reintentar un lote fallido.")
+            if batch_row["preset_id"] is None and not conn.execute(
+                "SELECT 1 FROM segments WHERE batch_id = ? LIMIT 1", (batch_id,)
+            ).fetchone():
+                raise PermissionError("Solo Audio + Remux se ejecuta desde la biblioteca local.")
             saved_finish_preset = str(
                 batch_row["cinema_finish_preset"] or DEFAULT_CINEMA_FINISH_PRESET
             )
@@ -2597,6 +2642,13 @@ class ModalOrchestrator:
             if isinstance(loaded, dict):
                 parsed_overrides = loaded
         out["cinema_finish_overrides"] = parsed_overrides
+        out["audio_profile"] = str(out.get("audio_profile") or "purista")
+        parsed_deliverables: list[str] = ["mkv_flac", "mp4_aac"]
+        with contextlib.suppress(Exception):
+            loaded_del = json.loads(str(out.get("deliverables_json") or '["mkv_flac","mp4_aac"]'))
+            if isinstance(loaded_del, list) and loaded_del:
+                parsed_deliverables = [str(x) for x in loaded_del]
+        out["deliverables"] = parsed_deliverables
         out["songs"] = song_list
         out["live_phase"] = self._batch_phases.get(batch_id) or (
             "COMPLETADO"
@@ -2614,3 +2666,289 @@ class ModalOrchestrator:
         )
         out["error_message"] = first_err
         return out
+
+    async def finalize_local_audio_and_remux(
+        self,
+        *,
+        batch_id: str,
+        song_id: str,
+        source_media_path: Path,
+        video_master_path: Path,
+        audio_profile: AudioProfile = "purista",
+        deliverables: list[str] | None = None,
+        output_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Run ADR-05 local audio mastering, dual remux (.mkv FLAC + .mp4 AAC), and GCC-PHAT sync."""
+        deliv = list(deliverables or ["mkv_flac", "mp4_aac"])
+        emit_mkv = "mkv_flac" in deliv
+        emit_mp4 = "mp4_aac" in deliv
+        dest_dir = Path(output_dir) if output_dir else (self.output_dir / "masters" / batch_id / song_id)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=dest_dir.parent, prefix=".audio-master-")
+        scratch_dir = Path(scratch.name)
+        safe_stem = source_media_path.stem
+
+        def _execute() -> dict[str, Any]:
+            master_res = run_audio_mastering_pipeline(
+                source_media_path,
+                scratch_dir,
+                profile=audio_profile,
+                stem_name=safe_stem,
+            )
+            remux_res = remux_dual_deliverables(
+                video_master_path,
+                Path(master_res.archival_wav_24bit_path),
+                Path(master_res.lossy_wav_path),
+                scratch_dir,
+                stem_name=safe_stem,
+                emit_mkv_flac=emit_mkv,
+                emit_mp4_aac=emit_mp4,
+            )
+            targets = [Path(path) for path in (remux_res.mkv_flac_path, remux_res.mp4_aac_path) if path]
+            sync_results = [verify_av_sync(source_media_path, target) for target in targets]
+            sync_res = next((result for result in sync_results if not result.passed), sync_results[0])
+            if not sync_res.passed:
+                raise ValueError(f"Sincronia del entregable {sync_res.status}: {' '.join(sync_res.notes)}")
+            archival_lufs, archival_peak = (
+                measure_ebur128(Path(remux_res.mkv_flac_path)) if remux_res.mkv_flac_path
+                else (master_res.archival_lufs, master_res.archival_true_peak_dbtp)
+            )
+            lossy_lufs, lossy_peak = (
+                measure_ebur128(Path(remux_res.mp4_aac_path)) if remux_res.mp4_aac_path
+                else (master_res.lossy_lufs, master_res.lossy_true_peak_dbtp)
+            )
+            audio_sync_block = {
+                "profile_requested": master_res.requested_profile,
+                "profile_effective": master_res.effective_profile,
+                "fallback_reason": master_res.fallback_reason,
+                "archival_lufs": archival_lufs,
+                "archival_true_peak_dbtp": archival_peak,
+                "lossy_lufs": lossy_lufs,
+                "lossy_true_peak_dbtp": lossy_peak,
+                "tpdf_dither_applied": master_res.tpdf_dither_applied,
+                "downmix_applied": master_res.downmix_applied,
+                "downmix_info": master_res.downmix_info,
+                "offset_ms": sync_res.offset_ms,
+                "drift_ms": sync_res.drift_ms,
+                "passed": sync_res.passed,
+                "status": sync_res.status,
+                "video_duration_s": sync_res.video_duration_s,
+                "audio_duration_s": sync_res.audio_duration_s,
+                "av_duration_diff_ms": sync_res.av_duration_diff_ms,
+                "windows": [w.model_dump() for w in sync_res.windows],
+                "mkv_flac_path": remux_res.mkv_flac_path,
+                "mp4_aac_path": remux_res.mp4_aac_path,
+                "notes": sync_res.notes,
+            }
+            return {
+                "master": master_res.model_dump(),
+                "remux": remux_res.model_dump(),
+                "audio_sync": audio_sync_block,
+            }
+
+        worker = asyncio.create_task(asyncio.to_thread(_execute))
+        try:
+            bundle = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            def cleanup_when_finished(task: asyncio.Task[dict[str, Any]]) -> None:
+                if not task.cancelled():
+                    task.exception()
+                scratch.cleanup()
+
+            worker.add_done_callback(cleanup_when_finished)
+            raise
+        except Exception:
+            scratch.cleanup()
+            raise
+
+        audio_sync = bundle["audio_sync"]
+        now = utc_now_iso()
+        with scratch, self.db.write_tx() as conn:
+            row = conn.execute(
+                "SELECT telemetry_json, qa_report_path FROM songs WHERE id = ? AND status = 'running'",
+                (song_id,),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("El remux local fue cancelado.")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for key in ("mkv_flac_path", "mp4_aac_path"):
+                if audio_sync[key]:
+                    temp = Path(audio_sync[key])
+                    dest = dest_dir / temp.name
+                    os.replace(temp, dest)
+                    audio_sync[key] = str(dest)
+                    bundle["remux"][key] = str(dest)
+            mkv_path = audio_sync.get("mkv_flac_path")
+            mp4_path = audio_sync.get("mp4_aac_path")
+            telemetry: dict[str, Any] = {}
+            if row and row["telemetry_json"]:
+                with contextlib.suppress(Exception):
+                    loaded = json.loads(str(row["telemetry_json"]))
+                    if isinstance(loaded, dict):
+                        telemetry = loaded
+            telemetry["audio_sync"] = audio_sync
+            conn.execute(
+                """
+                UPDATE songs
+                SET output_mkv_path = COALESCE(?, output_mkv_path),
+                    output_mp4_path = COALESCE(?, output_mp4_path),
+                    telemetry_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (mkv_path, mp4_path, json.dumps(telemetry, ensure_ascii=False), now, song_id),
+            )
+
+        # Persist audio_sync into qa_report.json if a report file already exists
+        if row and row["qa_report_path"]:
+            report_p = Path(str(row["qa_report_path"]))
+            if report_p.is_file():
+                with contextlib.suppress(Exception):
+                    existing = json.loads(report_p.read_text(encoding="utf-8"))
+                    existing["audio_sync"] = audio_sync
+                    atomic_write_bytes(report_p, json.dumps(existing, indent=2, ensure_ascii=False).encode("utf-8"))
+
+        await self.ws_hub.emit_log(
+            "STAGE-3",
+            (
+                f"[AUDIO-MASTER] Cancion '{song_id}' ({audio_sync['profile_effective']}): "
+                f"LUFS={audio_sync['archival_lufs']:.2f}, TP={audio_sync['archival_true_peak_dbtp']:.2f} dBTP, "
+                f"GCC-PHAT offset={audio_sync['offset_ms']:+.2f} ms, drift={audio_sync['drift_ms']:+.2f} ms "
+                f"[{audio_sync['status']}]."
+            ),
+        )
+        return bundle
+
+    async def run_audio_only_remux_batch(
+        self,
+        *,
+        asset_ids: list[str],
+        audio_profile: AudioProfile = "purista",
+        deliverables: list[str] | None = None,
+        name: str = "",
+    ) -> dict[str, Any]:
+        """Run local-only ADR-05 Audio Master + Dual Remux + GCC-PHAT sync at $0.00 Modal cost."""
+        if not asset_ids:
+            raise ValueError("Debe seleccionar al menos un activo de biblioteca para Solo Audio + Remux.")
+
+        placeholders = ",".join("?" for _ in asset_ids)
+        with self.db.read_conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, file_path, filename, duration_s, width, height,
+                       source_type, staged_local_path
+                FROM media_assets
+                WHERE id IN ({placeholders})
+                """,
+                asset_ids,
+            ).fetchall()
+        by_id = {str(r["id"]): dict(r) for r in rows}
+        ordered_assets = []
+        for aid in asset_ids:
+            if aid not in by_id:
+                raise KeyError(f"Activo de biblioteca no encontrado: {aid}")
+            ordered_assets.append(by_id[aid])
+
+        deliv = list(deliverables or ["mkv_flac", "mp4_aac"])
+        batch_id = f"bat_{uuid.uuid4().hex[:12]}"
+        now = utc_now_iso()
+        batch_name = name.strip() or f"Solo Audio + Remux ({audio_profile})"
+        created_songs: list[tuple[str, dict[str, Any]]] = []
+
+        with self.db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO batches (
+                    id, name, preset_id, status, max_usd_cap, max_daily_usd,
+                    estimated_usd, buffered_usd, actual_usd, budget_override_ack,
+                    kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset,
+                    cinema_finish_overrides_json, audio_profile, deliverables_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, NULL, 'running', 0.0, 25.0, 0.0, 0.0, 0.0, 0, 0,
+                          ?, ?, '{}', ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    batch_name,
+                    DEFAULT_CINEMA_FINISH_PRESET,
+                    DEFAULT_CINEMA_FINISH_PRESET,
+                    audio_profile,
+                    json.dumps(deliv, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            for asset in ordered_assets:
+                song_id = f"sng_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO songs (
+                        id, batch_id, asset_id, status, temporal_policy, enable_rife_vfi,
+                        total_segments, completed_segments, estimated_usd, actual_usd,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, 'running', '29.97p', 0, 1, 0, 0.0, 0.0, ?, ?)
+                    """,
+                    (song_id, batch_id, asset["id"], now, now),
+                )
+                created_songs.append((song_id, asset))
+
+        self._batch_phases[batch_id] = "AUDIO_REMUX_LOCAL"
+        async def process_audio() -> list[dict[str, Any]]:
+            await self.ws_hub.emit_log(
+                "STAGE-3",
+                f"[AUDIO-ONLY $0.00] Iniciando Solo Audio + Remux ({audio_profile}) para {len(created_songs)} pista(s).",
+            )
+            results: list[dict[str, Any]] = []
+            try:
+                for song_id, asset in created_songs:
+                    src_path = self._resolve_asset_local_path(asset)
+                    if not src_path.is_file():
+                        raise FileNotFoundError(f"Archivo local no encontrado: {src_path}")
+                    res = await self.finalize_local_audio_and_remux(
+                        batch_id=batch_id,
+                        song_id=song_id,
+                        source_media_path=src_path,
+                        video_master_path=src_path,
+                        audio_profile=audio_profile,
+                        deliverables=deliv,
+                    )
+                    results.append({"song_id": song_id, **res["audio_sync"]})
+                    done_ts = utc_now_iso()
+                    with self.db.write_tx() as conn:
+                        conn.execute(
+                            "UPDATE songs SET status = 'done', completed_segments = 1, updated_at = ? WHERE id = ?",
+                            (done_ts, song_id),
+                        )
+                fin_ts = utc_now_iso()
+                with self.db.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
+                        (fin_ts, batch_id),
+                    )
+                self._batch_phases[batch_id] = "COMPLETADO"
+            except Exception as exc:
+                err = redact_secrets(f"Fallo en Solo Audio + Remux: {exc}")
+                await self._fail_batch(batch_id, err)
+                await self.ws_hub.emit_log("STAGE-3", f"[ERROR] {err}", level="ERROR")
+                raise
+
+            return results
+
+        task = asyncio.create_task(process_audio(), name=f"audio-remux-{batch_id}")
+        self._batch_dispatch_tasks[batch_id] = task
+        try:
+            results = await task
+        except asyncio.CancelledError:
+            self.db.cancel_batch_records(batch_id)
+            raise PermissionError("El lote Solo Audio + Remux fue cancelado.") from None
+        finally:
+            if self._batch_dispatch_tasks.get(batch_id) is task:
+                self._batch_dispatch_tasks.pop(batch_id, None)
+
+        detail = self.get_batch_detail(batch_id)
+        await self.ws_hub.emit("batch.progress", detail, tag="STAGE-3")
+        return {
+            "batch": detail,
+            "audio_sync_results": results,
+            "cost_usd": 0.0,
+        }

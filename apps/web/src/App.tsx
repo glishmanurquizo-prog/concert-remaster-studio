@@ -10,6 +10,7 @@ import { TopBar } from "./components/TopBar";
 import { VaultModal } from "./components/VaultModal";
 import { ApiError, apiRequest, buildWebSocketUrl, initSessionToken } from "./lib/api";
 import type {
+  AudioProfile,
   BatchDetail,
   BatchEstimateResponse,
   CinemaFinishApiPreset,
@@ -205,6 +206,9 @@ export function App() {
               copy[idx] = updated;
               return copy;
             });
+            if (updated.status === "done") {
+              apiRequest<CloudStatusSnapshot>("/api/cloud/status").then(setCloud).catch(() => {});
+            }
           } else if (msg.type === "gpu.slots") {
             const slots = (msg.payload.slots ?? []) as CloudStatusSnapshot["slots"];
             const liveContainers =
@@ -592,6 +596,7 @@ export function App() {
       max_usd_cap: number;
       cinema_finish_preset: string;
       cinema_finish_overrides?: CinemaFinishOverrides;
+      audio_profile?: AudioProfile;
     }) => {
       return apiRequest<BatchEstimateResponse>("/api/batches/estimate", {
         method: "POST",
@@ -613,6 +618,7 @@ export function App() {
     canary_start_sec: number;
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
+    audio_profile?: AudioProfile;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
       method: "POST",
@@ -621,6 +627,35 @@ export function App() {
     await refreshAll();
     pushToast("Lote enviado", `${created.name} (${created.id}) en seguimiento.`);
     setActiveSection("monitor");
+  };
+
+  const handleAudioOnlyRemux = async (payload: {
+    asset_ids: string[];
+    audio_profile: AudioProfile;
+    name: string;
+  }) => {
+    const res = await apiRequest<{
+      batch: BatchDetail;
+      audio_sync_results: Array<{ offset_ms: number; drift_ms: number; status: string }>;
+      cost_usd: number;
+    }>("/api/batches/audio-only-remux", {
+      method: "POST",
+      body: JSON.stringify({
+        asset_ids: payload.asset_ids,
+        audio_profile: payload.audio_profile,
+        deliverables: ["mkv_flac", "mp4_aac"],
+        name: payload.name,
+      }),
+    });
+    await refreshAll();
+    const first = res.audio_sync_results[0];
+    const syncInfo = first
+      ? `GCC-PHAT ${first.offset_ms >= 0 ? "+" : ""}${first.offset_ms.toFixed(2)} ms (${first.status})`
+      : "Completado";
+    pushToast(
+      "Solo Audio + Remux ($0.00)",
+      `${res.batch.name} · ${syncInfo}`
+    );
   };
 
   const handleResumeBatch = async (batchId: string) => {
@@ -757,6 +792,7 @@ export function App() {
                 killSwitchFrozen={isFrozen}
                 onEstimate={handleEstimate}
                 onLaunchBatch={handleLaunchBatch}
+                onAudioOnlyRemux={handleAudioOnlyRemux}
                 onDeleteBatch={handleDeleteBatch}
                 onClearBatchHistory={handleClearBatchHistory}
                 onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}

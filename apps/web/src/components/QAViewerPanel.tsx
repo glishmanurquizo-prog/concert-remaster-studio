@@ -130,7 +130,7 @@ export function QAViewerPanel({
     for (const batch of batches) {
       const isCanary = batch.preset_id === "canary-129f";
       for (const song of batch.songs) {
-        if (song.output_mp4_path) {
+        if (song.output_mp4_path || song.output_mkv_path) {
           items.push({
             song,
             batch,
@@ -2663,6 +2663,65 @@ export function QAViewerPanel({
                       </div>
                     </div>
                   </div>
+
+                  {qaReport.audio_sync && (
+                    <div
+                      className="mt-3 rounded-2xl p-3"
+                      style={{
+                        background: "var(--glass-card-bg)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span
+                          className="font-display text-xs font-semibold"
+                          style={{ color: "var(--text-strong)" }}
+                        >
+                          Audio & Sincronia (ADR-05)
+                        </span>
+                        <span
+                          className="font-mono-tabular text-[10px] font-bold"
+                          style={{
+                            color: qaReport.audio_sync.passed
+                              ? "var(--accent-cyan)"
+                              : "var(--accent-indigo)",
+                          }}
+                        >
+                          {qaReport.audio_sync.status} · {qaReport.audio_sync.profile_effective}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 font-mono-tabular text-[11px]">
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>LUFS FLAC / AAC: </span>
+                          <span style={{ color: "var(--text-strong)" }}>
+                            {qaReport.audio_sync.mkv_flac_path ? qaReport.audio_sync.archival_lufs.toFixed(2) : "—"} /{" "}
+                            {qaReport.audio_sync.mp4_aac_path ? qaReport.audio_sync.lossy_lufs.toFixed(2) : "—"}
+                          </span>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>True Peak FLAC / AAC: </span>
+                          <span style={{ color: "var(--text-strong)" }}>
+                            {qaReport.audio_sync.mkv_flac_path ? qaReport.audio_sync.archival_true_peak_dbtp.toFixed(2) : "—"} /{" "}
+                            {qaReport.audio_sync.mp4_aac_path ? qaReport.audio_sync.lossy_true_peak_dbtp.toFixed(2) : "—"} dBTP
+                          </span>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>GCC-PHAT: </span>
+                          <span style={{ color: "var(--text-strong)" }}>
+                            {qaReport.audio_sync.offset_ms >= 0 ? "+" : ""}
+                            {qaReport.audio_sync.offset_ms.toFixed(2)} ms
+                          </span>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Deriva: </span>
+                          <span style={{ color: "var(--text-strong)" }}>
+                            {qaReport.audio_sync.drift_ms >= 0 ? "+" : ""}
+                            {qaReport.audio_sync.drift_ms.toFixed(2)} ms
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : null}
             </div>

@@ -2225,3 +2225,196 @@ def test_safe_deploy_prints_to_legacy_console(
     if fail:
         assert "[REDACTED]" in printed
         assert "opaque credential fixture" not in printed
+
+
+def test_canary_completion_updates_daily_spend_in_studio_state_and_audio_only_remux(
+    tmp_path: Path,
+) -> None:
+    """Completing a canary updates /api/studio/state spent_today_usd; Solo Audio + Remux runs at $0.00."""
+    import math
+
+    import numpy as np
+
+    from core.audio_master import AUDIO_SAMPLE_RATE, write_wav_float32
+
+    # 1. Canary completion updates daily spend immediately in /api/studio/state and /api/cloud/status
+    client, _, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "spawn_canary_cb": lambda **_: "fc-spend-01",
+            "call_result_cb": lambda _cid: {
+                "status": "PASS",
+                "verified_frames": 129,
+                "remote_output_relpath": "canary/spend_test/spend_test_canary_129f.mp4",
+                "elapsed_s": 78.0,
+                "peak_host_ram_gib": 2.9,
+                "peak_vram_gb": 10.1,
+            },
+            "download_stream_cb": lambda _rel: [b"mp4-bytes-ok"],
+            "verify_mp4_cb": lambda p: 129 if p.is_file() else 0,
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+
+    with client:
+        st_before = client.get("/api/studio/state", headers=headers)
+        assert st_before.status_code == 200
+        assert st_before.json()["spent_today_usd"] == 0.0
+
+        created = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Canario Spend Check",
+                "asset_ids": [],
+                "preset_id": "canary-129f",
+                "max_usd_cap": 0.40,
+                "dispatch_modal": True,
+            },
+        )
+        assert created.status_code == 201
+        batch_id = created.json()["id"]
+
+        deadline = time.monotonic() + 3.0
+        detail = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if detail["status"] == "done":
+                break
+            time.sleep(0.02)
+
+        assert detail["status"] == "done"
+        assert detail["actual_usd"] > 0.05
+
+        st_after = client.get("/api/studio/state", headers=headers).json()
+        assert st_after["spent_today_usd"] > 0.05
+        assert abs(st_after["spent_today_usd"] - detail["actual_usd"]) < 1e-4
+
+        cloud_after = client.get("/api/cloud/status", headers=headers).json()
+        assert abs(cloud_after["spent_today_usd"] - detail["actual_usd"]) < 1e-4
+
+        # 2. Solo Audio + Remux ($0.00) with real synthetic MKV if ffmpeg is available
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            n = AUDIO_SAMPLE_RATE * 2
+            t = np.arange(n, dtype=np.float64) / float(AUDIO_SAMPLE_RATE)
+            tone = 0.4 * np.sin(2.0 * math.pi * 440.0 * t)
+            sig = np.stack([tone, tone], axis=1).astype(np.float32)
+            sig[AUDIO_SAMPLE_RATE // 2, :] = 0.85
+            wav_p = write_wav_float32(tmp_path / "audio_only_src.wav", sig, AUDIO_SAMPLE_RATE)
+            mkv_p = tmp_path / "audio_only_src.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2",
+                    "-i", str(wav_p),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s24le",
+                    str(mkv_p),
+                ],
+                check=True,
+            )
+            scan = client.post(
+                "/api/library/scan",
+                headers=headers,
+                json={"paths": [str(mkv_p)]},
+            )
+            assert scan.status_code == 200
+            asset_id = scan.json()[0]["id"]
+
+            remux_resp = client.post(
+                "/api/batches/audio-only-remux",
+                headers=headers,
+                json={
+                    "asset_ids": [asset_id],
+                    "audio_profile": "dsp_clasico",
+                    "deliverables": ["mkv_flac", "mp4_aac"],
+                    "name": "Test Solo Audio",
+                },
+            )
+            assert remux_resp.status_code == 200, remux_resp.text
+            body = remux_resp.json()
+            assert body["cost_usd"] == 0.0
+            assert body["batch"]["status"] == "done"
+            assert body["batch"]["audio_profile"] == "dsp_clasico"
+            sync_info = body["audio_sync_results"][0]
+            assert sync_info["passed"] is True
+            assert abs(sync_info["offset_ms"]) < 5.0
+            assert Path(sync_info["mkv_flac_path"]).is_file()
+            assert Path(sync_info["mp4_aac_path"]).is_file()
+
+
+
+def test_daily_ledger_deduplicates_calls_and_uses_local_calendar_day(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+    from datetime import time as clock_time
+
+    db = StudioDatabase(tmp_path / "ledger.sqlite3")
+    start = datetime.combine(datetime.now().astimezone().date(), clock_time.min).astimezone(UTC)
+    with db.write_tx() as conn:
+        for value, stamp in ((12.0, start - timedelta(minutes=5)), (99.0, start + timedelta(days=2))):
+            conn.execute(
+                "INSERT INTO cost_ledger (provider,stage,usd_amount,recorded_at) VALUES ('modal','canary',?,?)",
+                (value, stamp.isoformat()),
+            )
+    for call, inserted in (("fc-first", True), ("fc-first", False), ("fc-retry", True)):
+        assert db.record_cost_entry_once(
+            provider="modal", stage="canary", segment_id="seg-1", usd_amount=0.0953,
+            meta={"modal_call_id": call},
+        ) is inserted
+    assert db.get_spent_today_usd() == pytest.approx(0.1906)
+
+
+def test_local_audio_cancel_cleans_scratch_and_never_invokes_modal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.api.services import modal_orchestrator
+
+    source = tmp_path / "original.mkv"
+    source.write_bytes(b"original")
+    scratch_dirs: list[Path] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def paused_master(_source, folder, **kwargs):
+        scratch_dirs.append(folder)
+        (folder / "partial.wav").write_bytes(b"partial")
+        entered.set()
+        assert release.wait(timeout=8)
+        raise RuntimeError("interrupted mastering")
+
+    monkeypatch.setattr(modal_orchestrator, "run_audio_mastering_pipeline", paused_master)
+    client, _, headers = _make_test_client(tmp_path, orchestrator_kwargs={"auto_watch": False})
+    cloud = Mock(side_effect=AssertionError("unexpected Modal access"))
+    monkeypatch.setattr(client.app.state.vault, "modal_client", cloud)
+    db = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, pix_fmt, codec_name, audio_codec, audio_channels, total_frames,
+                segment_count_600f, ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES ('ast-audio', ?, 'original.mkv', 20.0, 720, 480, 30000, 1001, '8:9',
+                      '4:3', 'yuv420p', 'ffv1', 'pcm_s24le', 2, 600, 1, 'VERDE', 'OK', '{}', ?)""",
+            (str(source), "2026-12-09T14:05:00+00:00"),
+        )
+    url = "/api/batches/audio-only-remux"
+    payload = {"asset_ids": ["ast-audio"], "audio_profile": "purista"}
+    assert client.post(url, json=payload).status_code == 403
+    with client, concurrent.futures.ThreadPoolExecutor() as pool:
+        pending = pool.submit(client.post, url, headers=headers, json=payload)
+        try:
+            assert entered.wait(timeout=5)
+            batch_id = client.get("/api/batches", headers=headers).json()[0]["id"]
+            response = client.delete(f"/api/batches/{batch_id}?force=true", headers=headers)
+            assert response.status_code == 200, response.text
+            assert pending.result(timeout=5).status_code == 409
+        finally:
+            release.set()
+        deadline = time.monotonic() + 5
+        while scratch_dirs[0].exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not scratch_dirs[0].exists()
+    cloud.assert_not_called()
+    assert source.read_bytes() == b"original"
+    assert db.get_spent_today_usd() == 0

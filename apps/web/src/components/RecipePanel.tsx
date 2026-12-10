@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiError } from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
+  type AudioProfile,
   type BatchDetail,
   type BatchEstimateResponse,
   type CinemaFinishOverrides,
@@ -26,6 +27,7 @@ interface RecipePanelProps {
     max_usd_cap: number;
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
+    audio_profile?: AudioProfile;
   }) => Promise<BatchEstimateResponse>;
   onLaunchBatch: (payload: {
     name: string;
@@ -39,6 +41,12 @@ interface RecipePanelProps {
     canary_start_sec: number;
     cinema_finish_preset: string;
     cinema_finish_overrides?: CinemaFinishOverrides;
+    audio_profile?: AudioProfile;
+  }) => Promise<void>;
+  onAudioOnlyRemux: (payload: {
+    asset_ids: string[];
+    audio_profile: AudioProfile;
+    name: string;
   }) => Promise<void>;
   onDeleteBatch: (batchId: string, force?: boolean) => Promise<void>;
   onClearBatchHistory: () => Promise<void>;
@@ -109,6 +117,16 @@ const TEMPORAL_OPTIONS: { value: TemporalPolicy; label: string; hint: string }[]
   { value: "59.94p_hero_2x", label: "59.94p Hero", hint: "Nativo 2x" },
 ];
 
+const AUDIO_PROFILE_OPTIONS: Array<{
+  value: AudioProfile;
+  label: string;
+  hint: string;
+}> = [
+  { value: "purista", label: "Perfil A · Purista", hint: "Bit-exact · Bypass dinamico" },
+  { value: "dsp_clasico", label: "Perfil B · DSP Clasico", hint: "28 Hz HPF · TP 4x · 24-bit TPDF" },
+  { value: "hibrido_ia", label: "Perfil C · Hibrido IA", hint: "Opt-in BS-RoFormer (fallback B)" },
+];
+
 export function RecipePanel({
   presets,
   customFinishPresets,
@@ -118,6 +136,7 @@ export function RecipePanel({
   killSwitchFrozen,
   onEstimate,
   onLaunchBatch,
+  onAudioOnlyRemux,
   onDeleteBatch,
   onClearBatchHistory,
   onDeleteCustomFinishPreset,
@@ -136,6 +155,8 @@ export function RecipePanel({
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
   const [batchName, setBatchName] = useState("Concierto Master 10-bit");
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
+  const [audioProfile, setAudioProfile] = useState<AudioProfile>("purista");
+  const [audioRemuxBusy, setAudioRemuxBusy] = useState(false);
   const [enableRife, setEnableRife] = useState(false);
   const [maxUsdCap, setMaxUsdCap] = useState(10.0);
   const [dispatchCloud, setDispatchCloud] = useState(false);
@@ -202,6 +223,7 @@ export function RecipePanel({
       max_usd_cap: maxUsdCap,
       cinema_finish_preset: cinemaFinishPreset,
       cinema_finish_overrides: cinemaFinishOverrides,
+      audio_profile: audioProfile,
     })
       .then((res) => {
         if (!active) return;
@@ -224,6 +246,7 @@ export function RecipePanel({
     maxUsdCap,
     cinemaFinishPreset,
     cinemaFinishOverrides,
+    audioProfile,
     isCanary,
     onEstimate,
   ]);
@@ -244,6 +267,7 @@ export function RecipePanel({
         canary_start_sec: isCanary ? canaryStartSec : 0,
         cinema_finish_preset: cinemaFinishPreset,
         cinema_finish_overrides: cinemaFinishOverrides,
+        audio_profile: audioProfile,
       });
       setOverrideModal(null);
     } catch (err) {
@@ -667,6 +691,47 @@ export function RecipePanel({
             </div>
           </div>
 
+          {/* ADR-05 Concert Audio Profile Selector */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
+              <label
+                className="font-display text-sm font-semibold"
+                style={{ color: "var(--text-strong)" }}
+              >
+                Perfil de Audio (ADR-05)
+              </label>
+              <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                48 kHz f32 · MKV FLAC 24-bit + MP4 AAC 320k
+              </span>
+            </div>
+
+            <div className="segmented-track grid w-full grid-cols-1 gap-1 sm:grid-cols-3">
+              {AUDIO_PROFILE_OPTIONS.map((opt) => {
+                const active = audioProfile === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setAudioProfile(opt.value)}
+                    className={`segmented-item flex flex-col items-center px-2 py-2 text-center ${
+                      active ? "segmented-item-active" : ""
+                    }`}
+                  >
+                    <span className="font-display text-xs font-semibold">{opt.label}</span>
+                    <span
+                      className="mt-0.5 font-mono-tabular text-[10px]"
+                      style={{
+                        color: active ? "var(--accent-cyan)" : "var(--text-muted)",
+                      }}
+                    >
+                      {opt.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Temporal Policy & RIFE Switch */}
           <div className="glass-panel rounded-3xl p-5">
             <div className="space-y-5">
@@ -1053,6 +1118,36 @@ export function RecipePanel({
                   : isCanary
                   ? "Iniciar Canario 129f"
                   : "Iniciar Masterizacion"}
+              </button>
+
+              <button
+                type="button"
+                disabled={audioRemuxBusy || launching || selectedAssetIds.length === 0}
+                onClick={async () => {
+                  setAudioRemuxBusy(true);
+                  setLaunchError(null);
+                  try {
+                    await onAudioOnlyRemux({
+                      asset_ids: selectedAssetIds,
+                      audio_profile: audioProfile,
+                      name: `${batchName} · Audio+Remux`,
+                    });
+                  } catch (err) {
+                    setLaunchError(
+                      err instanceof Error
+                        ? err.message
+                        : "Error ejecutando Solo Audio + Remux."
+                    );
+                  } finally {
+                    setAudioRemuxBusy(false);
+                  }
+                }}
+                className="btn-expressive h-10 w-full text-xs font-semibold"
+                title="Procesa audio (ADR-05), genera .mkv FLAC 24-bit + .mp4 AAC 320k y certifica sincronia GCC-PHAT localmente sin gastar GPU Modal"
+              >
+                {audioRemuxBusy
+                  ? "Masterizando audio y verificando GCC-PHAT..."
+                  : "Solo Audio + Remux ($0.00)"}
               </button>
             </div>
           </div>

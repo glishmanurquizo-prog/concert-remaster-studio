@@ -104,6 +104,10 @@ class BatchEstimateRequest(BaseModel):
     budget_override_ack: StrictBool = False
     cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET
     cinema_finish_overrides: dict[str, Any] | None = None
+    audio_profile: Literal["purista", "dsp_clasico", "hibrido_ia"] = "purista"
+    deliverables: list[Literal["mkv_flac", "mp4_aac"]] = Field(
+        default_factory=lambda: ["mkv_flac", "mp4_aac"]
+    )
 
 
 class BatchCreateRequest(BatchEstimateRequest):
@@ -111,6 +115,15 @@ class BatchCreateRequest(BatchEstimateRequest):
     dispatch_cloud: bool = False
     dispatch_modal: bool | None = None
     canary_start_sec: float = Field(default=0.0, ge=0.0)
+
+
+class AudioOnlyRemuxRequest(BaseModel):
+    asset_ids: list[str] = Field(default_factory=list)
+    audio_profile: Literal["purista", "dsp_clasico", "hibrido_ia"] = "purista"
+    deliverables: list[Literal["mkv_flac", "mp4_aac"]] = Field(
+        default_factory=lambda: ["mkv_flac", "mp4_aac"]
+    )
+    name: str = ""
 
 
 class VaultUpdateRequest(BaseModel):
@@ -555,6 +568,8 @@ def create_app(
                 budget_override_ack=body.budget_override_ack,
                 cinema_finish_preset=body.cinema_finish_preset,
                 cinema_finish_overrides=body.cinema_finish_overrides,
+                audio_profile=body.audio_profile,
+                deliverables=list(body.deliverables),
             )
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -576,10 +591,29 @@ def create_app(
                 canary_start_sec=body.canary_start_sec,
                 cinema_finish_preset=body.cinema_finish_preset,
                 cinema_finish_overrides=body.cinema_finish_overrides,
+                audio_profile=body.audio_profile,
+                deliverables=list(body.deliverables),
             )
             return JSONResponse(status_code=status_code, content=payload)
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/batches/audio-only-remux")
+    async def post_batches_audio_only_remux(body: AudioOnlyRemuxRequest) -> dict[str, Any]:
+        """Run local ADR-05 audio mastering + dual remux + GCC-PHAT sync ($0.00 Modal cost)."""
+        try:
+            return await orchestrator.run_audio_only_remux_batch(
+                asset_ids=body.asset_ids,
+                audio_profile=body.audio_profile,
+                deliverables=list(body.deliverables),
+                name=body.name,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Error en Solo Audio + Remux: {exc}") from exc
 
     @app.get("/api/batches")
     async def get_batches() -> list[dict[str, Any]]:
@@ -691,6 +725,24 @@ def create_app(
     @app.get("/api/cloud/status")
     async def get_cloud_status(live: bool = Query(default=False)) -> dict[str, Any]:
         return orchestrator.get_cloud_status(query_live_cli=live).model_dump()
+
+    @app.get("/api/studio/state")
+    async def get_studio_state() -> dict[str, Any]:
+        """Consolidated live studio summary including real daily spend from ``cost_ledger``."""
+        cloud = orchestrator.get_cloud_status(query_live_cli=False).model_dump()
+        batches = orchestrator.list_batches()
+        active_cnt = sum(
+            1 for b in batches if str(b.get("status", "")).lower() in ("running", "queued", "resuming")
+        )
+        return {
+            "spent_today_usd": cloud["spent_today_usd"],
+            "max_daily_usd": cloud["max_daily_usd"],
+            "kill_switch_frozen": cloud["kill_switch_frozen"],
+            "live_containers": cloud["live_containers"],
+            "batches_count": len(batches),
+            "active_batches_count": active_cnt,
+            "cloud": cloud,
+        }
 
     @app.post("/api/cloud/redeploy")
     async def post_cloud_redeploy() -> dict[str, Any]:
@@ -823,7 +875,10 @@ def create_app(
             and cached_path.stat().st_mtime >= master_path.stat().st_mtime
         ):
             with contextlib.suppress(Exception):
-                return json.loads(cached_path.read_text(encoding="utf-8"))
+                cached_report = json.loads(cached_path.read_text(encoding="utf-8"))
+                if "audio_sync" not in cached_report and isinstance(ctx["telemetry"].get("audio_sync"), dict):
+                    cached_report["audio_sync"] = ctx["telemetry"]["audio_sync"]
+                return cached_report
 
         try:
             report = await asyncio.to_thread(
@@ -872,7 +927,15 @@ def create_app(
                 f"alertas={len(report.alerts)})."
             ),
         )
-        return report.model_dump()
+        report_dict = report.model_dump()
+        if isinstance(ctx["telemetry"].get("audio_sync"), dict):
+            report_dict["audio_sync"] = ctx["telemetry"]["audio_sync"]
+            with contextlib.suppress(Exception):
+                default_report_path.write_text(
+                    json.dumps(report_dict, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+        return report_dict
 
     @app.delete("/api/qa/{song_id}")
     async def delete_qa_entry(song_id: str) -> dict[str, Any]:

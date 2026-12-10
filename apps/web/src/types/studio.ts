@@ -540,6 +540,28 @@ export interface QAClickableAlert {
   metric_value?: number | null;
 }
 
+export type AudioProfile = "purista" | "dsp_clasico" | "hibrido_ia";
+
+export type AudioDeliverable = "mkv_flac" | "mp4_aac";
+
+export interface AudioSyncReport {
+  profile_requested: AudioProfile;
+  profile_effective: AudioProfile;
+  fallback_reason?: string | null;
+  archival_lufs: number;
+  archival_true_peak_dbtp: number;
+  lossy_lufs: number;
+  lossy_true_peak_dbtp: number;
+  tpdf_dither_applied: boolean;
+  offset_ms: number;
+  drift_ms: number;
+  passed: boolean;
+  status: string;
+  mkv_flac_path?: string | null;
+  mp4_aac_path?: string | null;
+  notes?: string[];
+}
+
 export interface QAReport {
   schema_version: string;
   generated_at: string;
@@ -556,6 +578,7 @@ export interface QAReport {
   seams: SeamAuditReport;
   visual: VisualMetricsReport;
   telemetry: Record<string, unknown>;
+  audio_sync?: AudioSyncReport | null;
   alerts: QAClickableAlert[];
 }
 

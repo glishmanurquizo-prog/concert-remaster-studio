@@ -8,7 +8,8 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from datetime import time as day_time
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +162,8 @@ class StudioDatabase:
             ("cinema_finish_preset", "TEXT NOT NULL DEFAULT 'Archival Puro (Bypass 100%)'"),
             ("cinema_finish_base_preset", "TEXT"),
             ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("audio_profile", "TEXT NOT NULL DEFAULT 'purista'"),
+            ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
         )
         missing = [(col, ddl) for col, ddl in additions if col not in existing]
         if not missing:
@@ -414,16 +417,18 @@ class StudioDatabase:
         ]
 
     def get_spent_today_usd(self) -> float:
-        """Sum recorded spend in ``cost_ledger`` for the current UTC day."""
-        today_prefix = datetime.now(UTC).strftime("%Y-%m-%d")
+        """Sum recorded spend inside the host's local calendar day."""
+        today = datetime.now().astimezone().date()
+        start = datetime.combine(today, day_time.min).astimezone(UTC)
+        end = datetime.combine(today + timedelta(days=1), day_time.min).astimezone(UTC)
         with self.read_conn() as conn:
             row = conn.execute(
                 """
                 SELECT COALESCE(SUM(usd_amount), 0.0) AS total
                 FROM cost_ledger
-                WHERE recorded_at LIKE ?
+                WHERE julianday(recorded_at) >= julianday(?) AND julianday(recorded_at) < julianday(?)
                 """,
-                (f"{today_prefix}%",),
+                (start.isoformat(), end.isoformat()),
             ).fetchone()
             return float(row["total"]) if row else 0.0
 
@@ -481,14 +486,23 @@ class StudioDatabase:
         song_id: str | None = None,
         segment_id: str | None = None,
         meta: dict[str, Any] | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> bool:
-        """Idempotently record a ``cost_ledger`` entry once per ``segment_id`` and update totals."""
+        """Record a segment charge once per Modal call, with a fallback for legacy rows."""
         now = utc_now_iso()
-        with self.write_tx() as conn:
+        transaction = self.write_tx() if conn is None else contextlib.nullcontext(conn)
+        with transaction as conn:
             if segment_id is not None:
+                call_id = (meta or {}).get("modal_call_id")
                 existing = conn.execute(
-                    "SELECT 1 FROM cost_ledger WHERE segment_id = ? AND stage = ? LIMIT 1",
-                    (segment_id, stage),
+                    """
+                    SELECT 1 FROM cost_ledger
+                    WHERE segment_id = ? AND stage = ?
+                      AND (? IS NULL OR json_extract(meta_json, '$.modal_call_id') IS NULL
+                           OR json_extract(meta_json, '$.modal_call_id') = ?)
+                    LIMIT 1
+                    """,
+                    (segment_id, stage, call_id, call_id),
                 ).fetchone()
                 if existing is not None:
                     return False

@@ -16,7 +16,7 @@ SeedVR2-3B MXFP8 inference (zero pre-generated ``.pt`` dependencies):
 - Visual anti-black / anti-NaN gate (24 sampled frames: finite >= 0.9999, mean >= 0.008,
   std >= 0.004), 8-frame ``P010LE`` Oklab streaming, ``ffprobe -count_packets`` validation
   prior to ``.done.json`` publication, ``psutil`` peak host RAM + peak VRAM telemetry, and
-  end-to-end 10-bit Master sealed ``canary_129f`` (``timeout=360s``).
+  end-to-end 10-bit Master sealed ``canary_129f`` (``timeout=480s``).
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -232,6 +232,8 @@ BLACKWELL_ENV: dict[str, str] = {
     "CUDNN_CUDA_GRAPH_RETENTION": "none",
     "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
     "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+    # Triton Conv3D autotune was ~180 s of useless work on sm_120: force ATen/cuDNN for convs.
+    "TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS": "ATEN",
     # Image-level default is build-safe scratch; configure_runtime_cache_dirs() re-points it to
     # /work/.inductor_cache inside the running container once the Volume is mounted.
     "TORCHINDUCTOR_CACHE_DIR": BUILD_SCRATCH_ENV["TORCHINDUCTOR_CACHE_DIR"],
@@ -327,6 +329,25 @@ RIFE_V425_DEFAULT_MODEL: dict[str, str] = {
     "version": "rife_v4.25",
     "license": "MIT",
 }
+
+
+
+def _save_mega_cache_incremental(
+    backend: SeedVR2InferenceBackend,
+    phase: Literal["encode", "decode"],
+    commit_cb: Callable[[], None] | None,
+) -> bool:
+    """Persist the Mega-Cache right after VAEEncode/VAEDecode so interrupted cold runs keep it."""
+    accel = getattr(backend, "vae_accelerator", None)
+    if accel is None or not hasattr(accel, "save_mega_cache"):
+        return False
+    try:
+        saved = bool(accel.save_mega_cache(phase=phase, commit_cb=commit_cb))
+    except Exception as exc:
+        print(f"[MegaCache] Error de guardado tras {phase}: {type(exc).__name__}", flush=True)
+        return False
+    print(f"[MegaCache] Guardado tras {phase}: {saved}", flush=True)
+    return saved
 
 
 def validate_model_license_policy(
@@ -2679,6 +2700,7 @@ def run_seedvr2_video_inference(
     enable_rife: bool = False,
     vfi_decisions_path: Path | None = None,
     use_rife_right_overlap: bool = False,
+    mega_cache_commit_cb: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Execute full end-to-end SeedVR2 inference + Oklab P010LE streaming without ``.pt`` files."""
     import torch
@@ -2765,6 +2787,7 @@ def run_seedvr2_video_inference(
         max_slice=max_slice,
     )
     vae_encode_s = round(time.monotonic() - t_enc0, 4)
+    _save_mega_cache_incremental(backend, "encode", mega_cache_commit_cb)
     del preprocessed
     gc.collect()
     mem.sample()
@@ -2804,6 +2827,7 @@ def run_seedvr2_video_inference(
         max_slice=max_slice,
     )
     vae_decode_s = round(time.monotonic() - t_dec0, 4)
+    _save_mega_cache_incremental(backend, "decode", mega_cache_commit_cb)
     del stitched_latents
 
     decoded_4d = crop_frames_from_causal_slice8(normalize_decoded_frames_4d(decoded), n_in)
@@ -3538,24 +3562,25 @@ def _write_verified_marker(weight: _Stage0Weight, sha256: str) -> None:
 
 
 def _stage0_cache_status(weight: _Stage0Weight) -> Literal["missing", "verified", "adopted"]:
-    """Skip unchanged artifacts, and verify older copies against the pinned digest once."""
+    """Check file contents against the pinned or previously verified digest before skipping."""
     dest = weight.dest
-    if not dest.is_file() or dest.stat().st_size <= 0:
+    if not dest.is_file():
         return "missing"
-    st = dest.stat()
+    try:
+        if dest.stat().st_size <= 0:
+            return "missing"
+        digest = _stage0_weight_sha256(dest)
+    except FileNotFoundError:
+        return "missing"
+    if weight.sha256 is not None and digest != weight.sha256:
+        return "missing"
     marker = dest.with_name(dest.name + ".verified")
     with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
         meta = json.loads(marker.read_text(encoding="utf-8"))
-        if (
-            meta.get("source") == weight.source
-            and meta.get("size_bytes") == st.st_size
-            and meta.get("mtime_ns") == st.st_mtime_ns
-            and isinstance(meta.get("sha256"), str)
-            and (weight.sha256 is None or meta["sha256"] == weight.sha256)
-        ):
+        if meta.get("source") == weight.source and meta.get("sha256") == digest:
             return "verified"
-    if weight.sha256 is not None and _stage0_weight_sha256(dest) == weight.sha256:
-        _write_verified_marker(weight, weight.sha256)
+    if weight.sha256 is not None:
+        _write_verified_marker(weight, digest)
         return "adopted"
     return "missing"
 
@@ -4043,6 +4068,7 @@ class SeedVR2Worker:
                 enable_rife=enable_rife,
                 vfi_decisions_path=vfi_decisions_file,
                 use_rife_right_overlap=int(chunk.get("read_end", chunk["useful_end"])) > int(chunk["useful_end"]),
+                mega_cache_commit_cb=work_vol.commit,
             )
         finally:
             if prefetched.scratch_dir is not None:
@@ -4136,6 +4162,7 @@ class SeedVR2Worker:
                 enable_rife=enable_rife,
                 vfi_decisions_path=vfi_decisions_file,
                 use_rife_right_overlap=int(chunk.get("read_end", chunk["useful_end"])) > int(chunk["useful_end"]),
+                mega_cache_commit_cb=work_vol.commit,
             )
             if vfi_decisions_file is not None and vfi_decisions_file.is_file():
                 telemetry["vfi_decisions_relpath"] = f"{job_id}/segments/{vfi_decisions_file.name}"
@@ -4313,7 +4340,7 @@ def stage3_fallback_seal(
 
 
 # ---------------------------------------------------------------------------
-# Mandatory Real Silicon Canary Entrypoint: canary_129f (timeout=360s)
+# Mandatory Real Silicon Canary Entrypoint: canary_129f (timeout=480s)
 # ---------------------------------------------------------------------------
 
 
@@ -4323,7 +4350,7 @@ def stage3_fallback_seal(
     cpu=(2.0, 4.0),
     memory=(16384, 32768),
     scaledown_window=5,
-    timeout=360,
+    timeout=480,
     volumes={
         CACHE_MOUNT: cache_vol.read_only(),
         WORK_MOUNT: work_vol,
@@ -4414,6 +4441,7 @@ def canary_129f(
         nvcodec_probe=session.nvcodec_probe,
         enable_rife=enable_rife,
         vfi_decisions_path=tmp_vfi_decisions,
+        mega_cache_commit_cb=work_vol.commit,
     )
     if session.vae_accelerator is not None:
         if session.vae_accelerator.save_mega_cache(commit_cb=None):

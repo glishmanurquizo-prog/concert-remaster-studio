@@ -211,3 +211,31 @@ def test_kill_switch_reports_failure_and_redacts_secrets() -> None:
     for stage in report.stages:
         for prefix in ("ak-", "as-", "hf_", "rpa_", "ya29."):
             assert prefix not in stage.detail
+
+
+def test_full_song_16_segments_bills_cumulative_gpu_time_and_eta_uses_parallelism() -> None:
+    est = estimate_batch_cost([SongEstimateInput(song_id="s", duration_s=317.0)])
+    assert est.total_segments == 16
+    assert est.estimated_usd >= 1.40
+    assert est.estimated_usd != pytest.approx(0.2427, abs=0.05)
+    assert est.max_parallel_gpus == 9
+    seg = 95.0
+    assert est.gpu_seconds_billable == pytest.approx(16 * seg)
+    assert est.eta_wall_s == pytest.approx(2 * seg)  # ceil(16/9) waves
+
+
+def test_batch_shares_wave_capacity_without_changing_usd() -> None:
+    songs = [
+        SongEstimateInput(song_id="ntsc", duration_s=160.16, total_frames=4800),
+        SongEstimateInput(song_id="ivtc", duration_s=50.05, total_frames=1200, temporal_policy=TemporalPolicy.IVTC_23976),
+    ]
+    rate_card = load_rate_card(try_live_modal=False)
+    parallel = estimate_batch_cost(songs, rate_card=rate_card)
+    serial = estimate_batch_cost(songs, rate_card=rate_card.model_copy(update={"max_parallel_gpus": 1}))
+
+    assert parallel.total_segments == 10
+    assert parallel.gpu_seconds_billable == serial.gpu_seconds_billable == 950
+    assert parallel.stage2_gpu_usd == serial.stage2_gpu_usd == pytest.approx(950 * rate_card.gpu_rate("RTX-PRO-6000"))
+    assert parallel.estimated_usd == serial.estimated_usd
+    assert parallel.eta_wall_s == 190
+    assert serial.eta_wall_s == 950

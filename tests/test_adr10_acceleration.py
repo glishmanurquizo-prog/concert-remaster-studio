@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable
 from fractions import Fraction
@@ -76,7 +77,9 @@ class _FakeGraphBackend:
         return _FakeGraph(fn)
 
 
-def test_mega_cache_partitioned_key_save_load_and_safe_eager_fallback(tmp_path: Path) -> None:
+def test_mega_cache_partitioned_key_save_load_and_safe_eager_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify partitioned Mega-Cache key, atomic save/load + commit, and clean compiled_graph -> eager fallback."""
     key = build_mega_cache_key(
         gpu_sku="RTX-PRO-6000 sm_120",
@@ -94,13 +97,15 @@ def test_mega_cache_partitioned_key_save_load_and_safe_eager_fallback(tmp_path: 
 
     loaded_payloads: list[bytes] = []
     commits: list[str] = []
+    payload = b"MEGACACHE_ENCODE"
 
     class FakeCompilerApi:
-        def load_cache_artifacts(self, data: bytes) -> None:
+        def load_cache_artifacts(self, data: bytes) -> dict[str, int]:
             loaded_payloads.append(data)
+            return {"entries": 4}
 
         def save_cache_artifacts(self) -> tuple[bytes, dict[str, int]]:
-            return b"MEGACACHE_COMPILED_BIN_V1", {"entries": 4}
+            return payload, {"entries": 4}
 
     # Cold worker: cache miss -> compile -> atomic save + volume commit
     cold_accel = VaeSiliconAccelerator(
@@ -114,11 +119,24 @@ def test_mega_cache_partitioned_key_save_load_and_safe_eager_fallback(tmp_path: 
     assert cold_accel.load_mega_cache() is False
     assert cold_accel.snapshot_telemetry().mega_cache_hit is False
 
+    cold_accel.get_compiled_callable("encode_640x960", lambda x: x)
+    assert cold_accel.save_mega_cache(phase="encode", commit_cb=lambda: commits.append("commit"))
+    payload = b"MEGACACHE_DECODE"
     cold_accel.get_compiled_callable("decode_640x960", lambda x: x)
     assert cold_accel.save_mega_cache(commit_cb=lambda: commits.append("commit")) is True
-    assert commits == ["commit"]
-    assert (cache_dir / "cache_artifacts.bin").is_file()
-    assert (cache_dir / "mega_cache_manifest.json").is_file()
+    assert commits == ["commit", "commit"]
+
+    # Interrupt publication of a new decode checkpoint. Both prior checkpoints are still readable.
+    def fail_replace(*_args: Any) -> None:
+        raise OSError("publicacion interrumpida")
+
+    payload = b"INCOMPLETE"
+    cold_accel.get_compiled_callable("decode_512x752", lambda x: x)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(os, "replace", fail_replace)
+        assert cold_accel.save_mega_cache(commit_cb=lambda: commits.append("commit")) is False
+    assert commits == ["commit", "commit"]
+    assert not list(cache_dir.glob("*.tmp"))
 
     # Warm worker: cache hit on startup
     warm_accel = VaeSiliconAccelerator(
@@ -131,7 +149,7 @@ def test_mega_cache_partitioned_key_save_load_and_safe_eager_fallback(tmp_path: 
     )
     assert warm_accel.load_mega_cache() is True
     assert warm_accel.snapshot_telemetry().mega_cache_hit is True
-    assert loaded_payloads == [b"MEGACACHE_COMPILED_BIN_V1"]
+    assert loaded_payloads == [b"MEGACACHE_ENCODE", b"MEGACACHE_DECODE"]
 
     # Safe fallback: failing torch.compile cleanly degrades compiled_graph -> eager without crashing
     def _broken_compile(_fn: Any, **_kw: Any) -> Any:
@@ -500,6 +518,9 @@ def test_api_finops_adaptive_routing_reduces_estimate_and_persists_modes(tmp_pat
         assert dad["routing_savings_pct"] == pytest.approx(27.0)
         assert dad["estimate"]["stage2_gpu_usd"] < d25["estimate"]["stage2_gpu_usd"]
         assert dad["estimate"]["estimated_usd"] < d25["estimate"]["estimated_usd"]
+        assert d25["estimate"]["total_segments"] == 15
+        assert d25["estimate"]["eta_wall_s"] == 190
+        assert d25["eta_seconds"] == 208
         assert dad["eta_seconds"] < d25["eta_seconds"]
 
         # Create batch persisting vsr_routing_mode & vae_accel_mode
@@ -518,3 +539,25 @@ def test_api_finops_adaptive_routing_reduces_estimate_and_persists_modes(tmp_pat
         body = created.json()
         assert body["vsr_routing_mode"] == "adaptive_2x_2_5x"
         assert body["vae_accel_mode"] == "compiled"
+
+
+def test_blackwell_env_and_accelerator_force_aten_conv_autotune(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch._inductor.config as ic
+
+    assert modal_app.BLACKWELL_ENV["TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS"] == "ATEN"
+    monkeypatch.setenv("TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS", "TRITON")
+    calls: list[str] = []
+
+    def compile_fn(fn: Callable[..., Any], **_kwargs: Any) -> Callable[..., Any]:
+        assert os.environ["TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS"] == "ATEN"
+        assert ic.max_autotune_conv_backends == "ATEN"
+        calls.append("compile")
+        return fn
+
+    with ic.patch(max_autotune_conv_backends="TRITON"):
+        accel = VaeSiliconAccelerator(work_mount=tmp_path, compile_fn=compile_fn)
+        accel.get_compiled_callable("encode", lambda x: x)
+        accel.get_compiled_callable("decode", lambda x: x)
+    assert calls == ["compile", "compile"]

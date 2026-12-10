@@ -67,6 +67,10 @@ class RateCard(BaseModel):
     stage1_cpu_sec_per_video_min: float = Field(default=12.0, gt=0.0)
     stage2_gpu_sec_per_video_min_2997p: float = Field(default=38.0, gt=0.0)
     hot_seal_gpu_sec_per_video_min: float = Field(default=6.0, gt=0.0)
+    # Real billable GPU-seconds per 600f segment (29.97p, 2.5x): billed per segment, parallel or not.
+    stage2_gpu_sec_per_segment_600f_2997p: float = Field(default=95.0, gt=0.0)
+    segment_useful_frames: int = Field(default=600, gt=0)
+    max_parallel_gpus: int = Field(default=9, gt=0)
     vfi_rife_addon_usd_per_video_min: float = Field(default=0.030, ge=0.0)
 
     # ADR-10 Phase C: Nebius AI Cloud (gpu-rtx6000-a) + Cloudflare R2 ($0.00 egress)

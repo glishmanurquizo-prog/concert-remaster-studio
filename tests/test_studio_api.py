@@ -1557,7 +1557,7 @@ def test_hito22c_canary_estimate_is_realistic_and_dedup_skips_second_upload(
         },
     )
 
-    # 1. Realistic canary estimate (>= $0.05, <= $0.25, strictly allowed under $0.40 cap)
+    # 1. Canary estimate within the expected Blackwell range.
     est_resp = client.post(
         "/api/batches/estimate",
         headers=headers,
@@ -1570,7 +1570,8 @@ def test_hito22c_canary_estimate_is_realistic_and_dedup_skips_second_upload(
     assert est_resp.status_code == 200
     est = est_resp.json()["estimate"]
     assert est_resp.json()["allowed"] is True
-    assert 0.05 <= est["estimated_usd"] <= 0.25, f"Unexpected canary estimate: {est['estimated_usd']}"
+    assert 0.08 <= est["estimated_usd"] <= 0.11, f"Unexpected canary estimate: {est['estimated_usd']}"
+    assert est["gpu_seconds_billable"] == 78.0
     assert est["buffered_usd"] <= 0.40
 
     # 2. Full-song deduplication in Modal Volume v2 skips second upload (0 MB subidos)

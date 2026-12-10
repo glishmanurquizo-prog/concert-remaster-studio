@@ -191,6 +191,10 @@ def probe_nvcodec_zero_copy(
             fallback_reason=None,
         )
     except Exception as exc:
+        print(
+            f"[zero_copy] Sonda NVENC P010 directa fallida ({type(exc).__name__}); se usara el fallback.",
+            flush=True,
+        )
         return NvCodecProbeResult(
             available=True,
             zero_copy_active=False,

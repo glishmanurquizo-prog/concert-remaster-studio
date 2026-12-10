@@ -143,16 +143,17 @@ def resolve_mega_cache_dir(
     return base
 
 
-def _atomic_write_file(dest: Path, payload: bytes) -> Path:
+def _atomic_write_file(dest: Path, *parts: bytes) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp", delete=False
     ) as tmp:
         tmp_path = Path(tmp.name)
         try:
-            tmp.write(payload)
+            for part in parts:
+                tmp.write(part)
             tmp.close()
-            if tmp_path.stat().st_size != len(payload):
+            if tmp_path.stat().st_size != sum(map(len, parts)):
                 raise OSError(f"Atomic write size mismatch for {dest}")
             os.replace(tmp_path, dest)
         finally:
@@ -167,6 +168,22 @@ class CompilerCacheAPI(Protocol):
     def load_cache_artifacts(self, artifact_bytes: bytes) -> Any: ...
 
     def save_cache_artifacts(self) -> tuple[bytes, Any] | None: ...
+
+
+VaeCachePhase = Literal["encode", "decode"]
+
+
+def configure_inductor_conv_backends() -> bool:
+    """Force ATen (cuDNN) for Conv3D autotune; keep GEMM backends and Triton fusion intact."""
+    os.environ["TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS"] = "ATEN"
+    try:
+        import torch._inductor.config as inductor_config
+    except Exception:
+        return False
+    if hasattr(inductor_config, "max_autotune_conv_backends"):
+        inductor_config.max_autotune_conv_backends = "ATEN"
+        return True
+    return False
 
 
 class PortableMegaCache:
@@ -207,30 +224,37 @@ class PortableMegaCache:
         if not callable(load_fn):
             self.last_error = "torch.compiler.load_cache_artifacts no disponible en este runtime."
             return False
-        try:
-            if not self.artifacts_path.is_file() or self.artifacts_path.stat().st_size == 0:
-                return False
-            payload = self.artifacts_path.read_bytes()
-            if self.manifest_path.is_file():
-                meta = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-                expected_sha = str(meta.get("sha256") or "")
-                actual_sha = hashlib.sha256(payload).hexdigest()
-                if expected_sha and expected_sha != actual_sha:
-                    self.last_error = "Hash SHA-256 de Mega-Cache invalido; se recompilara en frio."
-                    return False
-                if meta.get("cache_key") and meta.get("cache_key") != self.cache_key:
-                    self.last_error = "Clave particionada de Mega-Cache no coincide."
-                    return False
-            load_fn(payload)
-            self.hit = True
-            self.loaded_bytes = len(payload)
-            return True
-        except Exception as exc:
-            self.last_error = f"Fallo cargando Mega-Cache ({type(exc).__name__}): {exc}"
-            self.hit = False
-            return False
+        for path in (self.artifacts_path, self._checkpoint_path("encode"), self._checkpoint_path("decode")):
+            try:
+                if not path.is_file():
+                    continue
+                if path == self.artifacts_path:
+                    meta = json.loads(self.manifest_path.read_bytes())
+                    payload = path.read_bytes()
+                else:
+                    with path.open("rb") as stream:
+                        meta = json.loads(stream.readline(4096))
+                        payload = stream.read()
+                if (
+                    meta["cache_key"] != self.cache_key
+                    or meta["size_bytes"] != len(payload)
+                    or meta["sha256"] != hashlib.sha256(payload).hexdigest()
+                ):
+                    raise ValueError("Integridad de Mega-Cache invalida.")
+                if load_fn(payload) is None:
+                    raise ValueError("PyTorch rechazo los artefactos de Mega-Cache.")
+                self.hit = True
+                self.loaded_bytes += len(payload)
+            except Exception as exc:
+                self.last_error = f"Fallo cargando Mega-Cache ({type(exc).__name__}): {exc}"
+        return self.hit
 
-    def save(self, *, commit_cb: Callable[[], None] | None = None) -> bool:
+    def _checkpoint_path(self, phase: VaeCachePhase) -> Path:
+        return self.cache_dir / f"{phase}.cache"
+
+    def save(
+        self, *, phase: VaeCachePhase = "decode", commit_cb: Callable[[], None] | None = None
+    ) -> bool:
         """Serialize current compiled artifacts atomically and optionally commit Volume v2."""
         save_fn = getattr(self._compiler_api, "save_cache_artifacts", None)
         if not callable(save_fn):
@@ -246,20 +270,17 @@ class PortableMegaCache:
             raw = bytes(artifact_bytes)
             sha = hashlib.sha256(raw).hexdigest()
             manifest = {
-                "schema_version": "1.0.0",
+                "schema_version": "2.0.0",
                 "cache_key": self.cache_key,
                 "size_bytes": len(raw),
                 "sha256": sha,
                 "saved_at_unix": round(time.time(), 3),
             }
-            _atomic_write_file(self.artifacts_path, raw)
-            _atomic_write_file(
-                self.manifest_path,
-                json.dumps(manifest, indent=2).encode("utf-8"),
-            )
-            self.saved_bytes = len(raw)
+            header = json.dumps(manifest).encode("utf-8") + b"\n"
+            _atomic_write_file(self._checkpoint_path(phase), header, raw)
             if callable(commit_cb):
                 commit_cb()
+            self.saved_bytes = len(raw)
             return True
         except Exception as exc:
             self.last_error = f"Fallo guardando Mega-Cache ({type(exc).__name__}): {exc}"
@@ -730,11 +751,13 @@ class VaeSiliconAccelerator:
             return False
         return self.mega_cache.load()
 
-    def save_mega_cache(self, *, commit_cb: Callable[[], None] | None = None) -> bool:
+    def save_mega_cache(
+        self, *, phase: VaeCachePhase = "decode", commit_cb: Callable[[], None] | None = None
+    ) -> bool:
         """Persist portable Mega-Cache artifacts atomically after cold compilation."""
         if self.effective_mode == "eager" or not self._dirty_cache:
             return False
-        saved = self.mega_cache.save(commit_cb=commit_cb)
+        saved = self.mega_cache.save(phase=phase, commit_cb=commit_cb)
         if saved:
             self._dirty_cache = False
         return saved
@@ -761,6 +784,8 @@ class VaeSiliconAccelerator:
             return fn
         t0 = time.monotonic()
         try:
+            if not configure_inductor_conv_backends():
+                raise RuntimeError("No se pudo fijar el backend de convolucion Inductor en ATEN.")
             compiled = self._compile_fn(
                 fn,
                 mode="max-autotune-no-cudagraphs",

@@ -526,6 +526,12 @@ def test_end_to_end_real_video_inference_without_pt_files(
 
         def __init__(self) -> None:
             self.calls: list[str] = []
+            self.vae_accelerator = SimpleNamespace(save_mega_cache=self.save_mega_cache)
+
+        def save_mega_cache(self, *, phase, commit_cb) -> bool:
+            self.calls.append(f"save:{phase}")
+            commit_cb()
+            return True
 
         def preprocess(self, resized_padded_fp16: torch.Tensor) -> torch.Tensor:
             self.calls.append("preprocess")
@@ -580,9 +586,10 @@ def test_end_to_end_real_video_inference_without_pt_files(
         expected_useful_frames=13,
         device="cpu",
         cinema_finish_preset=finish_preset,
+        mega_cache_commit_cb=lambda: backend.calls.append("commit"),
     )
 
-    assert backend.calls == ["preprocess", "encode", "dit:42", "decode"]
+    assert backend.calls == ["preprocess", "encode", "save:encode", "commit", "dit:42", "decode", "save:decode", "commit"]
     assert telemetry["verified_frames"] == 13
     assert telemetry["visual_gate"]["passed"] is True
     assert telemetry["peak_host_ram_gib"] > 0.0
@@ -1452,7 +1459,7 @@ def test_modal_app_imports_cleanly_without_torch_for_cpu_image() -> None:
     assert "NO_TORCH_OK" in proc.stdout
 
 
-def test_stage0_sync_weights_explicit_timeouts_and_instant_cache_skip(
+def test_stage0_sync_weights_explicit_timeouts_and_verified_cache_skip(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1506,10 +1513,9 @@ def test_stage0_sync_weights_explicit_timeouts_and_instant_cache_skip(
     calls.clear()
     with monkeypatch.context() as warm:
         def forbid(*_args: object, **_kwargs: object) -> None:
-            pytest.fail("La cache verificada no hace consultas ni recalcula SHA-256.")
+            pytest.fail("La cache verificada no hace consultas de red.")
 
         warm.setattr(modal_app.subprocess, "run", forbid)
-        warm.setattr(hashlib, "file_digest", forbid)
         result = modal_app.stage0_sync_weights.local(**args)
     assert result["downloaded"] == []
     assert len(result["skipped"]) == 4
@@ -1520,11 +1526,11 @@ def test_stage0_sync_weights_explicit_timeouts_and_instant_cache_skip(
     assert modal_app.stage0_sync_weights.local(**args)["downloaded"] == []
     assert calls == []
 
-    # Same-size corruption invalidates the marker and replaces only the bad weight.
-    span.write_bytes(b"X" * span.stat().st_size)
-    corrupted_mtime = span.stat().st_mtime_ns + 1_000_000_000
+    # Same-size corruption must invalidate the marker even with the original timestamp.
+    original = span.stat()
+    span.write_bytes(b"X" * original.st_size)
     import os
-    os.utime(span, ns=(corrupted_mtime, corrupted_mtime))
+    os.utime(span, ns=(original.st_atime_ns, original.st_mtime_ns))
     monkeypatch.setattr(modal_app.modal, "is_local", lambda: False)
     recovered = modal_app.stage0_sync_weights.local(**args)
     assert recovered["downloaded"] == ["span_2x"]
@@ -1544,3 +1550,13 @@ def test_stage0_hf_timeout_aborts_instead_of_retrying(monkeypatch: pytest.Monkey
     with pytest.raises(RuntimeError, match="excedio el limite"):
         modal_app._run_stage0_hf("download", timeout_s=0.25)
     assert attempts == [0.25]
+
+
+def test_canary_timeout_480() -> None:
+    import ast
+
+    tree = ast.parse(inspect.getsource(modal_app))
+    canary = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "canary_129f")
+    config = {kw.arg: kw.value for kw in canary.decorator_list[0].keywords}
+    assert ast.literal_eval(config["timeout"]) == 480
+    assert ast.literal_eval(config["scaledown_window"]) == 5

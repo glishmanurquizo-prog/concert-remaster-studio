@@ -10,8 +10,10 @@ Enforces:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from enum import StrEnum
+from fractions import Fraction
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -111,6 +113,7 @@ class SongEstimateInput(BaseModel):
 
     song_id: str
     duration_s: float = Field(..., gt=0.0)
+    total_frames: int | None = Field(default=None, gt=0)
     temporal_policy: TemporalPolicy = TemporalPolicy.STANDARD_2997
     enable_rife_vfi: bool = False
     estimated_temp_gib: float = Field(default=4.5, ge=0.0)
@@ -147,6 +150,10 @@ class CostEstimate(BaseModel):
     rate_card_source: RateCardSource
     intelligence_level: str = "off"
     enable_rife_vfi: bool = False
+    total_segments: int = 0
+    max_parallel_gpus: int = 1
+    gpu_seconds_billable: float = 0.0
+    eta_wall_s: float = 0.0
 
 
 class BudgetDecision(BaseModel):
@@ -212,6 +219,9 @@ def estimate_batch_cost(
     vfi_usd = 0.0
     seal_usd = 0.0
     temp_gib = 0.0
+    total_segments = 0
+    gpu_seconds = 0.0
+    segment_groups: list[tuple[float, int]] = []
 
     for song in songs:
         minutes = song.duration_s / 60.0
@@ -223,9 +233,16 @@ def estimate_batch_cost(
         stage1_usd += s1_sec * stage1_cpu_rate
 
         # Stage 2 Blackwell VSR scaled by temporal policy & ADR-10 adaptive routing
-        mult = _TEMPORAL_FRAME_MULTIPLIER[song.temporal_policy]
+        # Probed frame counts already reflect the source cadence.
+        mult = 1.0 if song.total_frames is not None else _TEMPORAL_FRAME_MULTIPLIER[song.temporal_policy]
         routing_mult = _VSR_ROUTING_GPU_MULTIPLIER[song.vsr_routing_mode]
-        s2_sec = minutes * rc.stage2_gpu_sec_per_video_min_2997p * mult * routing_mult
+        # Billable GPU time = sum over ALL segments (parallelism only lowers wall-clock ETA).
+        frames = song.total_frames or max(1, round(Fraction(str(song.duration_s)) * Fraction(30000, 1001)))
+        segments = math.ceil(Fraction(frames, rc.segment_useful_frames))
+        seg_sec = rc.stage2_gpu_sec_per_segment_600f_2997p * mult * routing_mult
+        s2_sec = segments * seg_sec
+        gpu_seconds += s2_sec
+        segment_groups.append((seg_sec, segments))
         stage2_gpu_usd += s2_sec * gpu_rate
         stage2_cpu_ram_usd += s2_sec * cpu_ram_rate
 
@@ -237,11 +254,24 @@ def estimate_batch_cost(
         seal_sec = minutes * rc.hot_seal_gpu_sec_per_video_min
         seal_usd += seal_sec * (gpu_rate + cpu_ram_rate)
 
+    # Pack the longest segments first. Each wave takes as long as its slowest segment.
+    waves = 0
+    eta_wall_s = 0.0
+    for seg_sec, segments in sorted(segment_groups, reverse=True):
+        total_segments += segments
+        new_waves = math.ceil(Fraction(total_segments, rc.max_parallel_gpus))
+        eta_wall_s += (new_waves - waves) * seg_sec
+        waves = new_waves
+
     estimated_usd = stage1_usd + stage2_gpu_usd + stage2_cpu_ram_usd + vfi_usd + seal_usd
     buffered_usd = estimated_usd * safety_margin
 
     return CostEstimate(
         song_count=len(songs),
+        total_segments=total_segments,
+        max_parallel_gpus=rc.max_parallel_gpus,
+        gpu_seconds_billable=round(gpu_seconds, 3),
+        eta_wall_s=round(eta_wall_s, 3),
         total_video_minutes=round(total_minutes, 4),
         stage1_usd=round(stage1_usd, 6),
         stage2_gpu_usd=round(stage2_gpu_usd, 6),

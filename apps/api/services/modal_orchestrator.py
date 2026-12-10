@@ -276,6 +276,7 @@ class ModalOrchestrator:
                     SongEstimateInput(
                         song_id=canary_assets[0]["id"] if canary_assets else "canary_129f",
                         duration_s=4.304,
+                        total_frames=129,
                         temporal_policy=TemporalPolicy.STANDARD_2997,
                         enable_rife_vfi=enable_rife_vfi,
                         estimated_temp_gib=0.25,
@@ -315,6 +316,7 @@ class ModalOrchestrator:
                 SongEstimateInput(
                     song_id=aid,
                     duration_s=dur,
+                    total_frames=asset["total_frames"] or None,
                     temporal_policy=temporal_policy,
                     enable_rife_vfi=enable_rife_vfi,
                     estimated_temp_gib=round(est_gib, 3),
@@ -450,6 +452,8 @@ class ModalOrchestrator:
                         "stage1_usd": stage1_usd,
                         "stage2_gpu_usd": stage2_gpu_usd,
                         "stage2_cpu_ram_usd": stage2_cpu_ram_usd,
+                        "gpu_seconds_billable": canary_gpu_sec,
+                        "eta_wall_s": canary_gpu_sec,
                         "vfi_usd": canary_vfi_usd,
                         "seal_usd": seal_usd,
                         "estimated_usd": canary_est_usd,
@@ -495,10 +499,10 @@ class ModalOrchestrator:
                 1,
             )
         else:
-            total_min = decision.estimate.total_video_minutes
-            parallel_factor = min(9.0, max(1.0, float(len(inputs) * 2)))
-            rife_sec = (total_min * 6.0) if enable_rife_vfi else 0.0
-            eta_s = round((total_min * 44.0 * routing_factor + rife_sec) / parallel_factor + 18.0, 1)
+            estimate = decision.estimate
+            active_gpus = min(estimate.total_segments, estimate.max_parallel_gpus)
+            rife_sec = estimate.total_video_minutes * 6.0 / active_gpus if enable_rife_vfi else 0.0
+            eta_s = round(estimate.eta_wall_s + rife_sec + 18.0, 1)
 
         return {
             "allowed": allowed,

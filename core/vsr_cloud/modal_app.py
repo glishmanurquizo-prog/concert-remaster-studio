@@ -58,30 +58,65 @@ from core.vsr_cloud.adaptive_router import (
     resolve_work_geometry_for_scale,
     upscale_2x_to_canvas_masked,
 )
-from core.vsr_cloud.trt_vae_decoder import (
-    DEFAULT_VAE_DECODER_BACKEND,
-    PINNED_TENSORRT_SPEC,
-    StatefulTrtVaeDecoder,
-    normalize_vae_decoder_backend,
-    validate_tensorrt_version_policy,
-)
-from core.vsr_cloud.vae_accelerator import (
-    DEFAULT_VAE_ACCEL_MODE,
-    VaeSiliconAccelerator,
-    make_comfy_causal_slice,
-    normalize_vae_accel_mode,
-)
-from core.vsr_cloud.zero_copy_io import (
-    FALLBACK_NVENC_PRESET,
-    Lane2Result,
-    Lane3EncodeReport,
-    NvCodecProbeResult,
-    ThreeLaneZeroIdlePipeline,
-    commit_lane3_segment,
-    encode_p010_batches_lane3,
-    probe_nvcodec_zero_copy,
-    stage_segment_to_tmp,
-)
+
+# GPU-only modules import torch; keep modal_app.py 100% importable on CPU-only Modal images
+# (cpu_image for stage0_sync_weights/stage1_prepare_chunks and nvenc_fallback_image for Stage 3).
+try:
+    from core.vsr_cloud.trt_vae_decoder import (
+        DEFAULT_VAE_DECODER_BACKEND,
+        PINNED_TENSORRT_SPEC,
+        StatefulTrtVaeDecoder,
+        normalize_vae_decoder_backend,
+        validate_tensorrt_version_policy,
+    )
+    from core.vsr_cloud.vae_accelerator import (
+        DEFAULT_VAE_ACCEL_MODE,
+        VaeSiliconAccelerator,
+        make_comfy_causal_slice,
+        normalize_vae_accel_mode,
+    )
+    from core.vsr_cloud.zero_copy_io import (
+        FALLBACK_NVENC_PRESET,
+        Lane2Result,
+        Lane3EncodeReport,
+        NvCodecProbeResult,
+        ThreeLaneZeroIdlePipeline,
+        commit_lane3_segment,
+        encode_p010_batches_lane3,
+        probe_nvcodec_zero_copy,
+        stage_segment_to_tmp,
+    )
+except ImportError:  # pragma: no cover - CPU-only Modal container without torch
+    DEFAULT_VAE_DECODER_BACKEND = "compiled_graph"  # type: ignore[assignment]
+    PINNED_TENSORRT_SPEC = "tensorrt-cu13==10.15.1.29"
+    DEFAULT_VAE_ACCEL_MODE = "compiled_graph"  # type: ignore[assignment]
+    FALLBACK_NVENC_PRESET = "p6"
+    StatefulTrtVaeDecoder = None  # type: ignore[assignment,misc]
+    VaeSiliconAccelerator = None  # type: ignore[assignment,misc]
+    make_comfy_causal_slice = None  # type: ignore[assignment]
+    Lane2Result = Any  # type: ignore[assignment,misc]
+    Lane3EncodeReport = Any  # type: ignore[assignment,misc]
+    NvCodecProbeResult = Any  # type: ignore[assignment,misc]
+    ThreeLaneZeroIdlePipeline = None  # type: ignore[assignment,misc]
+    commit_lane3_segment = None  # type: ignore[assignment]
+    encode_p010_batches_lane3 = None  # type: ignore[assignment]
+    probe_nvcodec_zero_copy = None  # type: ignore[assignment]
+    stage_segment_to_tmp = None  # type: ignore[assignment]
+
+    def normalize_vae_accel_mode(raw: str | None = None) -> Any:
+        cleaned = str(raw or DEFAULT_VAE_ACCEL_MODE).strip().lower()
+        return cleaned if cleaned in ("compiled_graph", "compiled", "eager") else DEFAULT_VAE_ACCEL_MODE
+
+    def normalize_vae_decoder_backend(raw: str | None = None) -> Any:
+        cleaned = str(raw or DEFAULT_VAE_DECODER_BACKEND).strip().lower()
+        return cleaned if cleaned in ("compiled_graph", "tensorrt_fp16") else DEFAULT_VAE_DECODER_BACKEND
+
+    def validate_tensorrt_version_policy(spec_or_version: str | None) -> str:
+        raw = str(spec_or_version or "").strip()
+        low = raw.lower()
+        if "tensorrt-rtx" in low or "tensorrt_rtx" in low or "10.16.1.11" in low or "10.15.1.29" not in low:
+            raise ValueError(f"PROHIBIDO (ADR-10 Fase B): usar estrictamente {PINNED_TENSORRT_SPEC}.")
+        return "10.15.1.29"
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -237,6 +272,13 @@ SPAN_DEFAULT_REPO_ID = "oylo-io/2xSPAN_ch48_clean"
 SPAN_DEFAULT_FILENAME = "2xSPAN_ch48_clean.safetensors"
 SPAN_DEFAULT_LICENSE = "Apache-2.0"
 SPAN_DEFAULT_REVISION = "97799fd2fcf111e4c157ef6cc9d35215b691eada"
+SPAN_DEFAULT_SHA256 = "f6e2ab451dd03d008c09d921d16af8722597277c2311e341a9362a21e35a8c4a"
+SEEDVR2_DEFAULT_REPO = "Comfy-Org/SeedVR2"
+SEEDVR2_DEFAULT_REVISION = "a31b4bb015e3c4c5e0f518cfbe071c808e3929ce"
+SEEDVR2_DEFAULT_SHA256 = {
+    "seedvr2_3b_mxfp8.safetensors": "768623e3bfb1752b4d0668782751b5fead58b1bcb153f0b5e03a423095630297",
+    "seedvr2_ema_vae_fp16.safetensors": "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1",
+}
 
 VIDEO_DEPTH_CODE_SHA = "4f5ae23172ba60fd7bc11ef671cca678842c7072"
 BIREFNET_CODE_SHA = "99c33412e3f58e1f33187abdc8c435c645243690"
@@ -249,6 +291,8 @@ DEPTH3D_DEFAULT_MODELS: tuple[dict[str, str], ...] = (
         "filename": "video_depth_anything_vits.pth",
         "local_filename": "video_depth_anything_vits.pth",
         "license": "Apache-2.0",
+        "revision": "256875362cff76724b920335dfb4b29dd611f66e",
+        "sha256": "13379300b739e659f076a59d52e9801bd8d38c541a7e71f73bbca4dcfb013609",
     },
     {
         "key": "birefnet_lite_matting",
@@ -257,6 +301,7 @@ DEPTH3D_DEFAULT_MODELS: tuple[dict[str, str], ...] = (
         "local_filename": "birefnet_lite_matting.safetensors",
         "license": "MIT",
         "revision": BIREFNET_CODE_SHA,
+        "sha256": "ce8bcfc045e336322c0424a5863dcfb7e9ce8fed0a5fd4d1b2b20adf12d97243",
     },
     {
         "key": "yunet_mit",
@@ -264,6 +309,8 @@ DEPTH3D_DEFAULT_MODELS: tuple[dict[str, str], ...] = (
         "filename": "face_detection_yunet_2023mar.onnx",
         "local_filename": "face_detection_yunet_2023mar.onnx",
         "license": "MIT",
+        "revision": "3cc26e7f1014a5ee5d74a42acee58bafc9d0a310",
+        "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
     },
 )
 
@@ -3416,8 +3463,319 @@ blackwell_image = gpu_image
 
 
 # ---------------------------------------------------------------------------
-# Stage 0: Model Weight Synchronization (CPU Worker)
+# Stage 0: Model Weight Synchronization (CPU Worker, Zero torch, Strict Timeouts)
 # ---------------------------------------------------------------------------
+
+STAGE0_TIMEOUT_S: int = 300
+STAGE0_CONNECT_TIMEOUT_S: int = 15
+STAGE0_READ_TIMEOUT_S: int = 60
+
+
+def _validate_rife_version_policy_cpu(model_path_or_version: str | Path | None) -> None:
+    """Pure-Python ADR-02 RIFE v4.26 heavy guard (zero torch import for ``cpu_image``)."""
+    if not model_path_or_version:
+        return
+    lower = str(model_path_or_version).lower()
+    if "4.26" in lower or "v426" in lower or "heavy" in lower:
+        raise ValueError(
+            f"PROHIBIDO (ADR-02): variante RIFE rechazada ({model_path_or_version!r}). "
+            "Usar exclusivamente Practical-RIFE v4.25."
+        )
+
+
+def _parse_stage0_json_arg(raw: Any, *, field_name: str, expected_type: type) -> Any:
+    """Parse CLI JSON string OR direct Python list/dict for Stage 0 overrides."""
+    if raw is None:
+        return None
+    if isinstance(raw, expected_type):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        parsed = json.loads(text)
+        if not isinstance(parsed, expected_type):
+            raise ValueError(f"{field_name} debe ser JSON de tipo {expected_type.__name__}.")
+        return parsed
+    if expected_type is list and isinstance(raw, Sequence):
+        return list(raw)
+    raise ValueError(f"{field_name} invalido: se esperaba {expected_type.__name__} o JSON.")
+
+
+@dataclass(frozen=True)
+class _Stage0Weight:
+    label: str
+    repo: str
+    filename: str
+    dest: Path
+    revision: str | None = None
+    sha256: str | None = None
+    license_id: str | None = None
+
+    @property
+    def source(self) -> list[str | None]:
+        return [self.repo, self.revision, self.filename]
+
+
+def _stage0_local_filename(name: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name) or name.lower().endswith((".verified", ".")):
+        raise ValueError(f"Nombre local de peso invalido: {name!r}.")
+    return name
+
+
+def _stage0_weight_sha256(path: Path) -> str:
+    with path.open("rb") as fin:
+        return hashlib.file_digest(fin, "sha256").hexdigest()
+
+
+def _write_verified_marker(weight: _Stage0Weight, sha256: str) -> None:
+    st = weight.dest.stat()
+    payload = {
+        "size_bytes": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256, "source": weight.source,
+    }
+    marker = weight.dest.with_name(weight.dest.name + ".verified")
+    atomic_write_bytes(marker, json.dumps(payload).encode("utf-8"))
+
+
+def _stage0_cache_status(weight: _Stage0Weight) -> Literal["missing", "verified", "adopted"]:
+    """Skip unchanged artifacts, and verify older copies against the pinned digest once."""
+    dest = weight.dest
+    if not dest.is_file() or dest.stat().st_size <= 0:
+        return "missing"
+    st = dest.stat()
+    marker = dest.with_name(dest.name + ".verified")
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        meta = json.loads(marker.read_text(encoding="utf-8"))
+        if (
+            meta.get("source") == weight.source
+            and meta.get("size_bytes") == st.st_size
+            and meta.get("mtime_ns") == st.st_mtime_ns
+            and isinstance(meta.get("sha256"), str)
+            and (weight.sha256 is None or meta["sha256"] == weight.sha256)
+        ):
+            return "verified"
+    if weight.sha256 is not None and _stage0_weight_sha256(dest) == weight.sha256:
+        _write_verified_marker(weight, weight.sha256)
+        return "adopted"
+    return "missing"
+
+
+_STAGE0_HF_WORKER = """
+import json
+import os
+import shutil
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+request = json.load(sys.stdin)
+operation = request["operation"]
+quote = urllib.parse.quote
+repo = quote(request["repo_id"], safe="/")
+revision = request.get("revision")
+if operation == "metadata":
+    url = "https://huggingface.co/api/models/" + repo
+    if revision is not None:
+        url += "/revision/" + quote(revision, safe="")
+else:
+    url = (
+        "https://huggingface.co/" + repo + "/resolve/" + quote(revision, safe="")
+        + "/" + quote(request["filename"], safe="/")
+    )
+
+headers = urllib.request.Request(url)
+token = os.environ.get("HF_TOKEN")
+if not token and os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") not in ("1", "true", "TRUE"):
+    default_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "huggingface"
+    hf_home = Path(os.environ.get("HF_HOME") or default_home)
+    token_path = Path(os.environ.get("HF_TOKEN_PATH") or hf_home / "token")
+    if token_path.is_file():
+        token = token_path.read_text(encoding="utf-8").strip()
+if token:
+    # Do not forward the HF bearer token to a redirected CDN URL.
+    headers.add_unredirected_header("Authorization", "Bearer " + token)
+
+try:
+    with urllib.request.urlopen(headers, timeout=request["io_timeout_s"]) as response:
+        if operation == "metadata":
+            info = json.load(response)
+            result = {"revision": info["sha"], "license": (info.get("cardData") or {}).get("license")}
+        else:
+            path = Path(request["local_dir"]) / "weight.part"
+            with path.open("wb") as stream:
+                shutil.copyfileobj(response, stream, length=1024 * 1024)
+            expected = response.headers.get("Content-Length")
+            if expected is not None and path.stat().st_size != int(expected):
+                raise OSError("Incomplete transfer")
+            result = {"path": str(path)}
+except Exception as exc:
+    result = {"error": type(exc).__name__, "http_status": getattr(exc, "code", None)}
+print(json.dumps(result))
+"""
+
+
+def _run_stage0_hf(operation: str, *, timeout_s: float, **request: Any) -> dict[str, Any]:
+    """Bound socket inactivity and total wall time, including redirects and transfers."""
+    request["io_timeout_s"] = STAGE0_CONNECT_TIMEOUT_S if operation == "metadata" else STAGE0_READ_TIMEOUT_S
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _STAGE0_HF_WORKER],
+            input=json.dumps({"operation": operation, **request}),
+            timeout=timeout_s,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Hugging Face {operation} excedio el limite de {timeout_s:.1f}s.") from None
+    except subprocess.CalledProcessError:
+        raise RuntimeError(f"El proceso de Hugging Face fallo durante {operation}.") from None
+    result = json.loads(proc.stdout)
+    if "error" in result:
+        status = result.get("http_status")
+        detail = f" HTTP {status}" if status is not None else ""
+        raise RuntimeError(f"Hugging Face {operation} fallo ({result['error']}{detail}).")
+    return result
+
+
+def _sync_weights_impl(
+    *,
+    hf_repo_id: str,
+    span_repo_id: str,
+    span_filename: str,
+    span_license: str,
+    sync_span: bool,
+    sync_depth3d: bool,
+    depth3d_models: Any,
+    sync_rife: bool,
+    rife_model: Any,
+) -> dict[str, Any]:
+    """Verify every configured source before publishing any downloaded artifact."""
+    started = time.monotonic()
+    deadline = started + STAGE0_TIMEOUT_S
+    lock = load_versions_lock()
+    root = Path(CACHE_MOUNT) / "models"
+    default_seed = hf_repo_id == SEEDVR2_DEFAULT_REPO
+    subdirs = {"dit": "diffusion_models", "vae": "vae"}
+    weights = []
+    for key, meta in lock.models.items():
+        filename = _stage0_local_filename(str(meta["filename"]))
+        subdir = subdirs.get(key, key)
+        weights.append(_Stage0Weight(
+            key, hf_repo_id, f"{subdir}/{filename}" if default_seed else filename, root / subdir / filename,
+            revision=SEEDVR2_DEFAULT_REVISION if default_seed else None,
+            sha256=SEEDVR2_DEFAULT_SHA256.get(filename) if default_seed else None,
+            license_id="apache-2.0" if default_seed else None,
+        ))
+
+    if sync_span:
+        name = _stage0_local_filename(span_filename)
+        if not name.endswith(".safetensors"):
+            raise ValueError("Expected a SPAN .safetensors filename.")
+        default_span = span_repo_id == SPAN_DEFAULT_REPO_ID
+        weights.append(_Stage0Weight(
+            "span_2x", span_repo_id, name, root / "finishing" / "detail" / name,
+            revision=SPAN_DEFAULT_REVISION if default_span else None,
+            sha256=SPAN_DEFAULT_SHA256 if default_span and name == SPAN_DEFAULT_FILENAME else None,
+            license_id=span_license,
+        ))
+
+    def add_spec(spec: dict[str, str], label: str, directory: Path) -> None:
+        name = spec["filename"]
+        dest = directory / _stage0_local_filename(spec.get("local_filename") or posixpath.basename(name))
+        weights.append(_Stage0Weight(
+            label, spec["repo_id"], name, dest, spec.get("revision"), spec.get("sha256"), spec.get("license"),
+        ))
+
+    if sync_depth3d:
+        parsed = _parse_stage0_json_arg(depth3d_models, field_name="depth3d_models", expected_type=list)
+        for spec in DEPTH3D_DEFAULT_MODELS if parsed is None else parsed:
+            if not isinstance(spec, dict):
+                raise ValueError("Cada modelo depth3d debe ser un objeto JSON.")
+            key = spec.get("key") or posixpath.basename(spec["filename"])
+            add_spec(spec, f"depth3d:{key}", root / "finishing" / "depth3d")
+
+    if sync_rife:
+        parsed = _parse_stage0_json_arg(rife_model, field_name="rife_model", expected_type=dict)
+        spec = RIFE_V425_DEFAULT_MODEL if parsed is None else parsed
+        for field in ("version", "filename", "local_filename", "repo_id"):
+            _validate_rife_version_policy_cpu(spec.get(field))
+        add_spec(spec, "vfi:rife_v4_25", root / "vfi" / "rife_v4_25")
+
+    dests: set[str] = set()
+    for weight in weights:
+        validate_model_license_policy(weight.repo, license_id=weight.license_id, url=weight.filename)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", weight.repo):
+            raise ValueError(f"Repositorio Hugging Face invalido: {weight.repo!r}.")
+        if any(part in {"", ".", ".."} for part in weight.filename.split("/")) or "\\" in weight.filename:
+            raise ValueError(f"Ruta remota de peso invalida: {weight.filename!r}.")
+        if weight.sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", weight.sha256):
+            raise ValueError(f"SHA-256 invalido para {weight.label}.")
+        cache_key = str(weight.dest).casefold()
+        if cache_key in dests:
+            raise ValueError(f"Destino Stage 0 duplicado: {weight.dest}.")
+        dests.add(cache_key)
+
+    def remaining_time() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise RuntimeError("Stage 0 excedio el tiempo maximo de sincronizacion.")
+        return seconds
+
+    synced: dict[str, str] = {}
+    skipped: list[str] = []
+    downloaded: list[str] = []
+    revisions: dict[tuple[str, str | None], str] = {}
+    for weight in weights:
+        cache_status = _stage0_cache_status(weight)
+        if cache_status != "missing":
+            if cache_status == "adopted" and not modal.is_local():
+                cache_vol.commit()
+            print(f"[STAGE-0] [SKIP] {weight.label} verificado en {weight.dest}", flush=True)
+            skipped.append(weight.label)
+        else:
+            repo_key = (weight.repo, weight.revision)
+            if repo_key not in revisions:
+                info = _run_stage0_hf(
+                    "metadata", timeout_s=min(remaining_time(), STAGE0_CONNECT_TIMEOUT_S),
+                    repo_id=weight.repo, revision=weight.revision,
+                )
+                validate_model_license_policy(weight.repo, license_id=info["license"])
+                license_id = info["license"] or weight.license_id
+                if not license_id or license_id.lower() not in {"mit", "apache-2.0"}:
+                    raise ValueError(f"Licencia MIT o Apache-2.0 sin confirmar para {weight.repo}.")
+                revision = info["revision"]
+                if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+                    raise RuntimeError(f"Hugging Face no devolvio una revision valida para {weight.repo}.")
+                revisions[repo_key] = revision
+            print(f"[STAGE-0] [DOWNLOAD-START] {weight.label} desde {weight.repo}/{weight.filename}", flush=True)
+            with tempfile.TemporaryDirectory(prefix="crs_stage0_") as scratch:
+                result = _run_stage0_hf(
+                    "download", timeout_s=remaining_time(),
+                    repo_id=weight.repo, filename=weight.filename, revision=revisions[repo_key],
+                    local_dir=scratch,
+                )
+                path = Path(result["path"])
+                digest = _stage0_weight_sha256(path)
+                if weight.sha256 is not None and digest != weight.sha256:
+                    raise RuntimeError(f"SHA-256 invalido para {weight.label}.")
+                atomic_commit_file(path, weight.dest)
+                _write_verified_marker(weight, digest)
+            if not modal.is_local():
+                cache_vol.commit()
+            downloaded.append(weight.label)
+            print(f"[STAGE-0] [DOWNLOAD-OK] {weight.label}", flush=True)
+        synced[weight.label] = str(weight.dest)
+
+    elapsed = round(time.monotonic() - started, 2)
+    print(f"[STAGE-0] [DONE] Descargados={len(downloaded)}, omitidos={len(skipped)} ({elapsed}s).", flush=True)
+    return {
+        "status": "ok", "comfyui_sha": lock.comfyui.commit_sha, "weights": synced,
+        "downloaded": downloaded, "skipped": skipped, "elapsed_s": elapsed,
+    }
 
 
 @app.function(
@@ -3425,164 +3783,39 @@ blackwell_image = gpu_image
     cpu=2.0,
     memory=4096,
     scaledown_window=5,
-    timeout=900,
+    timeout=STAGE0_TIMEOUT_S,
+    retries=0,
+    max_containers=1,
     volumes={CACHE_MOUNT: cache_vol},
 )
 def stage0_sync_weights(
-    hf_repo_id: str = "Comfy-Org/SeedVR2",
-    *,
+    hf_repo_id: str = SEEDVR2_DEFAULT_REPO,
     span_repo_id: str = SPAN_DEFAULT_REPO_ID,
     span_filename: str = SPAN_DEFAULT_FILENAME,
     span_license: str = SPAN_DEFAULT_LICENSE,
     sync_span: bool = True,
     sync_depth3d: bool = True,
-    depth3d_models: Sequence[dict[str, str]] | None = None,
+    depth3d_models: str | None = None,
     sync_rife: bool = True,
-    rife_model: dict[str, str] | None = None,
+    rife_model: str | None = None,
 ) -> dict[str, Any]:
-    """Verify or download locked SeedVR2, Apache-2.0 SPAN 2x, Level 2 3D, and MIT RIFE v4.25 weights."""
-    from huggingface_hub import hf_hub_download, model_info  # type: ignore[import-untyped]
+    """Verify or download locked SeedVR2, SPAN 2x, Level 2 3D, and MIT RIFE v4.25 weights.
 
-    from core.color_and_vfi.vfi_rife import validate_rife_version_policy
-
-    def checked_revision(repo: str, revision: str | None = None) -> str | None:
-        info = model_info(repo, revision=revision)
-        license_id = info.card_data.get("license") if info.card_data else None
-        validate_model_license_policy(repo, license_id=license_id)
-        return info.sha
-
-    # 1. Hard pre-download legal & version gate for ALL configured repositories (before any network call)
-    validate_model_license_policy(hf_repo_id)
-    selected_depth3d = list(depth3d_models) if depth3d_models is not None else list(DEPTH3D_DEFAULT_MODELS)
-    if sync_depth3d:
-        for spec in selected_depth3d:
-            validate_model_license_policy(
-                str(spec.get("repo_id", "")),
-                license_id=spec.get("license"),
-                url=spec.get("filename"),
-            )
-
-    selected_rife = dict(rife_model) if rife_model is not None else dict(RIFE_V425_DEFAULT_MODEL)
-    if sync_rife:
-        validate_model_license_policy(
-            str(selected_rife.get("repo_id", "")),
-            license_id=selected_rife.get("license"),
-            url=selected_rife.get("filename"),
-        )
-        for field_val in (
-            selected_rife.get("version"),
-            selected_rife.get("filename"),
-            selected_rife.get("local_filename"),
-            selected_rife.get("repo_id"),
-        ):
-            validate_rife_version_policy(field_val)
-
-    span_revision = None
-    if sync_span:
-        validate_model_license_policy(span_repo_id, license_id=span_license, url=span_filename)
-        if Path(span_filename).name != span_filename or not span_filename.endswith(".safetensors"):
-            raise ValueError("Expected a SPAN .safetensors filename.")
-        span_revision = checked_revision(
-            span_repo_id, SPAN_DEFAULT_REVISION if span_repo_id == SPAN_DEFAULT_REPO_ID else None
-        )
-
-    lock = load_versions_lock()
-    synced: dict[str, str] = {}
-    target_subdirs = {"dit": "diffusion_models", "vae": "vae"}
-    seed_revision = None
-
-    for key, meta in lock.models.items():
-        filename = str(meta["filename"])
-        subdir = target_subdirs.get(key, key)
-        dest = Path(CACHE_MOUNT) / "models" / subdir / filename
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.is_file() or dest.stat().st_size == 0:
-            seed_revision = seed_revision or checked_revision(hf_repo_id)
-            tmp_download = Path(
-                hf_hub_download(
-                    repo_id=hf_repo_id,
-                    filename=f"{subdir}/{filename}" if hf_repo_id == "Comfy-Org/SeedVR2" else filename,
-                    local_dir="/tmp/hf_seedvr2",
-                    revision=seed_revision,
-                )
-            )
-            atomic_commit_file(tmp_download, dest)
-        synced[key] = str(dest)
-
-    if sync_span:
-        span_dest = Path(CACHE_MOUNT) / "models" / "finishing" / "detail" / span_filename
-        span_dest.parent.mkdir(parents=True, exist_ok=True)
-        if not span_dest.is_file() or span_dest.stat().st_size == 0:
-            tmp_span = Path(
-                hf_hub_download(
-                    repo_id=span_repo_id,
-                    filename=span_filename,
-                    local_dir="/tmp/hf_span2x",
-                    revision=span_revision,
-                )
-            )
-            atomic_commit_file(tmp_span, span_dest)
-        synced["span_2x"] = str(span_dest)
-
-    if sync_depth3d:
-        depth3d_root = Path(CACHE_MOUNT) / "models" / "finishing" / "depth3d"
-        depth3d_root.mkdir(parents=True, exist_ok=True)
-        for spec in selected_depth3d:
-            key = str(spec.get("key") or Path(str(spec["filename"])).stem)
-            repo = str(spec["repo_id"])
-            remote_name = str(spec["filename"])
-            local_name = str(spec.get("local_filename") or Path(remote_name).name)
-            dest = depth3d_root / local_name
-            if not dest.is_file() or dest.stat().st_size == 0:
-                rev = checked_revision(repo, spec.get("revision"))
-                tmp_file = Path(
-                    hf_hub_download(
-                        repo_id=repo,
-                        filename=remote_name,
-                        local_dir=f"/tmp/hf_depth3d/{key}",
-                        revision=rev,
-                    )
-                )
-                atomic_commit_file(tmp_file, dest)
-            synced[f"depth3d:{key}"] = str(dest)
-
-    if sync_rife:
-        rife_dir = Path(CACHE_MOUNT) / "models" / "vfi" / "rife_v4_25"
-        rife_dir.mkdir(parents=True, exist_ok=True)
-        rife_repo = str(selected_rife["repo_id"])
-        rife_remote = str(selected_rife["filename"])
-        rife_local = str(selected_rife.get("local_filename") or Path(rife_remote).name)
-        rife_dest = rife_dir / rife_local
-        rife_hash = selected_rife.get("sha256")
-        def valid_rife_file(path: Path) -> bool:
-            if not path.is_file() or path.stat().st_size == 0:
-                return False
-            if rife_hash is None:
-                return True
-            with path.open("rb") as fin:
-                return hashlib.file_digest(fin, "sha256").hexdigest() == rife_hash
-
-        if not valid_rife_file(rife_dest):
-            rife_rev = checked_revision(rife_repo, selected_rife.get("revision"))
-            tmp_rife = Path(
-                hf_hub_download(
-                    repo_id=rife_repo,
-                    filename=rife_remote,
-                    local_dir="/tmp/hf_rife_v425",
-                    revision=rife_rev,
-                )
-            )
-            if not valid_rife_file(tmp_rife):
-                raise RuntimeError("SHA-256 invalido para el checkpoint RIFE v4.25.")
-            atomic_commit_file(tmp_rife, rife_dest)
-        synced["vfi:rife_v4_25"] = str(rife_dest)
-
-    cache_vol.commit()
-    return {
-        "status": "ok",
-        "comfyui_sha": lock.comfyui.commit_sha,
-        "weights": synced,
-    }
+    CLI-compatible signature (``modal run core/vsr_cloud/modal_app.py::stage0_sync_weights``):
+    pass optional ``depth3d_models`` / ``rife_model`` overrides as JSON strings (or Python objects
+    when invoked programmatically).
+    """
+    return _sync_weights_impl(
+        hf_repo_id=hf_repo_id,
+        span_repo_id=span_repo_id,
+        span_filename=span_filename,
+        span_license=span_license,
+        sync_span=sync_span,
+        sync_depth3d=sync_depth3d,
+        depth3d_models=depth3d_models,
+        sync_rife=sync_rife,
+        rife_model=rife_model,
+    )
 
 
 # ---------------------------------------------------------------------------

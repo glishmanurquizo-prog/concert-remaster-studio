@@ -25,11 +25,12 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    import torch
 
 VsrRoutingMode = Literal["fixed_2_5x", "adaptive_2x_2_5x", "fixed_2_0x"]
 ScaleTier = Literal["2.5x", "2.0x"]
@@ -553,7 +554,6 @@ def classify_video_routing(
 # ---------------------------------------------------------------------------
 
 
-@torch.no_grad()
 def upscale_2x_to_canvas_masked(
     frames_thwc: torch.Tensor,
     *,
@@ -566,89 +566,93 @@ def upscale_2x_to_canvas_masked(
 ) -> tuple[torch.Tensor, str]:
     """Upscale ``2.0x`` restored frames (``1440x960``) to exact uniform ``1800x1200`` canvas.
 
-    - Strictly ``@torch.no_grad()`` and rejects ``BF16`` (FP16/FP32 only).
+    - Strictly ``torch.no_grad()`` and rejects ``BF16`` (FP16/FP32 only).
     - Uses ``2xSPAN_ch48_clean`` (if weights exist and ``use_span_if_available`` is True) or
       masked Guided LCE+CAS detail refinement gated by a dark-smoke protection mask so dark
       concert haze is never sharpened into noise while real edges stay crisp.
     - Returns ``(upscaled_thwc, finisher_backend_name)`` with exact shape
       ``(T, target_h, target_w, 3)`` matching input dtype (FP16 or FP32).
     """
-    if frames_thwc.dtype == torch.bfloat16:
-        raise ValueError("Prohibido ADR-10: upscale_2x_to_canvas_masked no admite BF16.")
-    if frames_thwc.ndim != 4 or frames_thwc.shape[-1] != 3:
-        raise ValueError(f"Expected (T, H, W, 3) tensor, got {tuple(frames_thwc.shape)}.")
+    import torch
+    import torch.nn.functional as F
 
-    orig_dtype = frames_thwc.dtype
-    orig_device = frames_thwc.device
-    t_total, src_h, src_w, _ = frames_thwc.shape
-    if src_h == target_h and src_w == target_w:
-        return frames_thwc, "native_passthrough"
+    with torch.no_grad():
+        if frames_thwc.dtype == torch.bfloat16:
+            raise ValueError("Prohibido ADR-10: upscale_2x_to_canvas_masked no admite BF16.")
+        if frames_thwc.ndim != 4 or frames_thwc.shape[-1] != 3:
+            raise ValueError(f"Expected (T, H, W, 3) tensor, got {tuple(frames_thwc.shape)}.")
 
-    # Attempt real 2xSPAN_ch48_clean refiner if weights are available on disk
-    span_refiner = None
-    backend_name = "masked_guided_lce_cas"
-    if use_span_if_available:
-        try:
-            from core.color_and_vfi.smart_cinema import (
-                DEFAULT_SPAN_WEIGHTS_PATH,
-                Span2xDetailRefiner,
-            )
+        orig_dtype = frames_thwc.dtype
+        orig_device = frames_thwc.device
+        t_total, src_h, src_w, _ = frames_thwc.shape
+        if src_h == target_h and src_w == target_w:
+            return frames_thwc, "native_passthrough"
 
-            w_path = span_weights_path or DEFAULT_SPAN_WEIGHTS_PATH
-            if w_path.is_file():
-                span_refiner = Span2xDetailRefiner(weights_path=w_path)
-                if getattr(span_refiner, "available", False):
-                    backend_name = "masked_span2x_ch48"
-                else:
-                    span_refiner = None
-        except Exception:
-            span_refiner = None
-
-    compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    out = torch.empty((t_total, target_h, target_w, 3), dtype=orig_dtype, device=orig_device)
-
-    for start in range(0, t_total, max(1, int(batch_frames))):
-        end = min(start + max(1, int(batch_frames)), t_total)
-        chunk_bchw = (
-            frames_thwc[start:end]
-            .to(device=compute_device, dtype=torch.float32)
-            .permute(0, 3, 1, 2)
-            .contiguous()
-        )
-        # Base antialiased bicubic upscale from 1440x960 -> 1800x1200 (1.25x)
-        upscaled = F.interpolate(
-            chunk_bchw,
-            size=(target_h, target_w),
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        ).clamp_(0.0, 1.0)
-
-        # Dual dark-smoke protection mask: suppress micro-sharpening in dark smooth haze (Y < 0.14)
-        luma = (
-            0.2126 * upscaled[:, 0:1]
-            + 0.7152 * upscaled[:, 1:2]
-            + 0.0722 * upscaled[:, 2:3]
-        )
-        luma_gate = ((luma - 0.10) / 0.16).clamp(0.0, 1.0)
-        luma_gate = luma_gate * luma_gate * (3.0 - 2.0 * luma_gate)
-
-        # Local detail / edge energy mask via 3x3 average residual
-        blur_3 = F.avg_pool2d(upscaled, kernel_size=3, stride=1, padding=1)
-        hp = upscaled - blur_3
-        edge_mag = hp.abs().mean(dim=1, keepdim=True)
-        edge_gate = ((edge_mag - 0.004) / 0.024).clamp(0.0, 1.0)
-        detail_mask = luma_gate * edge_gate
-
-        if span_refiner is not None and hasattr(span_refiner, "refine_highpass"):
+        # Attempt real 2xSPAN_ch48_clean refiner if weights are available on disk
+        span_refiner = None
+        backend_name = "masked_guided_lce_cas"
+        if use_span_if_available:
             try:
-                refined = span_refiner.refine_highpass(upscaled, detail_mask=detail_mask)
+                from core.color_and_vfi.smart_cinema import (
+                    DEFAULT_SPAN_WEIGHTS_PATH,
+                    Span2xDetailRefiner,
+                )
+
+                w_path = span_weights_path or DEFAULT_SPAN_WEIGHTS_PATH
+                if w_path.is_file():
+                    span_refiner = Span2xDetailRefiner(weights_path=w_path)
+                    if getattr(span_refiner, "available", False):
+                        backend_name = "masked_span2x_ch48"
+                    else:
+                        span_refiner = None
             except Exception:
+                span_refiner = None
+
+        compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        out = torch.empty((t_total, target_h, target_w, 3), dtype=orig_dtype, device=orig_device)
+
+        for start in range(0, t_total, max(1, int(batch_frames))):
+            end = min(start + max(1, int(batch_frames)), t_total)
+            chunk_bchw = (
+                frames_thwc[start:end]
+                .to(device=compute_device, dtype=torch.float32)
+                .permute(0, 3, 1, 2)
+                .contiguous()
+            )
+            # Base antialiased bicubic upscale from 1440x960 -> 1800x1200 (1.25x)
+            upscaled = F.interpolate(
+                chunk_bchw,
+                size=(target_h, target_w),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            ).clamp_(0.0, 1.0)
+
+            # Dual dark-smoke protection mask: suppress micro-sharpening in dark smooth haze (Y < 0.14)
+            luma = (
+                0.2126 * upscaled[:, 0:1]
+                + 0.7152 * upscaled[:, 1:2]
+                + 0.0722 * upscaled[:, 2:3]
+            )
+            luma_gate = ((luma - 0.10) / 0.16).clamp(0.0, 1.0)
+            luma_gate = luma_gate * luma_gate * (3.0 - 2.0 * luma_gate)
+
+            # Local detail / edge energy mask via 3x3 average residual
+            blur_3 = F.avg_pool2d(upscaled, kernel_size=3, stride=1, padding=1)
+            hp = upscaled - blur_3
+            edge_mag = hp.abs().mean(dim=1, keepdim=True)
+            edge_gate = ((edge_mag - 0.004) / 0.024).clamp(0.0, 1.0)
+            detail_mask = luma_gate * edge_gate
+
+            if span_refiner is not None and hasattr(span_refiner, "refine_highpass"):
+                try:
+                    refined = span_refiner.refine_highpass(upscaled, detail_mask=detail_mask)
+                except Exception:
+                    refined = (upscaled + float(cas_strength) * hp * detail_mask).clamp(0.0, 1.0)
+            else:
+                # Guided LCE + CAS high-pass detail recovery strictly within non-smoke edges
                 refined = (upscaled + float(cas_strength) * hp * detail_mask).clamp(0.0, 1.0)
-        else:
-            # Guided LCE + CAS high-pass detail recovery strictly within non-smoke edges
-            refined = (upscaled + float(cas_strength) * hp * detail_mask).clamp(0.0, 1.0)
 
-        out[start:end] = refined.permute(0, 2, 3, 1).to(device=orig_device, dtype=orig_dtype)
+            out[start:end] = refined.permute(0, 2, 3, 1).to(device=orig_device, dtype=orig_dtype)
 
-    return out, backend_name
+        return out, backend_name

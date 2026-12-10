@@ -1400,3 +1400,147 @@ def test_adr10_ast_and_build_safety_audit_across_vsr_cloud_modules() -> None:
                     )
     assert decorated_count >= 5
 
+
+def test_stage0_sync_weights_cli_signature_and_safe_modal_limits() -> None:
+    """stage0_sync_weights must use CLI-parseable primitive annotations, timeout=300, retries=0."""
+    import ast
+
+    tree = ast.parse(inspect.getsource(modal_app))
+    stage0_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "stage0_sync_weights"
+    )
+    allowed_ann = {"str", "bool", "int", "float", "str | None"}
+    all_args = list(stage0_node.args.args) + list(stage0_node.args.kwonlyargs)
+    assert len(all_args) >= 7
+    for arg in all_args:
+        assert arg.annotation is not None, f"Falta anotacion en {arg.arg}"
+        ann = ast.unparse(arg.annotation)
+        assert "Sequence" not in ann and "dict" not in ann, (
+            f"Anotacion no parseable por Modal CLI en '{arg.arg}': {ann}"
+        )
+        assert ann in allowed_ann, f"Anotacion inesperada en stage0_sync_weights.{arg.arg}: {ann}"
+
+    # Verify decorator enforces timeout=300, retries=0, scaledown_window=5
+    dec = stage0_node.decorator_list[0]
+    assert isinstance(dec, ast.Call)
+    kw = {k.arg: k.value for k in dec.keywords if k.arg}
+    assert isinstance(kw["timeout"], ast.Name) and kw["timeout"].id == "STAGE0_TIMEOUT_S"
+    assert modal_app.STAGE0_TIMEOUT_S == 300
+    assert isinstance(kw["retries"], ast.Constant) and kw["retries"].value == 0
+    assert isinstance(kw["scaledown_window"], ast.Constant) and kw["scaledown_window"].value == 5
+
+
+def test_modal_app_imports_cleanly_without_torch_for_cpu_image() -> None:
+    """Regression guard: cpu_image has no torch; importing modal_app without torch must succeed."""
+    import sys
+
+    code = (
+        "import sys; sys.modules['torch'] = None; "
+        "import core.vsr_cloud.modal_app as m; "
+        "assert m.STAGE0_CONNECT_TIMEOUT_S <= 15; "
+        "assert m.STAGE0_READ_TIMEOUT_S <= 60; "
+        "print('NO_TORCH_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"modal_app fallo sin torch (cpu_image): {proc.stderr}"
+    assert "NO_TORCH_OK" in proc.stdout
+
+
+def test_stage0_sync_weights_explicit_timeouts_and_instant_cache_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stage0_sync_weights applies strict HF timeouts and skips already-verified /cache weights with 0 network."""
+    import hashlib
+    import json
+
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    monkeypatch.setattr(modal_app, "CACHE_MOUNT", str(cache_root))
+    commits: list[str] = []
+    monkeypatch.setattr(modal_app, "cache_vol", SimpleNamespace(commit=lambda: commits.append("commit")))
+
+    def payload(filename: str) -> bytes:
+        return b"WEIGHT_BYTES_" + Path(filename).name.encode("utf-8")
+
+    monkeypatch.setattr(modal_app, "SEEDVR2_DEFAULT_SHA256", {
+        name: hashlib.sha256(payload(name)).hexdigest() for name in modal_app.SEEDVR2_DEFAULT_SHA256
+    })
+    monkeypatch.setattr(modal_app, "SPAN_DEFAULT_SHA256", hashlib.sha256(payload(modal_app.SPAN_DEFAULT_FILENAME)).hexdigest())
+    calls: list[tuple[dict, float]] = []
+
+    def fake_run(cmd: list[str], *, input: str, timeout: float, **kwargs: object) -> object:
+        assert cmd[-1] == modal_app._STAGE0_HF_WORKER
+        assert kwargs["check"] is True
+        req = json.loads(input)
+        calls.append((req, timeout))
+        if req["operation"] == "metadata":
+            assert req["io_timeout_s"] == 15 and timeout <= 15
+            result = {"revision": req["revision"] or "a" * 40, "license": "MIT"}
+        else:
+            assert req["io_timeout_s"] == 60 and 0 < timeout <= 300
+            path = Path(req["local_dir"]) / "weight.part"
+            path.write_bytes(payload(req["filename"]))
+            result = {"path": str(path)}
+        return SimpleNamespace(stdout=json.dumps(result))
+
+    monkeypatch.setattr(modal_app.subprocess, "run", fake_run)
+    rife_json = json.dumps({
+        **modal_app.RIFE_V425_DEFAULT_MODEL,
+        "sha256": hashlib.sha256(payload("flownet.pkl")).hexdigest(),
+    })
+    args = {"sync_depth3d": False, "rife_model": rife_json}
+
+    # .local() writes to the configured filesystem without making a Volume RPC.
+    cold = modal_app.stage0_sync_weights.local(**args)
+    assert cold["downloaded"] == ["dit", "vae", "span_2x", "vfi:rife_v4_25"]
+    assert [req["operation"] for req, _ in calls].count("metadata") == 3
+    assert [req["operation"] for req, _ in calls].count("download") == 4
+    assert commits == []
+    calls.clear()
+    with monkeypatch.context() as warm:
+        def forbid(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("La cache verificada no hace consultas ni recalcula SHA-256.")
+
+        warm.setattr(modal_app.subprocess, "run", forbid)
+        warm.setattr(hashlib, "file_digest", forbid)
+        result = modal_app.stage0_sync_weights.local(**args)
+    assert result["downloaded"] == []
+    assert len(result["skipped"]) == 4
+
+    # A legacy copy with the right digest is adopted without a network request.
+    span = Path(cold["weights"]["span_2x"])
+    span.with_name(span.name + ".verified").unlink()
+    assert modal_app.stage0_sync_weights.local(**args)["downloaded"] == []
+    assert calls == []
+
+    # Same-size corruption invalidates the marker and replaces only the bad weight.
+    span.write_bytes(b"X" * span.stat().st_size)
+    corrupted_mtime = span.stat().st_mtime_ns + 1_000_000_000
+    import os
+    os.utime(span, ns=(corrupted_mtime, corrupted_mtime))
+    monkeypatch.setattr(modal_app.modal, "is_local", lambda: False)
+    recovered = modal_app.stage0_sync_weights.local(**args)
+    assert recovered["downloaded"] == ["span_2x"]
+    assert span.read_bytes() == payload(span.name)
+    assert [req["operation"] for req, _ in calls] == ["metadata", "download"]
+    assert commits == ["commit"]
+
+
+def test_stage0_hf_timeout_aborts_instead_of_retrying(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[float] = []
+
+    def time_out(cmd: list[str], *, timeout: float, **_kwargs: object) -> None:
+        attempts.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(modal_app.subprocess, "run", time_out)
+    with pytest.raises(RuntimeError, match="excedio el limite"):
+        modal_app._run_stage0_hf("download", timeout_s=0.25)
+    assert attempts == [0.25]

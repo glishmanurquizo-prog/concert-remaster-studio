@@ -69,6 +69,18 @@ class RateCard(BaseModel):
     hot_seal_gpu_sec_per_video_min: float = Field(default=6.0, gt=0.0)
     vfi_rife_addon_usd_per_video_min: float = Field(default=0.030, ge=0.0)
 
+    # ADR-10 Phase C: Nebius AI Cloud (gpu-rtx6000-a) + Cloudflare R2 ($0.00 egress)
+    nebius_ondemand_usd_per_hour: float = Field(default=1.80, gt=0.0)
+    nebius_spot_capped_usd_per_hour: float = Field(default=1.35, gt=0.0, le=1.35)
+    nebius_boot_overhead_sec: float = Field(default=180.0, ge=0.0)
+    r2_egress_usd_per_gb: float = Field(default=0.0, ge=0.0)
+    nebius_recommended_min_songs: int = Field(default=10, ge=1)
+
+    def nebius_usd_per_sec(self, *, spot_capped: bool = False) -> float:
+        """Return Nebius all-in USD/second (On-Demand $1.80/h or Spot Capped <= $1.35/h)."""
+        hourly = self.nebius_spot_capped_usd_per_hour if spot_capped else self.nebius_ondemand_usd_per_hour
+        return hourly / 3600.0
+
     def gpu_rate(self, gpu_name: str) -> float:
         """Return USD/second for ``gpu_name`` or raise ``KeyError`` if unknown/banned."""
         if gpu_name == "A10G":

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -61,6 +61,49 @@ class IntelligenceLevelPolicy(StrEnum):
     ANALYTIC_V1 = "analytic_v1"
     NEURAL_3D_V2 = "neural_3d_v2"
     SPAN_ULTRA = "span_ultra"
+
+
+CloudProvider = Literal["modal", "nebius_ondemand", "nebius_spot_capped"]
+VALID_CLOUD_PROVIDERS: tuple[CloudProvider, ...] = (
+    "modal",
+    "nebius_ondemand",
+    "nebius_spot_capped",
+)
+DEFAULT_CLOUD_PROVIDER: CloudProvider = "modal"
+
+
+def normalize_cloud_provider(raw: str | None = None) -> CloudProvider:
+    """Resolve cloud provider identifier with safe default ``'modal'``."""
+    cleaned = str(raw or DEFAULT_CLOUD_PROVIDER).strip().lower()
+    if cleaned in VALID_CLOUD_PROVIDERS:
+        return cleaned  # type: ignore[return-value]
+    return DEFAULT_CLOUD_PROVIDER
+
+
+class CloudProviderQuote(BaseModel):
+    """Single provider cost & billing quote for ADR-10 Phase C multi-cloud comparison."""
+
+    provider: CloudProvider
+    label: str
+    estimated_usd: float
+    buffered_usd: float
+    hourly_rate_usd: float
+    egress_usd: float = 0.0
+    savings_vs_modal_usd: float = 0.0
+    savings_vs_modal_pct: float = 0.0
+
+
+class CloudArbitrageComparison(BaseModel):
+    """Side-by-side FinOps comparison across Modal, Nebius On-Demand, and Nebius Spot Capped."""
+
+    selected_provider: CloudProvider
+    recommended_provider: CloudProvider
+    recommendation_reason: str
+    song_count: int
+    is_canary: bool = False
+    modal: CloudProviderQuote
+    nebius_ondemand: CloudProviderQuote
+    nebius_spot_capped: CloudProviderQuote
 
 
 class SongEstimateInput(BaseModel):
@@ -132,24 +175,39 @@ def estimate_batch_cost(
     worker_spec: WorkerResourceSpec | None = None,
     safety_margin: float = 1.15,
     current_volume_gib: float = 0.0,
+    cloud_provider: CloudProvider = DEFAULT_CLOUD_PROVIDER,
 ) -> CostEstimate:
-    """Compute deterministic pre-flight cost breakdown for a batch on Modal."""
+    """Compute deterministic pre-flight cost breakdown for Modal or Nebius + R2."""
     if not songs:
         raise ValueError("At least one song is required for batch cost estimation.")
 
     rc = rate_card or DEFAULT_RATE_CARD
     spec = worker_spec or WorkerResourceSpec()
+    provider = normalize_cloud_provider(cloud_provider)
 
-    gpu_rate = rc.gpu_rate(spec.gpu)
-    cpu_ram_rate = (
-        spec.billable_cpu_cores * rc.cpu_usd_per_core_sec
-        + spec.billable_memory_gib * rc.ram_usd_per_gib_sec
-    )
-    stage1_cpu_rate = 2.0 * rc.cpu_usd_per_core_sec + 4.0 * rc.ram_usd_per_gib_sec
+    if provider == "modal":
+        gpu_rate = rc.gpu_rate(spec.gpu)
+        cpu_ram_rate = (
+            spec.billable_cpu_cores * rc.cpu_usd_per_core_sec
+            + spec.billable_memory_gib * rc.ram_usd_per_gib_sec
+        )
+        stage1_cpu_rate = 2.0 * rc.cpu_usd_per_core_sec + 4.0 * rc.ram_usd_per_gib_sec
+        rife_scale = 1.0
+        boot_overhead_usd = 0.0
+    else:
+        is_spot = provider == "nebius_spot_capped"
+        # Nebius is all-in per GPU hour ($1.80/h On-Demand or <= $1.35/h Spot) + $0.00 R2 egress
+        gpu_rate = rc.nebius_usd_per_sec(spot_capped=is_spot)
+        cpu_ram_rate = 0.0
+        stage1_cpu_rate = 0.0
+        modal_worker_rate = max(1e-9, rc.worker_usd_per_sec(spec))
+        rife_scale = gpu_rate / modal_worker_rate
+        # Fixed VM boot + container warmup overhead amortized across the concert batch
+        boot_overhead_usd = rc.nebius_boot_overhead_sec * gpu_rate
 
     total_minutes = 0.0
     stage1_usd = 0.0
-    stage2_gpu_usd = 0.0
+    stage2_gpu_usd = boot_overhead_usd
     stage2_cpu_ram_usd = 0.0
     vfi_usd = 0.0
     seal_usd = 0.0
@@ -173,7 +231,7 @@ def estimate_batch_cost(
 
         # Optional RIFE v4.25 TRT VFI on warm RTX (omitted if already native 59.94p Hero 2x)
         if song.enable_rife_vfi and song.temporal_policy != TemporalPolicy.HERO_5994:
-            vfi_usd += minutes * rc.vfi_rife_addon_usd_per_video_min
+            vfi_usd += minutes * rc.vfi_rife_addon_usd_per_video_min * rife_scale
 
         # Stage 3 Hot RTX Seal (0 s Pending on warm worker)
         seal_sec = minutes * rc.hot_seal_gpu_sec_per_video_min
@@ -202,12 +260,123 @@ def estimate_batch_cost(
     )
 
 
+def compare_cloud_providers(
+    songs: Sequence[SongEstimateInput],
+    *,
+    selected_provider: CloudProvider = DEFAULT_CLOUD_PROVIDER,
+    is_canary: bool = False,
+    rate_card: RateCard | None = None,
+    worker_spec: WorkerResourceSpec | None = None,
+    safety_margin: float = 1.15,
+    modal_override_usd: float | None = None,
+) -> CloudArbitrageComparison:
+    """Compare real USD costs across Modal, Nebius On-Demand ($1.80/h), and Nebius Spot (<= $1.35/h).
+
+    FinOps Policy (ADR-10 Phase C):
+    - Canaries and short batches (``< 10`` songs) default to **Modal Serverless** (Zero-Idle).
+    - Full concerts (``>= 10`` songs) recommend **Nebius + Cloudflare R2** ($0.00 egress).
+    """
+    rc = rate_card or DEFAULT_RATE_CARD
+    spec = worker_spec or WorkerResourceSpec()
+    sel = normalize_cloud_provider(selected_provider)
+
+    est_modal = estimate_batch_cost(
+        songs,
+        rate_card=rc,
+        worker_spec=spec,
+        safety_margin=safety_margin,
+        cloud_provider="modal",
+    )
+    modal_usd = float(modal_override_usd) if modal_override_usd is not None else est_modal.estimated_usd
+    modal_buf = round(modal_usd * safety_margin, 6)
+
+    est_neb_od = estimate_batch_cost(
+        songs,
+        rate_card=rc,
+        worker_spec=spec,
+        safety_margin=safety_margin,
+        cloud_provider="nebius_ondemand",
+    )
+    est_neb_spot = estimate_batch_cost(
+        songs,
+        rate_card=rc,
+        worker_spec=spec,
+        safety_margin=safety_margin,
+        cloud_provider="nebius_spot_capped",
+    )
+
+    modal_hourly = round(rc.worker_usd_per_sec(spec) * 3600.0, 2)
+
+    def _quote(
+        provider: CloudProvider,
+        label: str,
+        est_usd: float,
+        buf_usd: float,
+        hourly: float,
+    ) -> CloudProviderQuote:
+        sav_usd = round(modal_usd - est_usd, 6)
+        sav_pct = round((sav_usd / modal_usd) * 100.0, 1) if modal_usd > 0 else 0.0
+        return CloudProviderQuote(
+            provider=provider,
+            label=label,
+            estimated_usd=round(est_usd, 6),
+            buffered_usd=round(buf_usd, 6),
+            hourly_rate_usd=hourly,
+            egress_usd=0.0,
+            savings_vs_modal_usd=sav_usd,
+            savings_vs_modal_pct=sav_pct,
+        )
+
+    q_modal = _quote("modal", "Modal Serverless (Zero-Idle)", modal_usd, modal_buf, modal_hourly)
+    q_od = _quote(
+        "nebius_ondemand",
+        "Nebius On-Demand ($1.80/h) + R2",
+        est_neb_od.estimated_usd,
+        est_neb_od.buffered_usd,
+        rc.nebius_ondemand_usd_per_hour,
+    )
+    q_spot = _quote(
+        "nebius_spot_capped",
+        "Nebius Spot Acotado (<= $1.35/h) + R2",
+        est_neb_spot.estimated_usd,
+        est_neb_spot.buffered_usd,
+        rc.nebius_spot_capped_usd_per_hour,
+    )
+
+    song_count = len(songs)
+    if is_canary or song_count < rc.nebius_recommended_min_songs:
+        recommended: CloudProvider = "modal"
+        reason = (
+            "Modal Serverless recomendado para canarios y lotes cortos (< 10 canciones): "
+            "arranque rapido y Zero-Idle (scaledown_window=5)."
+        )
+    else:
+        recommended = "nebius_spot_capped"
+        reason = (
+            f"Nebius + Cloudflare R2 recomendado para conciertos completos ({song_count} canciones >= 10): "
+            f"ahorro estimado de ${q_spot.savings_vs_modal_usd:.2f} USD ({q_spot.savings_vs_modal_pct:.1f}%) "
+            f"en Spot <= $1.35/h o ${q_od.savings_vs_modal_usd:.2f} USD en On-Demand ($1.80/h) con $0 egress."
+        )
+
+    return CloudArbitrageComparison(
+        selected_provider=sel,
+        recommended_provider=recommended,
+        recommendation_reason=reason,
+        song_count=song_count,
+        is_canary=is_canary,
+        modal=q_modal,
+        nebius_ondemand=q_od,
+        nebius_spot_capped=q_spot,
+    )
+
+
 def evaluate_budget_guard(
     songs: Sequence[SongEstimateInput],
     policy: BudgetPolicy,
     *,
     rate_card: RateCard | None = None,
     worker_spec: WorkerResourceSpec | None = None,
+    cloud_provider: CloudProvider = DEFAULT_CLOUD_PROVIDER,
 ) -> BudgetDecision:
     """Evaluate batch estimate against ADR-03/ADR-07 financial and Volume guardrails."""
     estimate = estimate_batch_cost(
@@ -216,6 +385,7 @@ def evaluate_budget_guard(
         worker_spec=worker_spec,
         safety_margin=policy.safety_margin,
         current_volume_gib=policy.current_volume_gib,
+        cloud_provider=cloud_provider,
     )
 
     reasons: list[str] = []

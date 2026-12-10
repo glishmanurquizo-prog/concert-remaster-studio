@@ -53,22 +53,25 @@ from core.vsr_cloud.adaptive_router import (
     normalize_vsr_routing_mode,
 )
 from core.vsr_cloud.budget_guard import (
+    DEFAULT_CLOUD_PROVIDER,
     BudgetDecision,
     BudgetPolicy,
     IntelligenceLevelPolicy,
     SongEstimateInput,
     TemporalPolicy,
     VsrRoutingPolicy,
+    compare_cloud_providers,
     evaluate_budget_guard,
+    normalize_cloud_provider,
 )
 from core.vsr_cloud.kill_switch import (
     CmdRunner,
-    KillSwitchExecutor,
     KillSwitchReport,
     _default_cmd_runner,
     _parse_modal_containers,
     redact_modal_cli_output,
     redact_secrets,
+    universal_kill_switch,
 )
 from core.vsr_cloud.modal_app import (
     APP_NAME,
@@ -77,7 +80,12 @@ from core.vsr_cloud.modal_app import (
     count_video_packets,
     plan_stage1_chunks,
 )
+from core.vsr_cloud.providers.nebius_backend import NebiusBackend
 from core.vsr_cloud.rate_card import RateCard, load_rate_card
+from core.vsr_cloud.trt_vae_decoder import (
+    DEFAULT_VAE_DECODER_BACKEND,
+    normalize_vae_decoder_backend,
+)
 from core.vsr_cloud.vae_accelerator import (
     DEFAULT_VAE_ACCEL_MODE,
     normalize_vae_accel_mode,
@@ -86,6 +94,11 @@ from core.vsr_cloud.vae_accelerator import (
 _SILICON_TELEMETRY_KEYS: tuple[str, ...] = (
     "vae_accel_mode",
     "vae_accel_requested",
+    "vae_decoder_backend",
+    "vae_decoder_backend_requested",
+    "trt_version",
+    "trt_psnr_db",
+    "trt_fallback_reason",
     "mega_cache_hit",
     "mega_cache_key",
     "mega_cache_saved",
@@ -110,8 +123,10 @@ _SILICON_TELEMETRY_KEYS: tuple[str, ...] = (
     "intelligence_level",
     "depth_backend",
     "enable_rife",
+    "rife_backend",
     "vfi_decisions_relpath",
     "vfi_summary",
+    "cloud_provider",
 )
 
 
@@ -186,11 +201,13 @@ class ModalOrchestrator:
         canary_trim_threshold_bytes: int = CANARY_LOCAL_TRIM_THRESHOLD_BYTES,
         canary_upload_timeout_s: float = CANARY_UPLOAD_TIMEOUT_S,
         full_upload_timeout_s: float = FULL_UPLOAD_TIMEOUT_S,
+        nebius_backend: Any | None = None,
     ) -> None:
         self.db = db
         self.vault = vault
         self.ws_hub = ws_hub
         self.app_name = app_name
+        self._nebius_backend_override = nebius_backend
         self.output_dir = Path(output_dir) if output_dir else (get_default_app_data_dir() / "outputs")
         self._cmd_runner = cmd_runner
         self._cancel_call_cb = cancel_call_cb
@@ -351,10 +368,14 @@ class ModalOrchestrator:
         deliverables: list[str] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
+        vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> dict[str, Any]:
         enable_rife_vfi = enable_rife_vfi and temporal_policy != TemporalPolicy.HERO_5994
         norm_routing = normalize_vsr_routing_mode(vsr_routing_mode)
         norm_vae_accel = normalize_vae_accel_mode(vae_accel_mode)
+        norm_provider = normalize_cloud_provider(cloud_provider)
+        norm_decoder_backend = normalize_vae_decoder_backend(vae_decoder_backend)
         selected_name, modal_base_preset, merged_overrides, resolved_intel = self._resolve_finish_preset(
             cinema_finish_preset,
             cinema_finish_overrides,
@@ -385,7 +406,10 @@ class ModalOrchestrator:
         )
         rate_card = self.get_rate_card()
         decision: BudgetDecision = evaluate_budget_guard(
-            inputs, policy, rate_card=rate_card
+            inputs,
+            policy,
+            rate_card=rate_card,
+            cloud_provider=norm_provider,
         )
         est_dict = decision.estimate.model_dump()
         allowed = decision.allowed
@@ -398,6 +422,7 @@ class ModalOrchestrator:
 
         # Realistic Blackwell fixed overhead for 129f Canary (~78s RTX-PRO-6000 -> ~$0.09-$0.11,
         # fixing the naive 4.304s linear scaling that produced ~$0.0033).
+        canary_modal_override_usd: float | None = None
         if preset_mode == "canary_129f":
             worker_rate = rate_card.worker_usd_per_sec()
             gpu_rate = rate_card.gpu_rate("RTX-PRO-6000")
@@ -416,38 +441,49 @@ class ModalOrchestrator:
             canary_est_usd = round(
                 stage1_usd + stage2_gpu_usd + stage2_cpu_ram_usd + canary_vfi_usd + seal_usd, 6
             )
-            canary_buf_usd = round(canary_est_usd * policy.safety_margin, 6)
-            est_dict.update(
-                {
-                    "stage1_usd": stage1_usd,
-                    "stage2_gpu_usd": stage2_gpu_usd,
-                    "stage2_cpu_ram_usd": stage2_cpu_ram_usd,
-                    "vfi_usd": canary_vfi_usd,
-                    "seal_usd": seal_usd,
-                    "estimated_usd": canary_est_usd,
-                    "buffered_usd": canary_buf_usd,
-                    "intelligence_level": resolved_intel,
-                    "enable_rife_vfi": bool(enable_rife_vfi),
-                }
-            )
-            reasons = []
-            if canary_buf_usd > policy.max_usd_cap and not policy.budget_override_ack:
-                reasons.append(
-                    f"Bloqueo FinOps: costo con margen 1.15x (${canary_buf_usd:.4f}) "
-                    f"supera max_usd_cap (${policy.max_usd_cap:.2f})."
+            canary_modal_override_usd = canary_est_usd
+            if norm_provider == "modal":
+                canary_buf_usd = round(canary_est_usd * policy.safety_margin, 6)
+                est_dict.update(
+                    {
+                        "stage1_usd": stage1_usd,
+                        "stage2_gpu_usd": stage2_gpu_usd,
+                        "stage2_cpu_ram_usd": stage2_cpu_ram_usd,
+                        "vfi_usd": canary_vfi_usd,
+                        "seal_usd": seal_usd,
+                        "estimated_usd": canary_est_usd,
+                        "buffered_usd": canary_buf_usd,
+                        "intelligence_level": resolved_intel,
+                        "enable_rife_vfi": bool(enable_rife_vfi),
+                    }
                 )
-            if (spent_today + canary_buf_usd) > policy.max_daily_usd and not policy.budget_override_ack:
-                reasons.append(
-                    f"Bloqueo diario: gasto acumulado + lote (${spent_today + canary_buf_usd:.4f}) "
-                    f"supera max_daily_usd (${policy.max_daily_usd:.2f})."
-                )
-            if est_dict["projected_volume_gib"] > policy.max_volume_gib:
-                reasons.append(
-                    f"Bloqueo Volumen v2: uso proyectado ({est_dict['projected_volume_gib']:.1f} GiB) "
-                    f"supera el techo ({policy.max_volume_gib:.0f} GiB)."
-                )
-            allowed = len(reasons) == 0
-            http_status = 200 if allowed else 409
+                reasons = []
+                if canary_buf_usd > policy.max_usd_cap and not policy.budget_override_ack:
+                    reasons.append(
+                        f"Bloqueo FinOps: costo con margen 1.15x (${canary_buf_usd:.4f}) "
+                        f"supera max_usd_cap (${policy.max_usd_cap:.2f})."
+                    )
+                if (spent_today + canary_buf_usd) > policy.max_daily_usd and not policy.budget_override_ack:
+                    reasons.append(
+                        f"Bloqueo diario: gasto acumulado + lote (${spent_today + canary_buf_usd:.4f}) "
+                        f"supera max_daily_usd (${policy.max_daily_usd:.2f})."
+                    )
+                if est_dict["projected_volume_gib"] > policy.max_volume_gib:
+                    reasons.append(
+                        f"Bloqueo Volumen v2: uso proyectado ({est_dict['projected_volume_gib']:.1f} GiB) "
+                        f"supera el techo ({policy.max_volume_gib:.0f} GiB)."
+                    )
+                allowed = len(reasons) == 0
+                http_status = 200 if allowed else 409
+
+        cloud_comparison = compare_cloud_providers(
+            inputs,
+            selected_provider=norm_provider,
+            is_canary=(preset_mode == "canary_129f"),
+            rate_card=rate_card,
+            safety_margin=policy.safety_margin,
+            modal_override_usd=canary_modal_override_usd,
+        )
 
         # Conservative ETA estimate in seconds across up to 9 RTX-PRO-6000 slots
         if preset_mode == "canary_129f":
@@ -482,6 +518,9 @@ class ModalOrchestrator:
             "deliverables": list(deliverables or ["mkv_flac", "mp4_aac"]),
             "vsr_routing_mode": norm_routing,
             "vae_accel_mode": norm_vae_accel,
+            "cloud_provider": norm_provider,
+            "vae_decoder_backend": norm_decoder_backend,
+            "cloud_comparison": cloud_comparison.model_dump(),
             "routing_savings_pct": round((1.0 - routing_factor) * 100.0, 1),
         }
 
@@ -522,6 +561,8 @@ class ModalOrchestrator:
         deliverables: list[str] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
+        vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> tuple[int, dict[str, Any]]:
         """Validate Kill-Switch & FinOps budget guard (409 on block) and persist batch atomically."""
         if canary_start_sec < 0.0:
@@ -529,6 +570,8 @@ class ModalOrchestrator:
         enable_rife_vfi = enable_rife_vfi and temporal_policy != TemporalPolicy.HERO_5994
         norm_routing = normalize_vsr_routing_mode(vsr_routing_mode)
         norm_vae_accel = normalize_vae_accel_mode(vae_accel_mode)
+        norm_provider = normalize_cloud_provider(cloud_provider)
+        norm_decoder_backend = normalize_vae_decoder_backend(vae_decoder_backend)
         selected_finish_name, modal_base_preset, clean_overrides, resolved_intel = (
             self._resolve_finish_preset(
                 cinema_finish_preset,
@@ -557,6 +600,8 @@ class ModalOrchestrator:
             intelligence_level=resolved_intel,
             vsr_routing_mode=norm_routing,
             vae_accel_mode=norm_vae_accel,
+            cloud_provider=norm_provider,
+            vae_decoder_backend=norm_decoder_backend,
         )
         if not est_payload["allowed"]:
             return 409, {
@@ -600,8 +645,9 @@ class ModalOrchestrator:
                     estimated_usd, buffered_usd, actual_usd, budget_override_ack,
                     kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset, cinema_finish_overrides_json,
                     audio_profile, deliverables_json, vsr_routing_mode, vae_accel_mode,
+                    cloud_provider, vae_decoder_backend,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -620,6 +666,8 @@ class ModalOrchestrator:
                     json.dumps(list(deliverables or ["mkv_flac", "mp4_aac"]), ensure_ascii=False),
                     norm_routing,
                     norm_vae_accel,
+                    norm_provider,
+                    norm_decoder_backend,
                     now,
                     now,
                 ),
@@ -756,6 +804,7 @@ class ModalOrchestrator:
                     cinema_finish_overrides=clean_overrides or None,
                     vsr_routing_mode=norm_routing,
                     vae_accel_mode=norm_vae_accel,
+                    vae_decoder_backend=norm_decoder_backend,
                     enable_rife=enable_rife_vfi,
                 ),
                 name=f"dispatch-{batch_id}",
@@ -1087,6 +1136,7 @@ class ModalOrchestrator:
         cinema_finish_overrides: dict[str, Any] | None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
         enable_rife: bool = False,
     ) -> list[str]:
         cancelled = threading.Event()
@@ -1118,6 +1168,7 @@ class ModalOrchestrator:
                         cinema_finish_overrides=cinema_finish_overrides,
                         vsr_routing_mode=vsr_routing_mode,
                         vae_accel_mode=vae_accel_mode,
+                        vae_decoder_backend=vae_decoder_backend,
                         enable_rife=enable_rife,
                         trimmed_clip=trimmed_clip,
                         cancelled=cancelled,
@@ -1167,6 +1218,7 @@ class ModalOrchestrator:
         cinema_finish_overrides: dict[str, Any] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
         enable_rife: bool = False,
         trimmed_clip: Path | None = None,
         cancelled: threading.Event | None = None,
@@ -1234,6 +1286,7 @@ class ModalOrchestrator:
                     "cinema_finish_preset": cinema_finish_preset,
                     "cinema_finish_overrides": cinema_finish_overrides,
                     "vae_accel_mode": vae_accel_mode,
+                    "vae_decoder_backend": vae_decoder_backend,
                     "vsr_routing_mode": vsr_routing_mode,
                     "enable_rife": bool(enable_rife),
                 }
@@ -1245,6 +1298,7 @@ class ModalOrchestrator:
                     "cinema_finish_preset": cinema_finish_preset,
                     "cinema_finish_overrides": cinema_finish_overrides,
                     "vae_accel_mode": vae_accel_mode,
+                    "vae_decoder_backend": vae_decoder_backend,
                     "vsr_routing_mode": vsr_routing_mode,
                     "enable_rife": bool(enable_rife),
                 }
@@ -1321,6 +1375,8 @@ class ModalOrchestrator:
                             extra_kw["cinema_finish_overrides"] = cinema_finish_overrides
                         if has_var_kw or "vae_accel_mode" in sig.parameters:
                             extra_kw["vae_accel_mode"] = vae_accel_mode
+                        if has_var_kw or "vae_decoder_backend" in sig.parameters:
+                            extra_kw["vae_decoder_backend"] = vae_decoder_backend
                         if has_var_kw or "vsr_routing_mode" in sig.parameters:
                             extra_kw["vsr_routing_mode"] = vsr_routing_mode
                         if has_var_kw or "enable_rife" in sig.parameters:
@@ -1338,6 +1394,7 @@ class ModalOrchestrator:
                             cinema_finish_preset=cinema_finish_preset,
                             cinema_finish_overrides=cinema_finish_overrides,
                             vae_accel_mode=vae_accel_mode,
+                            vae_decoder_backend=vae_decoder_backend,
                             vsr_routing_mode=vsr_routing_mode,
                             enable_rife=bool(enable_rife),
                         )
@@ -2369,7 +2426,7 @@ class ModalOrchestrator:
                 """
                 SELECT id, name, preset_id, status, cinema_finish_preset,
                        cinema_finish_base_preset, cinema_finish_overrides_json,
-                       vsr_routing_mode, vae_accel_mode
+                       vsr_routing_mode, vae_accel_mode, vae_decoder_backend
                 FROM batches WHERE id = ?
                 """,
                 (batch_id,),
@@ -2396,6 +2453,7 @@ class ModalOrchestrator:
             modal_retry_overrides = saved_finish_overrides
             saved_vsr_routing_mode = normalize_vsr_routing_mode(batch_row["vsr_routing_mode"])
             saved_vae_accel_mode = normalize_vae_accel_mode(batch_row["vae_accel_mode"])
+            saved_vae_decoder_backend = normalize_vae_decoder_backend(batch_row["vae_decoder_backend"])
             preset_id = str(batch_row["preset_id"] or "archival-45m-oklab-10bit")
             preset_mode = (
                 "canary_129f"
@@ -2510,6 +2568,7 @@ class ModalOrchestrator:
                 cinema_finish_overrides=modal_retry_overrides or None,
                 vsr_routing_mode=saved_vsr_routing_mode,
                 vae_accel_mode=saved_vae_accel_mode,
+                vae_decoder_backend=saved_vae_decoder_backend,
                 enable_rife=saved_enable_rife,
             ),
             name=f"retry-dispatch-{batch_id}",
@@ -2602,17 +2661,27 @@ class ModalOrchestrator:
             except Exception:
                 raise RuntimeError("No se pudo cancelar la llamada Modal.") from None
 
-        executor = KillSwitchExecutor(
+        nebius_backend = self._nebius_backend_override
+        nebius_project_id: str | None = None
+        if nebius_backend is None:
+            neb_key, neb_proj, neb_src = self.vault.get_nebius_credentials()
+            if neb_src != "unconfigured" and neb_key and neb_proj:
+                nebius_backend = NebiusBackend(project_id=neb_proj, api_key=neb_key)
+                nebius_project_id = neb_proj
+
+        report = universal_kill_switch(
             app_name=self.app_name,
+            active_call_ids=active_calls,
             modal_cli=self._modal_cli,
             modal_env=self.vault.get_modal_subprocess_env(),
             freeze_queue_cb=lambda: active_calls.extend(self.db.set_kill_switch_frozen(True)),
             cancel_call_cb=self._cancel_call_cb or cancel_call,
             cmd_runner=self._cmd_runner,
+            nebius_backend=nebius_backend,
+            nebius_project_id=nebius_project_id,
             max_poll_attempts=5,
             poll_interval_s=1.0,
         )
-        report = executor.execute(active_call_ids=active_calls)
 
         await self.ws_hub.emit(
             "killswitch.status",
@@ -2832,6 +2901,8 @@ class ModalOrchestrator:
         )
         out["vsr_routing_mode"] = normalize_vsr_routing_mode(out.get("vsr_routing_mode"))
         out["vae_accel_mode"] = normalize_vae_accel_mode(out.get("vae_accel_mode"))
+        out["cloud_provider"] = normalize_cloud_provider(out.get("cloud_provider"))
+        out["vae_decoder_backend"] = normalize_vae_decoder_backend(out.get("vae_decoder_backend"))
         parsed_overrides: dict[str, Any] = {}
         with contextlib.suppress(Exception):
             loaded = json.loads(str(out.get("cinema_finish_overrides_json") or "{}"))

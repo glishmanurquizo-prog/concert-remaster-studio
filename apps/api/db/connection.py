@@ -166,6 +166,8 @@ class StudioDatabase:
             ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
             ("vsr_routing_mode", "TEXT NOT NULL DEFAULT 'fixed_2_5x'"),
             ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'compiled_graph'"),
+            ("cloud_provider", "TEXT NOT NULL DEFAULT 'modal'"),
+            ("vae_decoder_backend", "TEXT NOT NULL DEFAULT 'compiled_graph'"),
         )
         missing = [(col, ddl) for col, ddl in additions if col not in existing]
         if not missing:

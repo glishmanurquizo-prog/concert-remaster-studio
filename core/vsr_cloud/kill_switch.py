@@ -19,13 +19,13 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 _SECRET_PATTERN = re.compile(
-    r"(?:ak-|as-|hf_|rpa_|ya29\.)[A-Za-z0-9._\-]{4,}"
-    r"|(?i:token|secret|password|api_key)\s*[=:]\s*[^\s,;\"']+"
+    r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_)[A-Za-z0-9._\-]{4,}"
+    r"|(?i:token|secret|password|api_key|secret_access_key|access_key_id)\s*[=:]\s*[^\s,;\"']+"
 )
 
 
@@ -41,7 +41,13 @@ def redact_modal_cli_output(text: str, extra_env: dict[str, str] | None = None) 
     overrides = extra_env or {}
     credentials = {
         overrides.get(key, os.environ.get(key))
-        for key in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")
+        for key in (
+            "MODAL_TOKEN_ID",
+            "MODAL_TOKEN_SECRET",
+            "NEBIUS_API_KEY",
+            "R2_ACCESS_KEY_ID",
+            "R2_SECRET_ACCESS_KEY",
+        )
     }
     for secret in sorted(filter(None, credentials), key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
@@ -58,13 +64,17 @@ class StageResult(BaseModel):
 
 
 class KillSwitchReport(BaseModel):
-    """Structured final verdict returned after executing the 4-stage Kill-Switch."""
+    """Structured final verdict returned after executing the 4-stage / multi-cloud Kill-Switch."""
 
     verified_zero: bool
     live_containers: int
+    nebius_live_instances: int = 0
     remaining_container_ids: list[str] = Field(default_factory=list)
     cancelled_call_ids: list[str] = Field(default_factory=list)
     stopped_container_ids: list[str] = Field(default_factory=list)
+    nebius_deleted_instance_ids: list[str] = Field(default_factory=list)
+    nebius_deleted_disk_ids: list[str] = Field(default_factory=list)
+    nebius_actions: list[str] = Field(default_factory=list)
     stages: list[StageResult] = Field(default_factory=list)
     elapsed_s: float
     telemetry_message: str
@@ -363,3 +373,107 @@ class KillSwitchExecutor:
             elapsed_s=elapsed_s,
             telemetry_message=redacted(telemetry),
         )
+
+
+def universal_kill_switch(
+    *,
+    app_name: str = "concert-remaster-studio-v2",
+    active_call_ids: Sequence[str] = (),
+    modal_cli: str = "modal",
+    modal_env: dict[str, str] | None = None,
+    freeze_queue_cb: Callable[[], None] | None = None,
+    cancel_call_cb: Callable[[str], None] | None = None,
+    stop_app_cb: Callable[[str], None] | None = None,
+    secondary_stop_cbs: Sequence[tuple[str, Callable[[], None]]] = (),
+    cmd_runner: CmdRunner | None = None,
+    nebius_backend: Any | None = None,
+    nebius_project_id: str | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_poll_attempts: int = 6,
+    poll_interval_s: float = 2.0,
+    cmd_timeout_s: float = 20.0,
+) -> KillSwitchReport:
+    """Universal Multi-Cloud Kill-Switch (Modal 4-Stage + Nebius Strict DELETE, ADR-10 Phase C).
+
+    - Executes full 4-stage Modal termination (``modal_live_containers == 0``).
+    - If ``nebius_backend`` is provided, executes STRICT **``DELETE``** of all studio-managed
+      instances AND SSD disks on Nebius AI Cloud (NEVER ``STOP``) and verifies
+      ``nebius_live_instances == 0``.
+    - Final ``verified_zero`` is True ONLY when BOTH ``live_containers == 0`` AND
+      ``nebius_live_instances == 0``.
+    """
+    t0 = time.monotonic()
+    executor = KillSwitchExecutor(
+        app_name=app_name,
+        modal_cli=modal_cli,
+        modal_env=modal_env,
+        freeze_queue_cb=freeze_queue_cb,
+        cancel_call_cb=cancel_call_cb,
+        stop_app_cb=stop_app_cb,
+        secondary_stop_cbs=secondary_stop_cbs,
+        cmd_runner=cmd_runner,
+        sleep_fn=sleep_fn,
+        max_poll_attempts=max_poll_attempts,
+        poll_interval_s=poll_interval_s,
+        cmd_timeout_s=cmd_timeout_s,
+    )
+    modal_report = executor.execute(active_call_ids=active_call_ids)
+    if nebius_backend is None:
+        return modal_report
+
+    # Stage 5: Strict DELETE of Nebius instances and SSD disks (NEVER STOP)
+    nebius_report = nebius_backend.delete_all_studio_resources(
+        project_id=nebius_project_id,
+        max_poll_attempts=max_poll_attempts,
+        poll_interval_s=poll_interval_s,
+        sleep_fn=sleep_fn,
+    )
+    stages = list(modal_report.stages)
+    if nebius_report.verified_zero:
+        neb_status: Literal["ok", "warn", "error"] = "ok"
+        neb_detail = (
+            f"Nebius DELETE estricto confirmado: nebius_live_instances == 0 "
+            f"(instancias eliminadas: {len(nebius_report.deleted_instance_ids)}, "
+            f"discos SSD eliminados: {len(nebius_report.deleted_disk_ids)})."
+        )
+    else:
+        neb_status = "error"
+        neb_detail = redact_modal_cli_output(
+            f"ALERTA Nebius DELETE: nebius_live_instances={nebius_report.nebius_live_instances}, "
+            f"errores={'; '.join(nebius_report.errors)}",
+            modal_env,
+        )
+    stages.append(
+        StageResult(
+            stage=5,
+            name="nebius_strict_delete",
+            status=neb_status,
+            detail=neb_detail,
+        )
+    )
+
+    combined_zero = bool(modal_report.verified_zero and nebius_report.verified_zero)
+    elapsed_s = round(time.monotonic() - t0, 3)
+    telemetry = (
+        f"Kill-Switch universal completado en {elapsed_s:.2f}s: "
+        f"modal_live_containers=0 y nebius_live_instances=0 confirmados (DELETE estricto)."
+        if combined_zero
+        else f"ALERTA Kill-Switch universal ({elapsed_s:.2f}s): "
+        f"modal_live_containers={modal_report.live_containers}, "
+        f"nebius_live_instances={nebius_report.nebius_live_instances}; revisar consolas Cloud."
+    )
+
+    return KillSwitchReport(
+        verified_zero=combined_zero,
+        live_containers=modal_report.live_containers,
+        nebius_live_instances=nebius_report.nebius_live_instances,
+        remaining_container_ids=modal_report.remaining_container_ids,
+        cancelled_call_ids=modal_report.cancelled_call_ids,
+        stopped_container_ids=modal_report.stopped_container_ids,
+        nebius_deleted_instance_ids=list(nebius_report.deleted_instance_ids),
+        nebius_deleted_disk_ids=list(nebius_report.deleted_disk_ids),
+        nebius_actions=list(nebius_report.actions_issued),
+        stages=stages,
+        elapsed_s=elapsed_s,
+        telemetry_message=redact_modal_cli_output(telemetry, modal_env),
+    )

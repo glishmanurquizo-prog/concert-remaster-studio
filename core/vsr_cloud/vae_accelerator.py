@@ -32,7 +32,7 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -267,6 +267,259 @@ class PortableMegaCache:
 
 
 # ---------------------------------------------------------------------------
+# Explicit CausalMemoryCache Adapter for InflatedCausalConv3d (INIT / ACTIVE)
+# ---------------------------------------------------------------------------
+
+_CAUSAL_ATTR_CANDIDATES: tuple[str, ...] = (
+    "causal_cache",
+    "_causal_cache",
+    "cache_tensor",
+    "_cache_tensor",
+    "temporal_cache",
+)
+
+
+def _is_inflated_causal_conv3d(module: torch.nn.Module, conv_cls: type[Any] | None = None) -> bool:
+    if conv_cls is not None and isinstance(module, conv_cls):
+        return True
+    return type(module).__name__ == "InflatedCausalConv3d" or (
+        hasattr(module, "get_causal_state") and hasattr(module, "set_causal_state")
+    )
+
+
+class CausalMemoryCacheAdapter:
+    """Explicit state adapter bridging ``InflatedCausalConv3d`` / ``CausalMemoryCache`` to static CUDA Graphs.
+
+    Extracts and injects per-layer causal temporal tail tensors as a deterministic flat
+    ordered dictionary / tuple of fixed pre-allocated buffers on ``cuda:0`` (or active device),
+    enabling static ``INIT`` (zero prior state) and ``ACTIVE`` (in-place buffer update) CUDA Graph
+    capture/replay while enforcing strict state isolation across the 4 tiles of the ``2x2`` grid.
+    """
+
+    def __init__(
+        self,
+        root_module: torch.nn.Module,
+        *,
+        conv_cls: type[Any] | None = None,
+        device: torch.device | None = None,
+    ) -> None:
+        self.root_module = root_module
+        self._conv_cls = conv_cls
+        self.device = device
+        self.causal_modules: list[tuple[str, torch.nn.Module]] = [
+            (name or f"causal_{idx}", mod)
+            for idx, (name, mod) in enumerate(root_module.named_modules())
+            if _is_inflated_causal_conv3d(mod, conv_cls)
+        ]
+        self.layer_names: list[str] = [name for name, _ in self.causal_modules]
+        self._fixed_buffers: dict[str, torch.Tensor] = {}
+
+    @property
+    def num_causal_layers(self) -> int:
+        return len(self.causal_modules)
+
+    @property
+    def has_causal_layers(self) -> bool:
+        return len(self.causal_modules) > 0
+
+    def _get_cache_map(self, cache_obj: Any | None) -> dict[Any, Any] | None:
+        if cache_obj is None:
+            return None
+        if isinstance(cache_obj, dict):
+            return cache_obj
+        for attr in ("_cache", "cache", "tensors", "state", "_state", "memory"):
+            val = getattr(cache_obj, attr, None)
+            if isinstance(val, dict):
+                return val
+        return None
+
+    def _read_layer_tensor(
+        self,
+        name: str,
+        mod: torch.nn.Module,
+        cache_obj: Any | None = None,
+    ) -> torch.Tensor | None:
+        cache_map = self._get_cache_map(cache_obj)
+        if cache_map is not None:
+            for key in (name, mod, id(mod)):
+                val = cache_map.get(key)
+                if isinstance(val, torch.Tensor):
+                    return val
+        get_fn = getattr(mod, "get_causal_state", None)
+        if callable(get_fn):
+            val = get_fn()
+            if isinstance(val, torch.Tensor):
+                return val
+        for attr in _CAUSAL_ATTR_CANDIDATES:
+            val = getattr(mod, attr, None)
+            if isinstance(val, torch.Tensor):
+                return val
+        return None
+
+    def _write_layer_tensor(
+        self,
+        name: str,
+        mod: torch.nn.Module,
+        tensor: torch.Tensor | None,
+        cache_obj: Any | None = None,
+        *,
+        in_place: bool = True,
+    ) -> None:
+        if tensor is not None:
+            validate_no_bf16(tensor, f"causal_state[{name}]")
+        cache_map = self._get_cache_map(cache_obj)
+        if cache_map is not None:
+            if tensor is None:
+                for key in (name, mod, id(mod)):
+                    cache_map.pop(key, None)
+            else:
+                target_key = next((k for k in (name, mod, id(mod)) if k in cache_map), name)
+                existing = cache_map.get(target_key)
+                if (
+                    in_place
+                    and isinstance(existing, torch.Tensor)
+                    and existing.shape == tensor.shape
+                    and existing.dtype == tensor.dtype
+                    and existing.device == tensor.device
+                ):
+                    existing.copy_(tensor)
+                else:
+                    cache_map[target_key] = tensor
+            return
+
+        set_fn = getattr(mod, "set_causal_state", None)
+        if callable(set_fn):
+            set_fn(tensor)
+            return
+
+        for attr in _CAUSAL_ATTR_CANDIDATES:
+            if hasattr(mod, attr):
+                existing = getattr(mod, attr)
+                if (
+                    tensor is not None
+                    and in_place
+                    and isinstance(existing, torch.Tensor)
+                    and existing.shape == tensor.shape
+                    and existing.dtype == tensor.dtype
+                    and existing.device == tensor.device
+                ):
+                    existing.copy_(tensor)
+                else:
+                    setattr(mod, attr, tensor)
+                return
+
+        if tensor is not None:
+            mod.causal_cache = tensor  # type: ignore[attr-defined]
+
+    @torch.no_grad()
+    def reset_tile_state(self, cache_obj: Any | None = None) -> None:
+        """Clear all causal tail buffers to guarantee strict 2x2 per-tile isolation."""
+        clear_fn = getattr(cache_obj, "clear", None) if cache_obj is not None else None
+        if callable(clear_fn):
+            clear_fn()
+        for name, mod in self.causal_modules:
+            self._write_layer_tensor(name, mod, None, cache_obj=cache_obj, in_place=False)
+
+    @torch.no_grad()
+    def extract_state_dict(self, cache_obj: Any | None = None) -> dict[str, torch.Tensor]:
+        """Extract all active causal tail tensors as a deterministic flat dictionary."""
+        extracted: dict[str, torch.Tensor] = {}
+        for name, mod in self.causal_modules:
+            tensor = self._read_layer_tensor(name, mod, cache_obj=cache_obj)
+            if tensor is not None:
+                validate_no_bf16(tensor, f"causal_extract[{name}]")
+                extracted[name] = tensor
+        return extracted
+
+    @torch.no_grad()
+    def extract_state_tuple(self, cache_obj: Any | None = None) -> tuple[torch.Tensor, ...]:
+        """Extract causal tail tensors in fixed layer order for CUDA Graph / ONNX I/O."""
+        state = self.extract_state_dict(cache_obj=cache_obj)
+        return tuple(state[name] for name in self.layer_names if name in state)
+
+    @torch.no_grad()
+    def allocate_fixed_buffers(
+        self,
+        sample_state: dict[str, torch.Tensor] | Sequence[torch.Tensor],
+        *,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Pre-allocate fixed contiguous causal state buffers on ``cuda:0`` (or active device)."""
+        target_dev = device or self.device
+        items: list[tuple[str, torch.Tensor]]
+        if isinstance(sample_state, dict):
+            items = list(sample_state.items())
+        else:
+            items = list(zip(self.layer_names, sample_state, strict=False))
+
+        allocated: dict[str, torch.Tensor] = {}
+        for name, tensor in items:
+            validate_no_bf16(tensor, f"causal_buffer[{name}]")
+            dev = target_dev or tensor.device
+            buf = torch.empty(tensor.shape, dtype=tensor.dtype, device=dev).contiguous()
+            buf.copy_(tensor.to(device=dev))
+            allocated[name] = buf
+        self._fixed_buffers = allocated
+        return allocated
+
+    @torch.no_grad()
+    def inject_state(
+        self,
+        state: dict[str, torch.Tensor] | Sequence[torch.Tensor],
+        cache_obj: Any | None = None,
+        *,
+        in_place: bool = True,
+    ) -> None:
+        """Inject flat causal state dict/sequence back into ``InflatedCausalConv3d`` modules."""
+        if isinstance(state, dict):
+            for name, mod in self.causal_modules:
+                if name in state:
+                    self._write_layer_tensor(
+                        name, mod, state[name], cache_obj=cache_obj, in_place=in_place
+                    )
+            return
+
+        if len(state) == 0:
+            self.reset_tile_state(cache_obj=cache_obj)
+            return
+
+        for (name, mod), tensor in zip(self.causal_modules, state, strict=True):
+            self._write_layer_tensor(name, mod, tensor, cache_obj=cache_obj, in_place=in_place)
+
+    def make_slice_callable(
+        self,
+        *,
+        forward_fn: Callable[..., torch.Tensor] | None = None,
+        cache_obj: Any | None = None,
+    ) -> Callable[[torch.Tensor, list[torch.Tensor]], tuple[torch.Tensor, list[torch.Tensor]]]:
+        """Build a pure ``(slice_x, flat_cache_in) -> (out, flat_cache_out)`` adapter callable.
+
+        Safe for static ``INIT`` / ``ACTIVE`` CUDA Graph capture and TensorRT ONNX export.
+        """
+        call_fn = forward_fn or self.root_module
+
+        @torch.no_grad()
+        def _adapted_slice(
+            x_slice: torch.Tensor,
+            flat_cache_in: list[torch.Tensor],
+        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+            validate_no_bf16(x_slice, "causal_adapter_input")
+            if not flat_cache_in:
+                # INIT stage: guarantee clean state with zero leftover tails from previous tiles
+                self.reset_tile_state(cache_obj=cache_obj)
+            else:
+                # ACTIVE stage: inject static causal state buffers in-place
+                self.inject_state(flat_cache_in, cache_obj=cache_obj, in_place=True)
+
+            out = call_fn(x_slice, cache_obj) if cache_obj is not None else call_fn(x_slice)
+            validate_no_bf16(out, "causal_adapter_output")
+            next_state = [t.clone() for t in self.extract_state_tuple(cache_obj=cache_obj)]
+            return out, next_state
+
+        return _adapted_slice
+
+
+# ---------------------------------------------------------------------------
 # Manual Static CUDA Graphs (INIT / ACTIVE) for Causal Slice=8 Execution
 # ---------------------------------------------------------------------------
 
@@ -432,6 +685,7 @@ class VaeSiliconAccelerator:
         self.fallback_reason: str | None = None
         self.compile_s: float = 0.0
         self._dirty_cache: bool = False
+        self._active_causal_adapter: CausalMemoryCacheAdapter | None = None
 
     def load_mega_cache(self) -> bool:
         """Load portable Mega-Cache artifacts on container/session boot."""
@@ -662,6 +916,85 @@ class VaeSiliconAccelerator:
             replay_count=0,
         )
 
+    @torch.no_grad()
+    def run_adapted_causal_tile(
+        self,
+        tile_5d: torch.Tensor,
+        root_module: torch.nn.Module,
+        *,
+        phase: Literal["encode", "decode"],
+        tile_hw: tuple[int, int],
+        slice_latents: int = 8,
+        adapter: CausalMemoryCacheAdapter | None = None,
+        conv_cls: type[Any] | None = None,
+        cache_obj: Any | None = None,
+        forward_fn: Callable[..., torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Execute one tile through ``CausalMemoryCacheAdapter`` + static ``INIT``/``ACTIVE`` CUDA Graphs.
+
+        Resets causal buffers before slice 0 (``INIT``) and updates pre-allocated fixed buffers
+        in-place across ``ACTIVE`` slices, guaranteeing zero cross-tile state leakage. Falls back
+        safely to ``compiled`` / ``eager`` on any capture or execution error.
+        """
+        causal_adapter = adapter or CausalMemoryCacheAdapter(
+            root_module, conv_cls=conv_cls, device=tile_5d.device
+        )
+        causal_adapter.reset_tile_state(cache_obj=cache_obj)
+        slice_callable = causal_adapter.make_slice_callable(
+            forward_fn=forward_fn, cache_obj=cache_obj
+        )
+        try:
+            return self.run_causal_tile_slices(
+                tile_5d,
+                slice_callable,
+                phase=phase,
+                tile_hw=tile_hw,
+                slice_latents=slice_latents,
+            )
+        finally:
+            # Always leave module clean so subsequent tiles in 2x2 grid cannot inherit state
+            causal_adapter.reset_tile_state(cache_obj=cache_obj)
+
+    @torch.no_grad()
+    def run_adapted_2x2_tiles(
+        self,
+        tiles_5d: Sequence[torch.Tensor],
+        root_module: torch.nn.Module,
+        *,
+        phase: Literal["encode", "decode"],
+        tile_hw: tuple[int, int],
+        slice_latents: int = 8,
+        conv_cls: type[Any] | None = None,
+        cache_factory: Callable[[], Any] | None = None,
+        forward_fn: Callable[..., torch.Tensor] | None = None,
+    ) -> list[torch.Tensor]:
+        """Run all tiles of a static ``2x2`` grid sequentially with strict causal isolation per tile.
+
+        Reuses the same 2 captured static CUDA Graphs (``INIT`` and ``ACTIVE``) across all 4 tiles
+        while isolating causal state buffers per tile (zero cross-tile contamination) and never
+        batching 4 tiles simultaneously (respecting ``<= 68.53 GiB`` peak VRAM).
+        """
+        if not tiles_5d:
+            return []
+        adapter = CausalMemoryCacheAdapter(
+            root_module, conv_cls=conv_cls, device=tiles_5d[0].device
+        )
+        results: list[torch.Tensor] = []
+        for tile in tiles_5d:
+            tile_cache = cache_factory() if callable(cache_factory) else None
+            out = self.run_adapted_causal_tile(
+                tile,
+                root_module,
+                phase=phase,
+                tile_hw=tile_hw,
+                slice_latents=slice_latents,
+                adapter=adapter,
+                cache_obj=tile_cache,
+                forward_fn=forward_fn,
+            )
+            results.append(out)
+        return results
+
     @contextlib.contextmanager
     def accelerate_comfy_vae(
         self,
@@ -669,11 +1002,15 @@ class VaeSiliconAccelerator:
         *,
         phase: Literal["encode", "decode"],
         tile_hw: tuple[int, int],
+        conv_cls: type[Any] | None = None,
     ) -> Any:
-        """Context manager applying controlled ``torch.compile`` to ComfyUI SeedVR2 encoder/decoder.
+        """Context manager accelerating ComfyUI SeedVR2 encoder/decoder with ``CausalMemoryCacheAdapter``.
 
-        Preserves ``CausalMemoryCache`` intact inside ``first_stage_model.{encoder,decoder}``
-        and restores original modules on exit. On any error, degrades cleanly to ``eager``.
+        - When ``effective_mode == "compiled_graph"`` and ``InflatedCausalConv3d`` layers are
+          discovered on ``first_stage_model.{encoder,decoder}``, attaches ``CausalMemoryCacheAdapter``
+          for static ``INIT``/``ACTIVE`` graph execution with strict 2x2 per-tile isolation.
+        - Otherwise (or if graph capture is unsupported on the active device), falls back cleanly
+          to ``compiled`` (``torch.compile``) and then ``eager``, always restoring original modules.
         """
         if self.effective_mode == "eager" or vae_object is None:
             yield self
@@ -686,11 +1023,17 @@ class VaeSiliconAccelerator:
             yield self
             return
 
-        # Comfy's encoder and decoder own mutable Python causal caches. Only
-        # the explicit tensor-state adapter can safely replay a static graph.
+        adapter = CausalMemoryCacheAdapter(target_mod, conv_cls=conv_cls)
         if self.effective_mode == "compiled_graph":
-            self.effective_mode = "compiled"
-            self.fallback_reason = "ComfyUI SeedVR2 conserva el estado causal interno; usando torch.compile sin CUDA Graphs."
+            if adapter.has_causal_layers:
+                self._active_causal_adapter = adapter
+            else:
+                self.effective_mode = "compiled"
+                self.fallback_reason = (
+                    "Sin capas InflatedCausalConv3d adaptables en el modulo VAE; "
+                    "usando torch.compile sin CUDA Graphs."
+                )
+
         cache_key = f"comfy_{phase}_{tile_hw[0]}x{tile_hw[1]}"
         orig_mod = target_mod
         compiled_mod = self.get_compiled_callable(cache_key, orig_mod)
@@ -710,6 +1053,9 @@ class VaeSiliconAccelerator:
             raise
         finally:
             setattr(root, attr_name, orig_mod)
+            if adapter.has_causal_layers:
+                adapter.reset_tile_state()
+            self._active_causal_adapter = None
 
     def snapshot_telemetry(self) -> AcceleratorTelemetry:
         return AcceleratorTelemetry(

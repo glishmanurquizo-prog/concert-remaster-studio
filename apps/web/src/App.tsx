@@ -16,6 +16,7 @@ import type {
   CinemaFinishApiPreset,
   CinemaFinishOverrides,
   CinemaFinishPresetName,
+  CloudProvider,
   CloudStatusSnapshot,
   CustomCinemaFinishPreset,
   DriveStageProgress,
@@ -29,6 +30,7 @@ import type {
   StudioEvent,
   TemporalPolicy,
   VaeAccelMode,
+  VaeDecoderBackend,
   VaultStatusResponse,
   VsrRoutingMode,
 } from "./types/studio";
@@ -603,6 +605,8 @@ export function App() {
       audio_profile?: AudioProfile;
       vsr_routing_mode?: VsrRoutingMode;
       vae_accel_mode?: VaeAccelMode;
+      cloud_provider?: CloudProvider;
+      vae_decoder_backend?: VaeDecoderBackend;
     }) => {
       return apiRequest<BatchEstimateResponse>("/api/batches/estimate", {
         method: "POST",
@@ -628,6 +632,8 @@ export function App() {
     audio_profile?: AudioProfile;
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
+    cloud_provider?: CloudProvider;
+    vae_decoder_backend?: VaeDecoderBackend;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
       method: "POST",

@@ -6,9 +6,40 @@ export type VsrRoutingMode = "fixed_2_5x" | "adaptive_2x_2_5x" | "fixed_2_0x";
 
 export type VaeAccelMode = "compiled_graph" | "compiled" | "eager";
 
+export type VaeDecoderBackend = "compiled_graph" | "tensorrt_fp16";
+
+export type CloudProvider = "modal" | "nebius_ondemand" | "nebius_spot_capped";
+
+export interface CloudProviderQuote {
+  provider: CloudProvider;
+  label: string;
+  estimated_usd: number;
+  buffered_usd: number;
+  hourly_rate_usd: number;
+  egress_usd: number;
+  savings_vs_modal_usd: number;
+  savings_vs_modal_pct: number;
+}
+
+export interface CloudArbitrageComparison {
+  selected_provider: CloudProvider;
+  recommended_provider: CloudProvider;
+  recommendation_reason: string;
+  song_count: number;
+  is_canary: boolean;
+  modal: CloudProviderQuote;
+  nebius_ondemand: CloudProviderQuote;
+  nebius_spot_capped: CloudProviderQuote;
+}
+
 export interface SiliconTelemetry {
   vae_accel_mode?: VaeAccelMode | string;
   vae_accel_requested?: VaeAccelMode | string;
+  vae_decoder_backend?: VaeDecoderBackend | string;
+  vae_decoder_backend_requested?: VaeDecoderBackend | string;
+  trt_version?: string;
+  trt_psnr_db?: number | null;
+  trt_fallback_reason?: string | null;
   mega_cache_hit?: boolean;
   mega_cache_key?: string;
   mega_cache_saved?: boolean;
@@ -33,8 +64,10 @@ export interface SiliconTelemetry {
   intelligence_level?: IntelligenceLevel | string;
   depth_backend?: string;
   enable_rife?: boolean;
+  rife_backend?: string | null;
   vfi_decisions_relpath?: string | null;
   vfi_summary?: Record<string, unknown> | null;
+  cloud_provider?: CloudProvider | string;
 }
 
 export type CinemaFinishPresetName =
@@ -352,6 +385,9 @@ export interface BatchEstimateResponse {
   enable_rife_vfi?: boolean;
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
+  cloud_provider?: CloudProvider;
+  vae_decoder_backend?: VaeDecoderBackend;
+  cloud_comparison?: CloudArbitrageComparison;
   routing_savings_pct?: number;
 }
 
@@ -409,6 +445,8 @@ export interface BatchDetail {
   enable_rife_vfi?: boolean;
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
+  cloud_provider?: CloudProvider;
+  vae_decoder_backend?: VaeDecoderBackend;
   songs: SongRecord[];
 }
 
@@ -447,9 +485,13 @@ export interface KillSwitchStage {
 export interface KillSwitchReport {
   verified_zero: boolean;
   live_containers: number;
+  nebius_live_instances?: number;
   remaining_container_ids: string[];
   cancelled_call_ids: string[];
   stopped_container_ids: string[];
+  nebius_deleted_instance_ids?: string[];
+  nebius_deleted_disk_ids?: string[];
+  nebius_actions?: string[];
   stages: KillSwitchStage[];
   elapsed_s: number;
   telemetry_message: string;

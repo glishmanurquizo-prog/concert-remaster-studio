@@ -57,6 +57,13 @@ from core.vsr_cloud.adaptive_router import (
     resolve_work_geometry_for_scale,
     upscale_2x_to_canvas_masked,
 )
+from core.vsr_cloud.trt_vae_decoder import (
+    DEFAULT_VAE_DECODER_BACKEND,
+    PINNED_TENSORRT_SPEC,
+    StatefulTrtVaeDecoder,
+    normalize_vae_decoder_backend,
+    validate_tensorrt_version_policy,
+)
 from core.vsr_cloud.vae_accelerator import (
     DEFAULT_VAE_ACCEL_MODE,
     VaeSiliconAccelerator,
@@ -258,6 +265,18 @@ DEPTH3D_DEFAULT_MODELS: tuple[dict[str, str], ...] = (
     },
 )
 
+# Commercial-clean (MIT) Practical-RIFE v4.25 weights synced under /cache/models/vfi/rife_v4_25/
+RIFE_V425_DEFAULT_MODEL: dict[str, str] = {
+    "key": "rife_v4_25_ifnet",
+    "repo_id": "AlexWortega/RIFE",
+    "filename": "flownet.pkl",
+    "local_filename": "flownet.pkl",
+    "subdir": "vfi/rife_v4_25",
+    "architecture": "IFNet_HDv3",
+    "version": "rife_v4.25",
+    "license": "MIT",
+}
+
 
 def validate_model_license_policy(
     repo_id: str,
@@ -322,13 +341,15 @@ class ComfyUiLock(BaseModel):
 
 
 class RuntimeLock(BaseModel):
-    """Pinned CUDA, PyTorch, comfy-kitchen, PyNvVideoCodec, and Modal runtime contract."""
+    """Pinned CUDA, PyTorch, comfy-kitchen, PyNvVideoCodec, TensorRT 10.15.1.29, and Modal runtime contract."""
 
     python_version: str
     cuda_version: str
     pytorch_index_url: str
     comfy_kitchen_spec: str
     pynvcodec_spec: str = "PyNvVideoCodec==2.2.4"
+    tensorrt_spec: str = PINNED_TENSORRT_SPEC
+    onnx_spec: str = "onnx>=1.16.0,<1.18.0"
     modal_sdk_min_version: str
     nvidia_driver_capabilities: str
 
@@ -2160,6 +2181,7 @@ class ComfySeedVR2Session:
         lock: VersionsLock | None = None,
         comfy_dir: Path = Path(COMFYUI_DIR),
         vae_accel_mode: str | None = None,
+        vae_decoder_backend: str | None = None,
     ) -> None:
         self.lock = lock or load_versions_lock()
         self.comfy_dir = comfy_dir
@@ -2171,7 +2193,9 @@ class ComfySeedVR2Session:
         self.dit: Any = None
         self.node_mappings: dict[str, Any] = {}
         self._requested_vae_accel_mode = normalize_vae_accel_mode(vae_accel_mode)
+        self._requested_vae_decoder_backend = normalize_vae_decoder_backend(vae_decoder_backend)
         self.vae_accelerator: VaeSiliconAccelerator | None = None
+        self.trt_vae_decoder: StatefulTrtVaeDecoder | None = None
         self.nvcodec_probe: NvCodecProbeResult | None = None
 
     def set_vae_accel_mode(self, mode: str | None) -> None:
@@ -2183,6 +2207,17 @@ class ComfySeedVR2Session:
                 mode=norm, work_mount=Path(WORK_MOUNT)
             )
             self.vae_accelerator.load_mega_cache()
+
+    def set_vae_decoder_backend(self, backend: str | None) -> None:
+        """Update requested ``VAE_DECODER_BACKEND`` (``compiled_graph`` | ``tensorrt_fp16``)."""
+        norm = normalize_vae_decoder_backend(backend)
+        self._requested_vae_decoder_backend = norm
+        if self.trt_vae_decoder is not None and self.trt_vae_decoder.requested_backend != norm:
+            self.trt_vae_decoder = StatefulTrtVaeDecoder(
+                backend=norm,
+                work_mount=Path(WORK_MOUNT),
+                fallback_accelerator=self.vae_accelerator,
+            )
 
     def boot(self) -> None:
         """Apply silicon guards, load Mega-Cache, probe PyNvVideoCodec, boot ComfyUI & pin models."""
@@ -2196,9 +2231,15 @@ class ComfySeedVR2Session:
             work_mount=Path(WORK_MOUNT),
         )
         mega_hit = self.vae_accelerator.load_mega_cache()
+        self.trt_vae_decoder = StatefulTrtVaeDecoder(
+            backend=self._requested_vae_decoder_backend,
+            work_mount=Path(WORK_MOUNT),
+            fallback_accelerator=self.vae_accelerator,
+        )
         self.nvcodec_probe = probe_nvcodec_zero_copy()
         print(
             f"[ADR-10-BOOT] vae_accel={self.vae_accelerator.effective_mode} "
+            f"vae_decoder_backend={self.trt_vae_decoder.effective_backend} "
             f"mega_cache_hit={mega_hit} key={self.vae_accelerator.cache_key} "
             f"nvcodec_zero_copy={self.nvcodec_probe.zero_copy_active} "
             f"probe_ms={self.nvcodec_probe.probe_ms:.1f}",
@@ -2273,7 +2314,12 @@ class ComfySeedVR2Session:
                         mm_module=self.mm,
                         vae_object=self.vae,
                     ),
-                    accel.accelerate_comfy_vae(self.vae, phase=phase, tile_hw=tile_hw),
+                    accel.accelerate_comfy_vae(
+                        self.vae,
+                        phase=phase,
+                        tile_hw=tile_hw,
+                        conv_cls=getattr(self.vae_mod, "InflatedCausalConv3d", None),
+                    ),
                 ):
                     return fn()
             except torch.cuda.OutOfMemoryError:
@@ -2470,6 +2516,7 @@ def run_seedvr2_video_inference(
     sar: str = "1:1",
     dar: str | None = None,
     vae_accel_mode: str | None = None,
+    vae_decoder_backend: str | None = None,
     vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
     work_scale_override: str | None = None,
     nvcodec_probe: NvCodecProbeResult | None = None,
@@ -2487,9 +2534,11 @@ def run_seedvr2_video_inference(
 
     t0 = time.monotonic()
 
-    # Optional dynamic VAE_ACCEL_MODE selection on resident session
+    # Optional dynamic VAE_ACCEL_MODE & VAE_DECODER_BACKEND selection on resident session
     if vae_accel_mode is not None and hasattr(backend, "set_vae_accel_mode"):
         backend.set_vae_accel_mode(vae_accel_mode)
+    if vae_decoder_backend is not None and hasattr(backend, "set_vae_decoder_backend"):
+        backend.set_vae_decoder_backend(vae_decoder_backend)
 
     # Resolve ADR-10 Phase A+ working scale tier (2.5x native vs 2.0x -> masked 1800x1200)
     norm_routing = normalize_vsr_routing_mode(vsr_routing_mode)
@@ -2712,6 +2761,22 @@ def run_seedvr2_video_inference(
         }
     )
 
+    trt_dec_obj = getattr(backend, "trt_vae_decoder", None)
+    trt_dec_tel = (
+        trt_dec_obj.snapshot_telemetry().to_dict()
+        if trt_dec_obj is not None and hasattr(trt_dec_obj, "snapshot_telemetry")
+        else {
+            "vae_decoder_backend_requested": normalize_vae_decoder_backend(vae_decoder_backend),
+            "vae_decoder_backend": DEFAULT_VAE_DECODER_BACKEND,
+            "trt_version": "none",
+            "trt_cache_dir": "",
+            "trt_plans_ready": [],
+            "trt_psnr_db": None,
+            "trt_fp32_locked_layers_count": 0,
+            "trt_fallback_reason": None,
+        }
+    )
+
     return {
         "sm_arch": backend.sm_arch,
         "vae_encode_fp16_conv3d": encode_fp16,
@@ -2722,6 +2787,11 @@ def run_seedvr2_video_inference(
         "dit_pass_count": len(dit_passes),
         "fps": format_rational_fps(effective_fps),
         "enable_rife": bool(enable_rife),
+        "rife_backend": (
+            (closing_telemetry.get("vfi_summary") or {}).get("backend")
+            if isinstance(closing_telemetry.get("vfi_summary"), dict)
+            else None
+        ),
         "verified_frames": verified_frames,
         "cinema_finish_preset": cinema_finish_preset,
         "intelligence_level": closing_telemetry.get("intelligence_level"),
@@ -2747,6 +2817,7 @@ def run_seedvr2_video_inference(
         "output_resolution": f"{target_w}x{target_h}",
         "upscale_2x_backend": upscale_2x_backend,
         **accel_tel,
+        **trt_dec_tel,
         "output": str(output_stage2_path),
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
@@ -3212,6 +3283,11 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             with_build_scratch_env(
                 f"pip install --no-cache-dir {shlex.quote(lock.runtime.pynvcodec_spec)}"
             ),
+            with_build_scratch_env(
+                f"pip install --no-cache-dir "
+                f"{shlex.quote(validate_tensorrt_version_policy(lock.runtime.tensorrt_spec) and lock.runtime.tensorrt_spec)} "
+                f"{shlex.quote(lock.runtime.onnx_spec)}"
+            ),
             with_build_scratch_env(f"python3 -c {shlex.quote(ast_check_script)}"),
             with_build_scratch_env(f"python3 -c {shlex.quote(f'exec({import_smoke_script!r})')}"),
             "rm -rf /tmp/build_inductor_cache /tmp/build_triton_cache /tmp/build_xdg_cache /tmp/build_hf_home",
@@ -3248,9 +3324,13 @@ def stage0_sync_weights(
     sync_span: bool = True,
     sync_depth3d: bool = True,
     depth3d_models: Sequence[dict[str, str]] | None = None,
+    sync_rife: bool = True,
+    rife_model: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Verify or download locked SeedVR2, Apache-2.0 SPAN 2x, and Level 2 3D weights with strict legal gate."""
+    """Verify or download locked SeedVR2, Apache-2.0 SPAN 2x, Level 2 3D, and MIT RIFE v4.25 weights."""
     from huggingface_hub import hf_hub_download, model_info  # type: ignore[import-untyped]
+
+    from core.color_and_vfi.vfi_rife import validate_rife_version_policy
 
     def checked_revision(repo: str, revision: str | None = None) -> str | None:
         info = model_info(repo, revision=revision)
@@ -3258,7 +3338,7 @@ def stage0_sync_weights(
         validate_model_license_policy(repo, license_id=license_id)
         return info.sha
 
-    # 1. Hard pre-download legal gate for ALL configured repositories (before any network call)
+    # 1. Hard pre-download legal & version gate for ALL configured repositories (before any network call)
     validate_model_license_policy(hf_repo_id)
     selected_depth3d = list(depth3d_models) if depth3d_models is not None else list(DEPTH3D_DEFAULT_MODELS)
     if sync_depth3d:
@@ -3268,6 +3348,21 @@ def stage0_sync_weights(
                 license_id=spec.get("license"),
                 url=spec.get("filename"),
             )
+
+    selected_rife = dict(rife_model) if rife_model is not None else dict(RIFE_V425_DEFAULT_MODEL)
+    if sync_rife:
+        validate_model_license_policy(
+            str(selected_rife.get("repo_id", "")),
+            license_id=selected_rife.get("license"),
+            url=selected_rife.get("filename"),
+        )
+        for field_val in (
+            selected_rife.get("version"),
+            selected_rife.get("filename"),
+            selected_rife.get("local_filename"),
+            selected_rife.get("repo_id"),
+        ):
+            validate_rife_version_policy(field_val)
 
     span_revision = None
     if sync_span:
@@ -3337,6 +3432,26 @@ def stage0_sync_weights(
                 )
                 atomic_commit_file(tmp_file, dest)
             synced[f"depth3d:{key}"] = str(dest)
+
+    if sync_rife:
+        rife_dir = Path(CACHE_MOUNT) / "models" / "vfi" / "rife_v4_25"
+        rife_dir.mkdir(parents=True, exist_ok=True)
+        rife_repo = str(selected_rife["repo_id"])
+        rife_remote = str(selected_rife["filename"])
+        rife_local = str(selected_rife.get("local_filename") or Path(rife_remote).name)
+        rife_dest = rife_dir / rife_local
+        if not rife_dest.is_file() or rife_dest.stat().st_size == 0:
+            rife_rev = checked_revision(rife_repo, selected_rife.get("revision"))
+            tmp_rife = Path(
+                hf_hub_download(
+                    repo_id=rife_repo,
+                    filename=rife_remote,
+                    local_dir="/tmp/hf_rife_v425",
+                    revision=rife_rev,
+                )
+            )
+            atomic_commit_file(tmp_rife, rife_dest)
+        synced["vfi:rife_v4_25"] = str(rife_dest)
 
     cache_vol.commit()
     return {
@@ -3513,6 +3628,7 @@ class SeedVR2Worker:
         cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
         cinema_finish_overrides: dict[str, Any] | None = None,
         vae_accel_mode: str | None = None,
+        vae_decoder_backend: str | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         enable_rife: bool = False,
     ) -> dict[str, Any]:
@@ -3563,6 +3679,7 @@ class SeedVR2Worker:
                 sar=manifest.get("sar", "1:1"),
                 dar=manifest.get("dar"),
                 vae_accel_mode=vae_accel_mode,
+                vae_decoder_backend=vae_decoder_backend,
                 vsr_routing_mode=eff_routing,
                 work_scale_override=work_scale,
                 nvcodec_probe=getattr(self, "nvcodec_probe", None),
@@ -3608,6 +3725,7 @@ class SeedVR2Worker:
         cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
         cinema_finish_overrides: dict[str, Any] | None = None,
         vae_accel_mode: str | None = None,
+        vae_decoder_backend: str | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         enable_rife: bool = False,
     ) -> list[dict[str, Any]]:
@@ -3654,6 +3772,7 @@ class SeedVR2Worker:
                 sar=manifest.get("sar", "1:1"),
                 dar=manifest.get("dar"),
                 vae_accel_mode=vae_accel_mode,
+                vae_decoder_backend=vae_decoder_backend,
                 vsr_routing_mode=eff_routing,
                 work_scale_override=chunk.get("work_scale"),
                 nvcodec_probe=getattr(self, "nvcodec_probe", None),
@@ -3850,6 +3969,7 @@ def canary_129f(
     cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
     cinema_finish_overrides: dict[str, Any] | None = None,
     vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+    vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
     enable_rife: bool = False,
 ) -> dict[str, Any]:
@@ -3888,7 +4008,10 @@ def canary_129f(
     expected_sealed_frames = 258 if enable_rife else 129
 
     session = ComfySeedVR2Session(
-        lock=lock, comfy_dir=Path(COMFYUI_DIR), vae_accel_mode=vae_accel_mode
+        lock=lock,
+        comfy_dir=Path(COMFYUI_DIR),
+        vae_accel_mode=vae_accel_mode,
+        vae_decoder_backend=vae_decoder_backend,
     )
     session.boot()
 
@@ -3913,6 +4036,7 @@ def canary_129f(
         cinema_finish_preset=cinema_finish_preset,
         cinema_finish_overrides=cinema_finish_overrides,
         vae_accel_mode=vae_accel_mode,
+        vae_decoder_backend=vae_decoder_backend,
         vsr_routing_mode=vsr_routing_mode,
         nvcodec_probe=session.nvcodec_probe,
         enable_rife=enable_rife,
@@ -4003,6 +4127,7 @@ def spawn_durable_stage2_segments(
     cinema_finish_preset: str = "Archival Puro (Bypass 100%)",
     cinema_finish_overrides: dict[str, Any] | None = None,
     vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+    vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
     enable_rife: bool = False,
 ) -> list[str]:
@@ -4021,6 +4146,7 @@ def spawn_durable_stage2_segments(
             cinema_finish_preset=cinema_finish_preset,
             cinema_finish_overrides=cinema_finish_overrides,
             vae_accel_mode=vae_accel_mode,
+            vae_decoder_backend=vae_decoder_backend,
             vsr_routing_mode=vsr_routing_mode,
             enable_rife=enable_rife,
         )

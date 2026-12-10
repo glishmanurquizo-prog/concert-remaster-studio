@@ -6,12 +6,14 @@ import {
   type BatchDetail,
   type BatchEstimateResponse,
   type CinemaFinishOverrides,
+  type CloudProvider,
   type CustomCinemaFinishPreset,
   type IntelligenceLevel,
   type MediaAsset,
   type PresetRecord,
   type TemporalPolicy,
   type VaeAccelMode,
+  type VaeDecoderBackend,
   type VsrRoutingMode,
 } from "../types/studio";
 
@@ -34,6 +36,8 @@ interface RecipePanelProps {
     audio_profile?: AudioProfile;
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
+    cloud_provider?: CloudProvider;
+    vae_decoder_backend?: VaeDecoderBackend;
   }) => Promise<BatchEstimateResponse>;
   onLaunchBatch: (payload: {
     name: string;
@@ -51,6 +55,8 @@ interface RecipePanelProps {
     audio_profile?: AudioProfile;
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
+    cloud_provider?: CloudProvider;
+    vae_decoder_backend?: VaeDecoderBackend;
   }) => Promise<void>;
   onAudioOnlyRemux: (payload: {
     asset_ids: string[];
@@ -166,6 +172,52 @@ const VAE_ACCEL_OPTIONS: Array<{
   { value: "eager", label: "eager", hint: "Reversion segura sin compilador" },
 ];
 
+const VAE_DECODER_BACKEND_OPTIONS: Array<{
+  value: VaeDecoderBackend;
+  label: string;
+  badge: string;
+  hint: string;
+}> = [
+  {
+    value: "compiled_graph",
+    label: "Compiled Graph (Fase A)",
+    badge: "DEFAULT SEGURO",
+    hint: "Adaptador CausalMemoryCache + 2 grafos CUDA estaticos INIT/ACTIVE.",
+  },
+  {
+    value: "tensorrt_fp16",
+    label: "TensorRT 10.15.1.29 FP16 (Fase B)",
+    badge: "SOLO DECODER · FP32 GN",
+    hint: "STRONGLY_TYPED opset=17, GroupNorm/conv_out en FP32, compuerta PSNR >= 58 dB.",
+  },
+];
+
+const CLOUD_PROVIDER_OPTIONS: Array<{
+  value: CloudProvider;
+  label: string;
+  badge: string;
+  hint: string;
+}> = [
+  {
+    value: "modal",
+    label: "Modal Serverless",
+    badge: "ZERO-IDLE · <10 PISTAS",
+    hint: "RTX-PRO-6000 scaledown=5s. Carril recomendado para canarios y lotes cortos.",
+  },
+  {
+    value: "nebius_ondemand",
+    label: "Nebius On-Demand + R2",
+    badge: "$1.80/H ALL-IN",
+    hint: "gpu-rtx6000-a dedicado sin preempción y $0.00 egress con Cloudflare R2.",
+  },
+  {
+    value: "nebius_spot_capped",
+    label: "Nebius Spot Acotado + R2",
+    badge: "<= $1.35/H · >=10 PISTAS",
+    hint: "SpotPricingPolicy con techo <= $1.35/h, checkpoint SIGTERM en R2 y DELETE estricto.",
+  },
+];
+
 const INTELLIGENCE_LEVEL_OPTIONS: Array<{
   value: IntelligenceLevel;
   label: string;
@@ -214,6 +266,8 @@ export function RecipePanel({
   const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
   const [vsrRoutingMode, setVsrRoutingMode] = useState<VsrRoutingMode>("fixed_2_5x");
   const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>("compiled_graph");
+  const [cloudProvider, setCloudProvider] = useState<CloudProvider>("modal");
+  const [vaeDecoderBackend, setVaeDecoderBackend] = useState<VaeDecoderBackend>("compiled_graph");
   const [audioProfile, setAudioProfile] = useState<AudioProfile>("purista");
   const [audioRemuxBusy, setAudioRemuxBusy] = useState(false);
   const [rifeRequested, setEnableRife] = useState(false);
@@ -287,6 +341,8 @@ export function RecipePanel({
       audio_profile: audioProfile,
       vsr_routing_mode: vsrRoutingMode,
       vae_accel_mode: vaeAccelMode,
+      cloud_provider: cloudProvider,
+      vae_decoder_backend: vaeDecoderBackend,
     })
       .then((res) => {
         if (!active) return;
@@ -313,6 +369,8 @@ export function RecipePanel({
     audioProfile,
     vsrRoutingMode,
     vaeAccelMode,
+    cloudProvider,
+    vaeDecoderBackend,
     isCanary,
     onEstimate,
   ]);
@@ -337,6 +395,8 @@ export function RecipePanel({
         audio_profile: audioProfile,
         vsr_routing_mode: vsrRoutingMode,
         vae_accel_mode: vaeAccelMode,
+        cloud_provider: cloudProvider,
+        vae_decoder_backend: vaeDecoderBackend,
       });
       setOverrideModal(null);
     } catch (err) {
@@ -866,6 +926,159 @@ export function RecipePanel({
             </div>
           </div>
 
+          {/* ADR-10 Phase B & C: Cloud Arbitrage Backend + VAE Decoder Backend */}
+          <div className="glass-panel rounded-3xl p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2
+                  className="font-display text-sm font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  Backend Cloud (ADR-10 Fase C) y VAE Decoder (Fase B)
+                </h2>
+                <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  Modal para canarios/lotes cortos (&lt; 10 canciones) o arbitraje Nebius + Cloudflare R2 para conciertos completos (&gt;= 10 canciones).
+                </p>
+              </div>
+              <span className="gemini-gradient-badge">
+                {isCanary || selectedAssetIds.length < 10
+                  ? "RECOMENDADO: MODAL"
+                  : "RECOMENDADO: NEBIUS + R2"}
+              </span>
+            </div>
+
+            <div className="grid gap-2.5 sm:grid-cols-3">
+              {CLOUD_PROVIDER_OPTIONS.map((opt) => {
+                const active = cloudProvider === opt.value;
+                const isRecommended =
+                  estimate?.cloud_comparison?.recommended_provider === opt.value ||
+                  (!estimate &&
+                    ((isCanary || selectedAssetIds.length < 10)
+                      ? opt.value === "modal"
+                      : opt.value === "nebius_spot_capped"));
+                const quote =
+                  opt.value === "modal"
+                    ? estimate?.cloud_comparison?.modal
+                    : opt.value === "nebius_ondemand"
+                    ? estimate?.cloud_comparison?.nebius_ondemand
+                    : estimate?.cloud_comparison?.nebius_spot_capped;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setCloudProvider(opt.value)}
+                    className={`cursor-pointer rounded-2xl p-3.5 text-left transition-all ${
+                      active ? "glass-card-active" : "glass-card"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span
+                        className="font-display text-xs font-semibold leading-snug"
+                        style={{ color: "var(--text-strong)" }}
+                      >
+                        {opt.label}
+                      </span>
+                      {isRecommended && (
+                        <span
+                          className="shrink-0 rounded-full px-1.5 py-0.5 font-mono-tabular text-[8px] font-semibold"
+                          style={{
+                            background: "var(--accent-cyan-soft-bg)",
+                            color: "var(--accent-cyan)",
+                          }}
+                        >
+                          OPT
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="mt-1 font-mono-tabular text-[10px] font-semibold"
+                      style={{ color: active ? "var(--accent-cyan)" : "var(--accent-blue)" }}
+                    >
+                      {quote ? `$${quote.estimated_usd.toFixed(4)} USD` : opt.badge}
+                    </div>
+                    <p
+                      className="mt-1 text-[10px] leading-relaxed"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {opt.hint}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {estimate?.cloud_comparison && (
+              <div
+                className="mt-3 rounded-2xl px-3.5 py-2.5 text-[11px]"
+                style={{
+                  background: "var(--glass-card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                {estimate.cloud_comparison.recommendation_reason}
+              </div>
+            )}
+
+            <div
+              className="mt-4 border-t pt-4"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span
+                  className="font-display text-xs font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                >
+                  VAE Decoder Backend (ADR-10 Fase B)
+                </span>
+                <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  Encoder fijo en Fase A compilada · Reversion instantanea
+                </span>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {VAE_DECODER_BACKEND_OPTIONS.map((opt) => {
+                  const active = vaeDecoderBackend === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setVaeDecoderBackend(opt.value)}
+                      className={`cursor-pointer rounded-2xl p-3 text-left transition-all ${
+                        active ? "glass-card-active" : "glass-card"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <span
+                          className="font-display text-xs font-semibold"
+                          style={{ color: "var(--text-strong)" }}
+                        >
+                          {opt.label}
+                        </span>
+                        <span
+                          className="shrink-0 rounded-full px-2 py-0.5 font-mono-tabular text-[9px] font-semibold"
+                          style={{
+                            background: active
+                              ? "var(--accent-cyan-soft-bg)"
+                              : "var(--glass-track-bg)",
+                            color: active ? "var(--accent-cyan)" : "var(--text-muted)",
+                          }}
+                        >
+                          {opt.badge}
+                        </span>
+                      </div>
+                      <p
+                        className="mt-1 text-[10px] leading-relaxed"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {opt.hint}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
           {/* ADR-05 Concert Audio Profile Selector */}
           <div className="glass-panel rounded-3xl p-5">
             <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -1211,6 +1424,21 @@ export function RecipePanel({
                   {vsrRoutingMode === "adaptive_2x_2_5x"
                     ? `Adaptativo 2.0x/2.5x (-${estimate?.routing_savings_pct ?? 27}% GPU)`
                     : "2.5x Nativo (1800x1200)"}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-2 text-xs">
+                <span style={{ color: "var(--text-secondary)" }}>Backend Cloud / Decoder</span>
+                <span
+                  className="truncate text-right font-mono-tabular font-semibold"
+                  style={{ color: "var(--accent-cyan)" }}
+                >
+                  {cloudProvider === "modal"
+                    ? "Modal"
+                    : cloudProvider === "nebius_ondemand"
+                    ? "Nebius $1.80/h + R2"
+                    : "Nebius Spot <=$1.35/h + R2"}{" "}
+                  · {vaeDecoderBackend === "tensorrt_fp16" ? "TRT 10.15.1.29" : "Compiled Graph"}
                 </span>
               </div>
 

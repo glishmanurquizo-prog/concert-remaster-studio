@@ -697,6 +697,8 @@ export function MonitorPanel({
 
                             {song.telemetry &&
                               (song.telemetry.vae_accel_mode !== undefined ||
+                                song.telemetry.vae_decoder_backend !== undefined ||
+                                song.telemetry.rife_backend !== undefined ||
                                 song.telemetry.mega_cache_hit !== undefined ||
                                 song.telemetry.nvcodec_zero_copy_active !== undefined ||
                                 typeof song.telemetry.vae_encode_s === "number") && (
@@ -714,17 +716,20 @@ export function MonitorPanel({
                                     </span>
                                   </div>
                                   <div>
-                                    <span style={{ color: "var(--text-muted)" }}>Mega-Cache: </span>
-                                    <span style={{ color: "var(--text-strong)" }}>
-                                      {song.telemetry.mega_cache_hit ? "HIT" : "COLD"}
+                                    <span style={{ color: "var(--text-muted)" }}>Decoder: </span>
+                                    <span style={{ color: "var(--accent-blue)" }}>
+                                      {String(song.telemetry.vae_decoder_backend ?? batch.vae_decoder_backend ?? "compiled_graph")}
                                     </span>
                                   </div>
                                   <div>
-                                    <span style={{ color: "var(--text-muted)" }}>Zero-Copy NVENC: </span>
-                                    <span style={{ color: "var(--accent-blue)" }}>
-                                      {song.telemetry.nvcodec_zero_copy_active
-                                        ? "ACTIVO"
-                                        : "FALLBACK P6"}
+                                    <span style={{ color: "var(--text-muted)" }}>Cloud / RIFE: </span>
+                                    <span style={{ color: "var(--text-strong)" }}>
+                                      {String(song.telemetry.cloud_provider ?? batch.cloud_provider ?? "modal")}
+                                      {song.telemetry.rife_backend
+                                        ? ` · ${String(song.telemetry.rife_backend)}`
+                                        : song.telemetry.mega_cache_hit
+                                        ? " · HIT"
+                                        : " · COLD"}
                                     </span>
                                   </div>
                                   <div>

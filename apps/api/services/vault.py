@@ -36,6 +36,12 @@ SUPPORTED_CREDENTIAL_KEYS: tuple[str, ...] = (
     "MODAL_TOKEN_SECRET",
     "HF_TOKEN",
     "RUNPOD_API_KEY",
+    "NEBIUS_API_KEY",
+    "NEBIUS_PROJECT_ID",
+    "R2_ACCOUNT_ID",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "R2_BUCKET",
 )
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
@@ -275,6 +281,43 @@ class CredentialVault:
         tid, tsec, source = self.get_modal_credentials()
         if source == "vault_dpapi" and tid and tsec:
             return {"MODAL_TOKEN_ID": tid, "MODAL_TOKEN_SECRET": tsec}
+        return {}
+
+    def get_nebius_credentials(self) -> tuple[str | None, str | None, str]:
+        """Resolve Nebius ``(api_key, project_id, source)`` from DPAPI Vault or env."""
+        creds = self.load_credentials() if self.vault_path.is_file() else {}
+        api_key = creds.get("NEBIUS_API_KEY")
+        project_id = creds.get("NEBIUS_PROJECT_ID")
+        if api_key and project_id:
+            return api_key, project_id, "vault_dpapi"
+        env_key = os.environ.get("NEBIUS_API_KEY")
+        env_proj = os.environ.get("NEBIUS_PROJECT_ID")
+        if env_key and env_proj:
+            return env_key, env_proj, "env"
+        return api_key or env_key, project_id or env_proj, "unconfigured"
+
+    def get_nebius_subprocess_env(self) -> dict[str, str]:
+        """Return env dict for Nebius worker/subprocess injection (never logged)."""
+        api_key, project_id, source = self.get_nebius_credentials()
+        if source != "unconfigured" and api_key and project_id:
+            return {"NEBIUS_API_KEY": api_key, "NEBIUS_PROJECT_ID": project_id}
+        return {}
+
+    def get_r2_credentials(self) -> tuple[dict[str, str] | None, str]:
+        """Resolve Cloudflare R2 credentials dict and origin from DPAPI Vault or env."""
+        creds = self.load_credentials() if self.vault_path.is_file() else {}
+        keys = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET")
+        if all(creds.get(k) for k in keys):
+            return {k: creds[k] for k in keys}, "vault_dpapi"
+        if all(os.environ.get(k) for k in keys):
+            return {k: str(os.environ[k]) for k in keys}, "env"
+        return None, "unconfigured"
+
+    def get_r2_subprocess_env(self) -> dict[str, str]:
+        """Return env dict for Cloudflare R2 subprocess injection (never logged)."""
+        r2_creds, source = self.get_r2_credentials()
+        if source != "unconfigured" and r2_creds:
+            return dict(r2_creds)
         return {}
 
     @contextlib.contextmanager

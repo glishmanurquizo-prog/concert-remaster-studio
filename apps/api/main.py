@@ -112,6 +112,8 @@ class BatchEstimateRequest(BaseModel):
     )
     vsr_routing_mode: Literal["fixed_2_5x", "adaptive_2x_2_5x", "fixed_2_0x"] = "fixed_2_5x"
     vae_accel_mode: Literal["compiled_graph", "compiled", "eager"] = "compiled_graph"
+    cloud_provider: Literal["modal", "nebius_ondemand", "nebius_spot_capped"] = "modal"
+    vae_decoder_backend: Literal["compiled_graph", "tensorrt_fp16"] = "compiled_graph"
 
 
 class BatchCreateRequest(BatchEstimateRequest):
@@ -135,6 +137,12 @@ class VaultUpdateRequest(BaseModel):
     MODAL_TOKEN_SECRET: str | None = None
     HF_TOKEN: str | None = None
     RUNPOD_API_KEY: str | None = None
+    NEBIUS_API_KEY: str | None = None
+    NEBIUS_PROJECT_ID: str | None = None
+    R2_ACCOUNT_ID: str | None = None
+    R2_ACCESS_KEY_ID: str | None = None
+    R2_SECRET_ACCESS_KEY: str | None = None
+    R2_BUCKET: str | None = None
 
 
 class VaultTestModalRequest(BaseModel):
@@ -578,6 +586,8 @@ def create_app(
                 deliverables=list(body.deliverables),
                 vsr_routing_mode=body.vsr_routing_mode,
                 vae_accel_mode=body.vae_accel_mode,
+                cloud_provider=body.cloud_provider,
+                vae_decoder_backend=body.vae_decoder_backend,
             )
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -605,6 +615,8 @@ def create_app(
                 deliverables=list(body.deliverables),
                 vsr_routing_mode=body.vsr_routing_mode,
                 vae_accel_mode=body.vae_accel_mode,
+                cloud_provider=body.cloud_provider,
+                vae_decoder_backend=body.vae_decoder_backend,
             )
             return JSONResponse(status_code=status_code, content=payload)
         except (ValueError, KeyError) as exc:

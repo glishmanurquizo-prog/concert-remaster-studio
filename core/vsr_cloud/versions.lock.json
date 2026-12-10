@@ -19,6 +19,8 @@
     "pytorch_index_url": "https://download.pytorch.org/whl/cu130",
     "comfy_kitchen_spec": "comfy-kitchen[cublas]>=0.2.42",
     "pynvcodec_spec": "PyNvVideoCodec==2.2.4",
+    "tensorrt_spec": "tensorrt-cu13==10.15.1.29",
+    "onnx_spec": "onnx>=1.16.0,<1.18.0",
     "modal_sdk_min_version": "1.7.0",
     "nvidia_driver_capabilities": "compute,video,utility"
   },

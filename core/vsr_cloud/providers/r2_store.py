@@ -66,8 +66,8 @@ class R2Config(BaseModel):
     """Configuration for Cloudflare R2 S3-compatible storage ($0.00 egress)."""
 
     account_id: str = Field(min_length=1)
-    access_key_id: str = Field(min_length=1)
-    secret_access_key: str = Field(min_length=1)
+    access_key_id: str = Field(min_length=1, repr=False)
+    secret_access_key: str = Field(min_length=1, repr=False)
     bucket: str = Field(min_length=1)
     endpoint_url: str | None = None
     egress_usd_per_gb: float = Field(default=0.0, ge=0.0)

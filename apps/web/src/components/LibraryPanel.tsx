@@ -7,6 +7,8 @@ import type {
   DriveStageResponse,
   DriveStatusResponse,
   MediaAsset,
+  PremasterJobStatus,
+  PremasterMode,
   TrafficLight,
 } from "../types/studio";
 
@@ -15,6 +17,7 @@ interface LibraryPanelProps {
   selectedIds: string[];
   busy: boolean;
   driveStageProgress: DriveStageProgress | null;
+  premasterProgress?: PremasterJobStatus | null;
   onPickNative: (mode: "files" | "folder") => Promise<void>;
   onScanManualPaths: (paths: string[]) => Promise<void>;
   onStageDriveFiles: (remotePaths: string[]) => Promise<DriveStageResponse>;
@@ -23,6 +26,9 @@ interface LibraryPanelProps {
   onDeleteAsset: (id: string) => Promise<void>;
   onRescanLibrary: () => Promise<void>;
   onClearLibrary: () => Promise<void>;
+  onProbeCadence?: (assetId: string) => Promise<void>;
+  onStartPremaster?: (assetId: string, mode: PremasterMode) => Promise<void>;
+  onCancelPremaster?: (jobId: string) => Promise<void>;
   onContinueToMastering: () => void;
 }
 
@@ -69,27 +75,33 @@ function trafficMeta(light: TrafficLight): {
   switch (light) {
     case "VERDE":
       return {
-        label: "LISTO",
+        label: "Listo",
         bg: "var(--accent-cyan-soft-bg)",
         color: "var(--accent-cyan)",
         border: "var(--border-accent)",
       };
     case "AMARILLO":
       return {
-        label: "PREMASTER",
+        label: "Requiere Premaster",
         bg: "var(--accent-indigo-soft-bg)",
         color: "var(--accent-indigo)",
         border: "var(--border-strong)",
       };
     case "ROJO":
       return {
-        label: "REVISAR",
+        label: "Bloqueado",
         bg: "var(--glass-track-bg)",
         color: "var(--text-secondary)",
         border: "var(--border-strong)",
       };
   }
 }
+
+const PREMASTER_MODE_OPTIONS: Array<{ value: PremasterMode; label: string }> = [
+  { value: "standard_2997p", label: "Estandar 29.97p" },
+  { value: "ivtc_23976p", label: "IVTC 23.976p (-20%)" },
+  { value: "hero_5994p", label: "Hero 59.94p" },
+];
 
 function driveCategoryChip(cat: DriveCategory): {
   label: string;
@@ -129,6 +141,7 @@ export function LibraryPanel({
   selectedIds,
   busy,
   driveStageProgress,
+  premasterProgress,
   onPickNative,
   onScanManualPaths,
   onStageDriveFiles,
@@ -137,11 +150,17 @@ export function LibraryPanel({
   onDeleteAsset,
   onRescanLibrary,
   onClearLibrary,
+  onProbeCadence,
+  onStartPremaster,
+  onCancelPremaster,
   onContinueToMastering,
 }: LibraryPanelProps) {
   const [sourceTab, setSourceTab] = useState<LibrarySourceTab>("local");
   const [manualPath, setManualPath] = useState("");
   const [confirmClearLibrary, setConfirmClearLibrary] = useState(false);
+  const [premasterModeByAsset, setPremasterModeByAsset] = useState<Record<string, PremasterMode>>({});
+  const [probingAssetId, setProbingAssetId] = useState<string | null>(null);
+  const [launchingPremasterId, setLaunchingPremasterId] = useState<string | null>(null);
 
   // Google Drive live browser state
   const [driveStatus, setDriveStatus] = useState<DriveStatusResponse | null>(null);
@@ -575,9 +594,50 @@ export function LibraryPanel({
               )}
             </div>
             <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
-              Sin transferencia HTTP · lectura local nativa
+              Semaforo Listo para IA (ADR-04) · lectura local nativa
             </span>
           </div>
+
+          {premasterProgress && (premasterProgress.status === "running" || premasterProgress.status === "failed") && (
+            <div className="glass-card-active rounded-2xl p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="pulse-dot" />
+                  <span className="font-display font-semibold" style={{ color: "var(--text-strong)" }}>
+                    Premaster 10-bit ADR-04: {premasterProgress.filename}
+                  </span>
+                </div>
+                <span className="font-mono-tabular text-[11px]" style={{ color: "var(--accent-cyan)" }}>
+                  {premasterProgress.percent}% · {premasterProgress.stage}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {premasterProgress.message}
+              </p>
+              {premasterProgress.status === "running" && onCancelPremaster && (
+                <button
+                  type="button"
+                  className="btn-secondary mt-2"
+                  disabled={premasterProgress.stage === "cancelling"}
+                  onClick={() => void onCancelPremaster(premasterProgress.job_id)}
+                >
+                  Cancelar premaster
+                </button>
+              )}
+              <div
+                className="mt-2 h-1.5 w-full overflow-hidden rounded-full"
+                style={{ background: "var(--border-subtle)" }}
+              >
+                <div
+                  className="h-full rounded-full transition-all duration-300"
+                  style={{
+                    width: `${Math.max(5, premasterProgress.percent)}%`,
+                    background: "linear-gradient(90deg, #3b82f6 0%, #6366f1 55%, #38bdf8 100%)",
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           {assets.length === 0 ? (
             <div className="glass-panel exec-stagger-3 rounded-3xl px-6 py-14 text-center">
@@ -664,6 +724,19 @@ export function LibraryPanel({
                             >
                               {meta.label}
                             </span>
+                            {asset.cadence_label && (
+                              <span
+                                title={`Cadencia ADR-04: ${asset.cadence_type || asset.cadence_label}`}
+                                className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
+                                style={{
+                                  background: "var(--accent-soft-bg)",
+                                  color: "var(--accent-blue)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                {asset.cadence_label}
+                              </span>
+                            )}
                             {asset.source_type === "GDRIVE_RCLONE" && (
                               <span
                                 title={asset.remote_path || "Google Drive"}
@@ -700,19 +773,105 @@ export function LibraryPanel({
                               </span>
                             ))}
                           </div>
+                          {asset.ai_notes && (
+                            <p
+                              className="mt-1.5 text-[11px] leading-snug"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {asset.ai_notes}
+                            </p>
+                          )}
+
+                          {asset.ai_traffic_light === "AMARILLO" && onStartPremaster && (
+                            <div
+                              className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl p-2"
+                              style={{
+                                background: "var(--glass-track-bg)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <select
+                                aria-label="Modo de premaster"
+                                value={
+                                  premasterModeByAsset[asset.id] ||
+                                  (asset.cadence_type?.includes("telecine")
+                                    ? "ivtc_23976p"
+                                    : "standard_2997p")
+                                }
+                                onChange={(e) =>
+                                  setPremasterModeByAsset((prev) => ({
+                                    ...prev,
+                                    [asset.id]: e.target.value as PremasterMode,
+                                  }))
+                                }
+                                className="studio-input h-8 w-auto min-w-[165px] py-0 font-mono-tabular text-[11px]"
+                              >
+                                {PREMASTER_MODE_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={launchingPremasterId === asset.id}
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  const chosenMode =
+                                    premasterModeByAsset[asset.id] ||
+                                    (asset.cadence_type?.includes("telecine")
+                                      ? "ivtc_23976p"
+                                      : "standard_2997p");
+                                  setLaunchingPremasterId(asset.id);
+                                  try {
+                                    await onStartPremaster(asset.id, chosenMode);
+                                  } finally {
+                                    setLaunchingPremasterId(null);
+                                  }
+                                }}
+                                className="btn-gemini-shimmer h-8 px-3 text-[11px]"
+                              >
+                                {launchingPremasterId === asset.id
+                                  ? "Generando..."
+                                  : "Generar Premaster 10-bit ($0.00)"}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onDeleteAsset(asset.id);
-                        }}
-                        className="btn-expressive h-8 px-3 text-[11px]"
-                      >
-                        Quitar
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        {onProbeCadence && (
+                          <button
+                            type="button"
+                            disabled={probingAssetId === asset.id}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              setProbingAssetId(asset.id);
+                              try {
+                                await onProbeCadence(asset.id);
+                              } finally {
+                                setProbingAssetId(null);
+                              }
+                            }}
+                            className="btn-expressive h-8 px-2.5 text-[11px]"
+                            title="Ejecutar diagnostico forense de cadencia ADR-04 (Capas 1-3)"
+                          >
+                            {probingAssetId === asset.id ? "..." : "Cadencia"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onDeleteAsset(asset.id);
+                          }}
+                          className="btn-expressive h-8 px-3 text-[11px]"
+                        >
+                          Quitar
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );

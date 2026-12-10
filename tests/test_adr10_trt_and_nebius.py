@@ -37,7 +37,6 @@ from core.vsr_cloud.modal_app import (
 )
 from core.vsr_cloud.providers.nebius_backend import (
     NEBIUS_GPU_PRESET,
-    NEBIUS_ONDEMAND_USD_H,
     NEBIUS_OS_IMAGE,
     NEBIUS_SPOT_MAX_CAP_USD_H,
     NebiusBackend,
@@ -64,6 +63,7 @@ from core.vsr_cloud.trt_vae_decoder import (
 from core.vsr_cloud.vae_accelerator import (
     CausalMemoryCacheAdapter,
     VaeSiliconAccelerator,
+    make_comfy_causal_slice,
 )
 
 # ---------------------------------------------------------------------------
@@ -126,12 +126,15 @@ class _FakeTrtLayer:
     def __init__(self, name: str, layer_type: str = "CONVOLUTION") -> None:
         self.name = name
         self.type = layer_type
-        self.precision: Any = "HALF"
+        self.precision: Any = "HALF" if name.endswith("conv1") else "TRT_FLOAT32"
         self.num_outputs = 1
         self.output_types: dict[int, Any] = {}
 
-    def set_output_type(self, idx: int, dt: Any) -> None:
-        self.output_types[idx] = dt
+    def get_input(self, idx: int) -> Any:
+        return types.SimpleNamespace(dtype=self.precision)
+
+    def get_output(self, idx: int) -> Any:
+        return self.get_input(idx)
 
 
 class _FakeTrtNetwork:
@@ -437,7 +440,7 @@ def test_rife_v425_real_ifnet_pytorch_2x_output_and_v426_rejection(
 ) -> None:
     """Real IFNetV425 PyTorch runs on synthetic frames -> exact 2*N output, explicit backend, v4.26 banned."""
     # Lightweight channel width for fast CPU unit execution while exercising exact IFNetV425 forward graph
-    ifnet = IFNetV425(channels=(32, 24, 16, 16), num_res=2).eval()
+    ifnet = IFNetV425(channels=(32, 24, 16, 16, 16), num_res=2).eval()
     engine = PracticalRifeV425Engine(
         device="cpu",
         batch_size=4,
@@ -516,18 +519,20 @@ def test_nebius_spot_guardrails_sigterm_r2_checkpoint_and_strict_delete_kill_swi
     spot_spec = NebiusInstanceSpec(
         project_id="project-e00test",
         pricing_mode="spot_capped",
-        spot_policy=SpotPricingPolicy(max_spot_usd_h=NEBIUS_SPOT_MAX_CAP_USD_H),
+        spot_policy=SpotPricingPolicy(max_spot_usd_h=NEBIUS_SPOT_MAX_CAP_USD_H, policy_id="policy-crs"),
     )
     spot_payload = NebiusBackend.build_instance_payload(spot_spec)
     assert spot_payload["spec"]["resources"]["preset"] == NEBIUS_GPU_PRESET
-    assert spot_payload["spec"]["boot_disk"]["os_image"] == NEBIUS_OS_IMAGE
-    assert spot_payload["spec"]["preemptible"]["on_preemption"] == "DELETE"
-    assert spot_payload["spec"]["preemptible"]["pricing_policy"]["follows_spot_price"] is False
-    assert spot_payload["spec"]["preemptible"]["pricing_policy"]["max_price_usd_per_hour"] == pytest.approx(1.35)
+    assert spot_payload["spec"]["bootDisk"]["managedDisk"]["spec"]["sourceImageFamily"]["imageFamily"] == NEBIUS_OS_IMAGE
+    assert spot_payload["spec"]["spotPricingPolicy"] == {"id": "policy-crs"}
+    assert "followsSpotPrice" not in spot_payload["spec"]
+    with pytest.raises(ValueError, match="politica"):
+        NebiusBackend.build_instance_payload(spot_spec.model_copy(update={"spot_policy": SpotPricingPolicy()}))
+    with pytest.raises(ValueError, match="finite"):
+        SpotPricingPolicy(max_spot_usd_h=float("nan"))
 
     od_spec = NebiusInstanceSpec(project_id="project-e00test", pricing_mode="on_demand")
-    od_payload = NebiusBackend.build_instance_payload(od_spec)
-    assert od_payload["spec"]["hourly_rate_usd"] == pytest.approx(NEBIUS_ONDEMAND_USD_H)
+    assert NebiusBackend.build_instance_payload(od_spec)["spec"]["onDemand"] == {}
 
     # 2. Cloudflare R2Store: SHA-256 deduplication, multipart upload, atomic .part download, checkpoints
     mem_s3 = InMemoryR2S3Client()
@@ -624,6 +629,13 @@ def test_nebius_spot_guardrails_sigterm_r2_checkpoint_and_strict_delete_kill_swi
     assert sorted(report.nebius_deleted_disk_ids) == ["nb-disk-001", "nb-disk-002"]
     assert all(act.startswith("DELETE:") for act in fake_nb_api.calls)
     assert not any("STOP" in act for act in fake_nb_api.calls)
+    fake_nb_api.disks.append({"id": "busy-disk", "labels": {"managed_by": "concert-remaster-studio"}})
+    fake_nb_api.delete_disk = lambda _disk_id: None
+    disk_remains = nebius.delete_all_studio_resources(max_poll_attempts=1, sleep_fn=lambda _: None)
+    assert disk_remains.nebius_live_instances == 0
+    assert not disk_remains.verified_zero
+    fake_nb_api.disks = [d for d in fake_nb_api.disks if d["id"] != "busy-disk"]
+
     # Unrelated non-studio resources untouched
     assert [i["id"] for i in fake_nb_api.instances] == ["nb-inst-other"]
     assert [d["id"] for d in fake_nb_api.disks] == ["nb-disk-other"]
@@ -704,14 +716,14 @@ def test_vault_dpapi_nebius_r2_and_estimate_multicloud_comparison(tmp_path: Path
                     fps_num, fps_den, sar, dar, pix_fmt, codec_name,
                     audio_codec, audio_channels, total_frames, segment_count_600f,
                     ai_traffic_light, ai_notes, ffprobe_json, scanned_at
-                ) VALUES (?, ?, ?, 240.0, 720, 480, 30000, 1001, '1:1', '3:2',
+                ) VALUES (?, ?, ?, 3600.0, 720, 480, 30000, 1001, '1:1', '3:2',
                           'yuv420p10le', 'ffv1', 'pcm_s24le', 2, 7192, 12, 'VERDE',
                           'Test track', '{}', '2026-12-09T00:00:00Z')
                 """,
                 (aid, f"C:/tmp/track_{i:02d}.mkv", f"track_{i:02d}.mkv"),
             )
 
-    # Short batch (3 songs < 10) -> Modal recommended
+    # Three hours stay on Modal.
     est_short = client.post(
         "/api/batches/estimate",
         headers=headers,
@@ -732,7 +744,7 @@ def test_vault_dpapi_nebius_r2_and_estimate_multicloud_comparison(tmp_path: Path
     assert comp_short["nebius_ondemand"]["hourly_rate_usd"] == pytest.approx(1.80)
     assert comp_short["nebius_spot_capped"]["hourly_rate_usd"] == pytest.approx(1.35)
 
-    # Full concert batch (12 songs >= 10) -> Nebius + R2 recommended with real USD savings
+    # Twelve hours qualify for the archive comparison.
     est_full = client.post(
         "/api/batches/estimate",
         headers=headers,
@@ -764,6 +776,13 @@ def test_vault_dpapi_nebius_r2_and_estimate_multicloud_comparison(tmp_path: Path
             "dispatch_cloud": False,
         },
     )
+    rejected = client.post(
+        "/api/batches",
+        headers=headers,
+        json={"name": "Nebius real", "asset_ids": song_ids[:1], "cloud_provider": "nebius_spot_capped", "dispatch_cloud": True},
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["code"] == "NEBIUS_DISPATCH_UNAVAILABLE"
     assert create_resp.status_code == 201
     created = create_resp.json()
     assert created["cloud_provider"] == "nebius_ondemand"
@@ -783,3 +802,39 @@ def test_zero_inference_mode_ast_across_new_adr10_modules() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr == "inference_mode":
                 raise AssertionError(f"Prohibited torch.inference_mode() found in {rel}")
+
+
+def test_pinned_comfy_adapter_restores_only_explicit_tile_state() -> None:
+    class Cache:
+        def __init__(self) -> None:
+            self.plain: dict[Any, torch.Tensor] = {}
+            self.packed: dict[Any, Any] = {}
+            self._rings: dict[Any, Any] = {}
+
+        def free(self) -> None:
+            self.plain.clear()
+
+    class Native(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoder = nn.Identity()
+
+        def _decode(self, x: torch.Tensor, *, memory_state: str, memory_cache: Any, tail_frames: Any) -> torch.Tensor:
+            prior = memory_cache.plain.get(self.decoder)
+            assert (prior is None) == (memory_state == "init")
+            memory_cache.plain[self.decoder] = x[:, :, -1:]
+            return x if prior is None else x + prior
+
+    native = Native()
+    vae_module = types.SimpleNamespace(
+        CausalMemoryCache=Cache,
+        MemoryState=types.SimpleNamespace(INITIALIZING="init", ACTIVE="active"),
+    )
+    decode = make_comfy_causal_slice(native, vae_module, phase="decode")
+    tile_a = torch.full((1, 1, 8, 2, 2), 2.0)
+    tile_b = torch.full_like(tile_a, 7.0)
+    init_a, a_state = decode(tile_a, [])
+    init_b, b_state = decode(tile_b, [])
+    assert torch.equal(init_a, tile_a) and torch.equal(init_b, tile_b)
+    assert torch.equal(decode(tile_a, a_state)[0], tile_a * 2)
+    assert torch.equal(decode(tile_b, b_state)[0], tile_b * 2)

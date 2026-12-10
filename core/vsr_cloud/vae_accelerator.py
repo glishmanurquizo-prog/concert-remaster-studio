@@ -519,6 +519,44 @@ class CausalMemoryCacheAdapter:
         return _adapted_slice
 
 
+def make_comfy_causal_slice(
+    model: torch.nn.Module, vae_module: Any, *, phase: Literal["encode", "decode"]
+) -> Callable[[torch.Tensor, list[torch.Tensor]], tuple[torch.Tensor, list[torch.Tensor]]]:
+    """Flatten the pinned ComfyUI tensor cache with one fresh native cache per invocation."""
+    layer = model.encoder if phase == "encode" else model.decoder
+    native_call = model._encode if phase == "encode" else model._decode
+    slice_size = {"head_frames": None} if phase == "encode" else {"tail_frames": None}
+    layout: tuple[Any, ...] | None = None
+
+    class _DenseCache(vae_module.CausalMemoryCache):
+        def _packable(self, value: torch.Tensor) -> bool:
+            return False
+
+    @torch.no_grad()
+    def slice_call(x: torch.Tensor, state: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        nonlocal layout
+        cache = _DenseCache()
+        try:
+            if state:
+                if layout is None:
+                    raise RuntimeError("Cache causal ACTIVE sin esquema INIT.")
+                cache.plain.update(zip(layout, state, strict=True))
+            mode = vae_module.MemoryState.ACTIVE if state else vae_module.MemoryState.INITIALIZING
+            out = native_call(x, memory_state=mode, memory_cache=cache, **slice_size)
+            if cache.packed or cache._rings:
+                raise RuntimeError("El adaptador causal requiere colas densas de ComfyUI.")
+            if layout is None:
+                layout = tuple(cache.plain)
+            if cache.plain.keys() != set(layout):
+                raise RuntimeError("Los slots del cache causal cambiaron entre INIT y ACTIVE.")
+            return out, [cache.plain[key].clone() for key in layout]
+        finally:
+            cache.free()
+
+    slice_call.export_module = layer  # type: ignore[attr-defined]
+    return slice_call
+
+
 # ---------------------------------------------------------------------------
 # Manual Static CUDA Graphs (INIT / ACTIVE) for Causal Slice=8 Execution
 # ---------------------------------------------------------------------------
@@ -685,7 +723,6 @@ class VaeSiliconAccelerator:
         self.fallback_reason: str | None = None
         self.compile_s: float = 0.0
         self._dirty_cache: bool = False
-        self._active_causal_adapter: CausalMemoryCacheAdapter | None = None
 
     def load_mega_cache(self) -> bool:
         """Load portable Mega-Cache artifacts on container/session boot."""
@@ -1004,14 +1041,7 @@ class VaeSiliconAccelerator:
         tile_hw: tuple[int, int],
         conv_cls: type[Any] | None = None,
     ) -> Any:
-        """Context manager accelerating ComfyUI SeedVR2 encoder/decoder with ``CausalMemoryCacheAdapter``.
-
-        - When ``effective_mode == "compiled_graph"`` and ``InflatedCausalConv3d`` layers are
-          discovered on ``first_stage_model.{encoder,decoder}``, attaches ``CausalMemoryCacheAdapter``
-          for static ``INIT``/``ACTIVE`` graph execution with strict 2x2 per-tile isolation.
-        - Otherwise (or if graph capture is unsupported on the active device), falls back cleanly
-          to ``compiled`` (``torch.compile``) and then ``eager``, always restoring original modules.
-        """
+        """Compile the native ComfyUI fallback without replaying its Python cache."""
         if self.effective_mode == "eager" or vae_object is None:
             yield self
             return
@@ -1025,14 +1055,8 @@ class VaeSiliconAccelerator:
 
         adapter = CausalMemoryCacheAdapter(target_mod, conv_cls=conv_cls)
         if self.effective_mode == "compiled_graph":
-            if adapter.has_causal_layers:
-                self._active_causal_adapter = adapter
-            else:
-                self.effective_mode = "compiled"
-                self.fallback_reason = (
-                    "Sin capas InflatedCausalConv3d adaptables en el modulo VAE; "
-                    "usando torch.compile sin CUDA Graphs."
-                )
+            self.effective_mode = "compiled"
+            self.fallback_reason = "Ruta nativa de respaldo de ComfyUI sin captura CUDA Graph."
 
         cache_key = f"comfy_{phase}_{tile_hw[0]}x{tile_hw[1]}"
         orig_mod = target_mod
@@ -1055,7 +1079,6 @@ class VaeSiliconAccelerator:
             setattr(root, attr_name, orig_mod)
             if adapter.has_causal_layers:
                 adapter.reset_tile_state()
-            self._active_causal_adapter = None
 
     def snapshot_telemetry(self) -> AcceleratorTelemetry:
         return AcceleratorTelemetry(

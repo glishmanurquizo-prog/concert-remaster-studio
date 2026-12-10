@@ -124,6 +124,7 @@ _SILICON_TELEMETRY_KEYS: tuple[str, ...] = (
     "depth_backend",
     "enable_rife",
     "rife_backend",
+    "rife_fallback_reason",
     "vfi_decisions_relpath",
     "vfi_summary",
     "cloud_provider",
@@ -585,6 +586,12 @@ class ModalOrchestrator:
         }
         if self.db.is_kill_switch_frozen():
             return 409, frozen_response
+
+        if dispatch_cloud and norm_provider != "modal":
+            return 409, {
+                "detail": "Nebius esta disponible para estimar costos. Falta conectar el despacho Nebius/R2.",
+                "code": "NEBIUS_DISPATCH_UNAVAILABLE",
+            }
 
         est_payload = self.estimate_batch(
             asset_ids,
@@ -2424,7 +2431,7 @@ class ModalOrchestrator:
         with self.db.read_conn() as conn:
             batch_row = conn.execute(
                 """
-                SELECT id, name, preset_id, status, cinema_finish_preset,
+                SELECT id, name, preset_id, status, cloud_provider, cinema_finish_preset,
                        cinema_finish_base_preset, cinema_finish_overrides_json,
                        vsr_routing_mode, vae_accel_mode, vae_decoder_backend
                 FROM batches WHERE id = ?
@@ -2433,6 +2440,8 @@ class ModalOrchestrator:
             ).fetchone()
             if not batch_row:
                 raise KeyError(f"Lote no encontrado: {batch_id}")
+            if normalize_cloud_provider(batch_row["cloud_provider"]) != "modal":
+                raise ValueError("Despacho Nebius/R2 no disponible para reintentar este lote.")
             if batch_row["status"] != "failed":
                 raise PermissionError("Solo se puede reintentar un lote fallido.")
             if batch_row["preset_id"] is None and not conn.execute(
@@ -2669,7 +2678,8 @@ class ModalOrchestrator:
                 nebius_backend = NebiusBackend(project_id=neb_proj, api_key=neb_key)
                 nebius_project_id = neb_proj
 
-        report = universal_kill_switch(
+        report = await asyncio.to_thread(
+            universal_kill_switch,
             app_name=self.app_name,
             active_call_ids=active_calls,
             modal_cli=self._modal_cli,

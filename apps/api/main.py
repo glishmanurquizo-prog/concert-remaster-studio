@@ -37,7 +37,9 @@ from apps.api.services.gdrive_rclone import (
 from apps.api.services.media_scanner import (
     MediaAssetRecord,
     list_persisted_assets,
+    probe_media_file,
     scan_and_persist_assets,
+    upsert_media_asset_record,
 )
 from apps.api.services.modal_orchestrator import ModalOrchestrator
 from apps.api.services.vault import (
@@ -53,6 +55,17 @@ from core.color_and_vfi.smart_cinema import (
     preview_smart_single_frame,
     resolve_smart_cinema_config,
     scale_smart_config_for_resolution,
+)
+from core.ingest_premaster.cadence_probe import (
+    PremasterMode,
+    detect_ingest_tools,
+    probe_cadence,
+    write_premaster_plan_json,
+)
+from core.ingest_premaster.runner import (
+    PremasterCodec,
+    PremasterEncodeConfig,
+    run_premaster_pipeline,
 )
 from core.qa_lab.frame_extractor import FrameExtractor, encode_rgb_chw_to_webp
 from core.qa_lab.mpv_ipc import MpvActionResult, MpvIpcController
@@ -75,6 +88,22 @@ class RevealPathRequest(BaseModel):
 
 class LibraryScanRequest(BaseModel):
     paths: list[str] = Field(default_factory=list)
+
+
+class ProbeCadenceRequest(BaseModel):
+    hero_2x_mode: bool = False
+    mode_override: PremasterMode | None = None
+    enable_composite_restore: bool = False
+    enable_bbmod: bool = False
+
+
+class PremasterStartRequest(BaseModel):
+    mode: PremasterMode = "standard_2997p"
+    codec: PremasterCodec = "x264_10bit"
+    crf: int = Field(default=10, ge=0, le=28)
+    enable_composite_restore: bool = False
+    enable_bbmod: bool = False
+    wait: bool = False
 
 
 class DriveStageRequest(BaseModel):
@@ -181,6 +210,7 @@ def create_app(
     orchestrator_kwargs: dict[str, Any] | None = None,
     drive_service_kwargs: dict[str, Any] | None = None,
     code_fingerprint: str | None = None,
+    premaster_runner_cb: Any | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app bound to local SQLite WAL, DPAPI Vault, and WS Hub."""
     cfg = settings or StudioSettings()
@@ -208,6 +238,9 @@ def create_app(
     frame_extractor = FrameExtractor()
     preview_compute_lock = threading.Lock()
     mpv_controller = MpvIpcController(configured_mpv_path=db.get_setting("mpv_path", ""))
+    premaster_jobs: dict[str, dict[str, Any]] = {}
+    premaster_tasks: dict[str, asyncio.Task[Any]] = {}
+    premaster_cancel_events: dict[str, threading.Event] = {}
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -224,6 +257,10 @@ def create_app(
         try:
             yield
         finally:
+            for ev in premaster_cancel_events.values():
+                ev.set()
+            if premaster_tasks:
+                await asyncio.gather(*list(premaster_tasks.values()), return_exceptions=True)
             await orchestrator.stop_all_watchers()
             frame_extractor.close()
             mpv_controller.close()
@@ -274,6 +311,7 @@ def create_app(
 
     @app.get("/api/health")
     async def get_health() -> dict[str, Any]:
+        tools = await asyncio.to_thread(detect_ingest_tools)
         return {
             "status": "ok",
             "service": "concert-remaster-studio",
@@ -282,6 +320,7 @@ def create_app(
             "db_path": str(db.db_path),
             "kill_switch_frozen": db.is_kill_switch_frozen(),
             "uptime_s": round(time.monotonic() - started_at, 3),
+            "tools": tools,
         }
 
     # ------------------------------------------------------------------
@@ -337,6 +376,290 @@ def create_app(
     @app.get("/api/library/assets", response_model=list[MediaAssetRecord])
     async def get_library_assets() -> list[MediaAssetRecord]:
         return list_persisted_assets(db)
+
+    def _load_asset_row(asset_id: str) -> dict[str, Any]:
+        with db.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id, file_path, filename, source_type, staged_local_path
+                FROM media_assets
+                WHERE id = ?
+                """,
+                (asset_id,),
+            ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Activo no encontrado: {asset_id}")
+        return dict(row)
+
+    @app.post("/api/library/assets/{asset_id}/probe-cadence")
+    async def post_asset_probe_cadence(
+        asset_id: str,
+        body: ProbeCadenceRequest | None = None,
+    ) -> dict[str, Any]:
+        """Run ADR-04 3-layer forensic cadence probe, persist semaphore/plan, and return PremasterPlan."""
+        rec = _load_asset_row(asset_id)
+        req = body or ProbeCadenceRequest()
+        is_staged = rec.get("source_type") == "GDRIVE_RCLONE" and bool(rec.get("staged_local_path"))
+        target_path = Path(str(rec["staged_local_path"] if is_staged else rec["file_path"]))
+
+        plan = await asyncio.to_thread(
+            probe_cadence,
+            target_path,
+            hero_2x_mode=req.hero_2x_mode,
+            mode_override=req.mode_override,
+            run_layer2=True,
+            run_layer3=True,
+            enable_composite_restore=req.enable_composite_restore,
+            enable_bbmod=req.enable_bbmod,
+            is_staged_local=is_staged,
+        )
+        plans_dir = cfg.resolved_staging_dir / "premaster_plans"
+        plan_dest = plans_dir / f"{asset_id}_premaster_plan.json"
+        await asyncio.to_thread(write_premaster_plan_json, plan_dest, plan)
+
+        with db.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE media_assets
+                SET ai_traffic_light = ?, ai_notes = ?, cadence_type = ?, cadence_label = ?,
+                    premaster_plan_path = ?, post_seedvr2_unpad_json = ?, scanned_at = ?
+                WHERE id = ?
+                """,
+                (
+                    plan.ai_traffic_light,
+                    plan.ai_notes,
+                    plan.cadence_type,
+                    plan.cadence_label,
+                    str(plan_dest),
+                    json.dumps(plan.geometry.post_seedvr2_unpad.model_dump(), ensure_ascii=False),
+                    utc_now_iso(),
+                    asset_id,
+                ),
+            )
+        await ws_hub.emit_log(
+            "STAGE-1",
+            f"Diagnostico forense ADR-04 [{plan.ai_readiness}] para {rec['filename']}: {plan.cadence_label}.",
+        )
+        return {
+            "asset_id": asset_id,
+            "plan_path": str(plan_dest),
+            "plan": plan.model_dump(),
+        }
+
+    @app.post("/api/library/assets/{asset_id}/premaster")
+    async def post_asset_premaster(
+        asset_id: str,
+        body: PremasterStartRequest | None = None,
+    ) -> dict[str, Any]:
+        """Run ``core/ingest_premaster/runner.py`` in background, emitting WS progress and registering GREEN premaster."""
+        rec = _load_asset_row(asset_id)
+        req = body or PremasterStartRequest()
+        is_staged = rec.get("source_type") == "GDRIVE_RCLONE" and bool(rec.get("staged_local_path"))
+        src_path = Path(str(rec["staged_local_path"] if is_staged else rec["file_path"]))
+        if not src_path.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo origen no existe localmente; copia o descarga a SSD primero.",
+            )
+
+        if any(job["asset_id"] == asset_id and jid in premaster_tasks for jid, job in premaster_jobs.items()):
+            raise HTTPException(status_code=409, detail="Ya hay un premaster en curso para este archivo.")
+        job_id = f"pm_{uuid.uuid4().hex[:10]}"
+        out_dir = cfg.resolved_outputs_dir / "premasters" / asset_id
+        cancel_ev = threading.Event()
+        premaster_cancel_events[job_id] = cancel_ev
+
+        job_state: dict[str, Any] = {
+            "job_id": job_id,
+            "asset_id": asset_id,
+            "filename": str(rec["filename"]),
+            "mode": req.mode,
+            "codec": req.codec,
+            "status": "running",
+            "percent": 5,
+            "stage": "starting",
+            "message": f"Iniciando premaster 10-bit ADR-04 ({req.mode})...",
+            "premaster_asset_id": None,
+            "premaster_path": None,
+            "plan_path": None,
+            "post_seedvr2_unpad": None,
+            "error": None,
+        }
+        premaster_jobs[job_id] = job_state
+        loop = asyncio.get_running_loop()
+
+        def _on_progress(stage: str, pct: int, msg: str) -> None:
+            def publish() -> None:
+                if job_state["status"] != "running" or cancel_ev.is_set():
+                    return
+                job_state.update(stage=stage, percent=int(pct), message=msg)
+                asyncio.create_task(ws_hub.emit("premaster.progress", dict(job_state), tag="STAGE-1"))
+
+            loop.call_soon_threadsafe(publish)
+
+        encode_cfg = PremasterEncodeConfig(
+            codec=req.codec,
+            crf=req.crf,
+            mode_override=req.mode,
+            hero_2x_mode=(req.mode == "hero_5994p"),
+            enable_composite_restore=req.enable_composite_restore,
+            enable_bbmod=req.enable_bbmod,
+        )
+
+        async def _execute_job() -> None:
+            try:
+                if premaster_runner_cb is not None:
+                    plan, handoff = await asyncio.to_thread(
+                        premaster_runner_cb,
+                        src_path,
+                        out_dir,
+                        encode_cfg,
+                        cancel_ev,
+                        _on_progress,
+                    )
+                else:
+                    plan, handoff = await asyncio.to_thread(
+                        run_premaster_pipeline,
+                        src_path,
+                        out_dir,
+                        encode_cfg=encode_cfg,
+                        cancel_event=cancel_ev,
+                        progress_cb=_on_progress,
+                    )
+
+                if cancel_ev.is_set():
+                    raise RuntimeError("Premaster cancelado.")
+                if not handoff.verified:
+                    raise RuntimeError("El premaster no supero la verificacion.")
+                pm_path = Path(handoff.premaster_path)
+                unpad_dict = handoff.post_seedvr2_unpad.model_dump()
+                if pm_path.is_file():
+                    probed = await asyncio.to_thread(
+                        probe_media_file,
+                        pm_path,
+                        run_layer2=False,
+                        run_layer3=False,
+                        is_staged_local=True,
+                        premaster_plan_path=handoff.plan_path,
+                        post_seedvr2_unpad=unpad_dict,
+                    )
+                    pm_rec = probed.model_copy(
+                        update={
+                            "width": handoff.width or probed.width,
+                            "height": handoff.height or probed.height,
+                            "total_frames": handoff.total_frames or probed.total_frames,
+                            "segment_count_600f": (handoff.total_frames + 599) // 600 if handoff.total_frames else probed.segment_count_600f,
+                            "sar": handoff.out_sar,
+                            "dar": probed.dar,
+                            "pix_fmt": handoff.pix_fmt or "yuv420p10le",
+                            "ai_traffic_light": "VERDE",
+                            "ai_readiness": "GREEN",
+                            "ai_notes": (
+                                f"Premaster 10-bit ADR-04 verificado ({handoff.width}x{handoff.height} "
+                                f"BT.709 {handoff.fps}, unpad={unpad_dict}). Listo para SeedVR2."
+                            ),
+                            "cadence_type": (
+                                "progressive_23976"
+                                if handoff.fps == "24000/1001"
+                                else "progressive_2997"
+                            ),
+                            "cadence_label": (
+                                "23.976p (IVTC -20%)"
+                                if handoff.fps == "24000/1001"
+                                else ("59.94p Hero" if handoff.fps == "60000/1001" else "29.97p")
+                            ),
+                            "premaster_plan_path": handoff.plan_path,
+                            "post_seedvr2_unpad": unpad_dict,
+                        }
+                    )
+                else:
+                    fps_parts = handoff.fps.split("/")
+                    f_num = int(fps_parts[0]) if len(fps_parts) == 2 else 30000
+                    f_den = int(fps_parts[1]) if len(fps_parts) == 2 else 1001
+                    pm_rec = MediaAssetRecord(
+                        id=f"ast_pm_{uuid.uuid4().hex[:12]}",
+                        file_path=str(pm_path),
+                        filename=pm_path.name,
+                        duration_s=plan.layer1.duration_s,
+                        width=handoff.width,
+                        height=handoff.height,
+                        fps_num=f_num,
+                        fps_den=f_den,
+                        fps_display=handoff.fps,
+                        sar=handoff.out_sar,
+                        dar=handoff.out_dar,
+                        pix_fmt=handoff.pix_fmt,
+                        codec_name="h264",
+                        audio_codec="pcm_s24le",
+                        audio_channels=2,
+                        total_frames=max(1, plan.layer1.total_frames),
+                        segment_count_600f=max(1, (plan.layer1.total_frames + 599) // 600),
+                        ai_traffic_light="VERDE",
+                        ai_readiness="GREEN",
+                        ai_notes="Premaster 10-bit ADR-04 verificado. Listo para SeedVR2.",
+                        cadence_type="progressive_23976" if f_num == 24000 else "progressive_2997",
+                        cadence_label="23.976p (IVTC -20%)" if f_num == 24000 else "29.97p",
+                        premaster_plan_path=handoff.plan_path,
+                        post_seedvr2_unpad=unpad_dict,
+                        scanned_at=utc_now_iso(),
+                    )
+                upsert_media_asset_record(db, pm_rec)
+
+                job_state.update(
+                    {
+                        "status": "done",
+                        "percent": 100,
+                        "stage": "done",
+                        "message": f"Premaster 10-bit registrado en Biblioteca: {pm_rec.filename}",
+                        "premaster_asset_id": pm_rec.id,
+                        "premaster_path": pm_rec.file_path,
+                        "plan_path": handoff.plan_path,
+                        "post_seedvr2_unpad": unpad_dict,
+                    }
+                )
+                await ws_hub.emit("premaster.progress", dict(job_state), tag="STAGE-1")
+                await ws_hub.emit_log("STAGE-1", job_state["message"])
+            except Exception as exc:
+                cancelled = cancel_ev.is_set()
+                status = "cancelled" if cancelled else "failed"
+                job_state.update(
+                    {
+                        "status": status,
+                        "stage": status,
+                        "error": None if cancelled else str(exc),
+                        "message": "Premaster cancelado." if cancelled else f"Premaster fallido: {exc}",
+                    }
+                )
+                await ws_hub.emit("premaster.progress", dict(job_state), tag="STAGE-1")
+                await ws_hub.emit_log("STAGE-1", job_state["message"], level="ERROR")
+            finally:
+                premaster_cancel_events.pop(job_id, None)
+                premaster_tasks.pop(job_id, None)
+
+        task = asyncio.create_task(_execute_job(), name=f"premaster-{job_id}")
+        premaster_tasks[job_id] = task
+        if req.wait:
+            await task
+        return dict(job_state)
+
+    @app.get("/api/library/premaster/jobs/{job_id}")
+    async def get_premaster_job(job_id: str) -> dict[str, Any]:
+        job = premaster_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Trabajo de premaster no encontrado: {job_id}")
+        return dict(job)
+
+    @app.post("/api/library/premaster/jobs/{job_id}/cancel")
+    async def post_cancel_premaster_job(job_id: str) -> dict[str, Any]:
+        job = premaster_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Trabajo de premaster no encontrado: {job_id}")
+        ev = premaster_cancel_events.get(job_id)
+        if ev is not None and job["status"] == "running":
+            ev.set()
+            job["stage"] = "cancelling"
+            job["message"] = "Cancelando premaster..."
+        return dict(job)
 
     @app.delete("/api/library/assets/{asset_id}")
     async def delete_library_asset(asset_id: str) -> dict[str, Any]:

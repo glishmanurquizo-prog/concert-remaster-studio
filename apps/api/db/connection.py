@@ -216,6 +216,10 @@ class StudioDatabase:
             ("source_type", "TEXT NOT NULL DEFAULT 'LOCAL'"),
             ("remote_path", "TEXT"),
             ("staged_local_path", "TEXT"),
+            ("cadence_type", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("cadence_label", "TEXT NOT NULL DEFAULT '29.97p'"),
+            ("premaster_plan_path", "TEXT"),
+            ("post_seedvr2_unpad_json", "TEXT NOT NULL DEFAULT '{}'"),
         )
         missing = [(col, ddl) for col, ddl in additions if col not in existing]
         if not missing:

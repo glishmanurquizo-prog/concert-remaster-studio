@@ -20,7 +20,9 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Protocol
+from urllib.parse import quote, urlencode
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -44,8 +46,9 @@ class SpotPricingPolicy(BaseModel):
     - PROHIBIDO ``max_spot_usd_h > 1.35`` USD/h.
     """
 
-    max_spot_usd_h: float = Field(default=NEBIUS_SPOT_MAX_CAP_USD_H)
+    max_spot_usd_h: float = Field(default=NEBIUS_SPOT_MAX_CAP_USD_H, allow_inf_nan=False)
     follows_spot_price: bool = Field(default=False)
+    policy_id: str | None = None
 
     @model_validator(mode="after")
     def _enforce_adr10_spot_guardrails(self) -> SpotPricingPolicy:
@@ -133,7 +136,7 @@ class NebiusRestClient:
         self,
         *,
         api_key: str,
-        base_url: str = "https://api.eu-north1.nebius.cloud/compute/v1",
+        base_url: str = "https://api.nebius.cloud/compute/v1",
         timeout_s: float = 20.0,
     ) -> None:
         self._api_key = api_key.strip()
@@ -146,7 +149,10 @@ class NebiusRestClient:
         path: str,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        url = f"{self._base_url}/{path.lstrip('/')}"
+        if path.startswith("/billing/"):
+            url = f"{self._base_url.removesuffix('/compute/v1')}{path}"
+        else:
+            url = f"{self._base_url}/{path.lstrip('/')}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(
             url,
@@ -165,24 +171,41 @@ class NebiusRestClient:
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"Nebius API {method} {path} fallo HTTP {exc.code}.") from None
 
+    def get_spot_policy(self, policy_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/billing/v1/pricing-policies/{quote(policy_id, safe='')}")
+
     def create_instance(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "instances", payload)
 
+    def _list_resources(self, resource: str, project_id: str) -> list[dict[str, Any]]:
+        params = {"parentId": project_id}
+        items: list[dict[str, Any]] = []
+        seen_tokens: set[str] = set()
+        while True:
+            page = self._request("GET", f"{resource}?{urlencode(params)}")
+            page_items = page.get("items", page.get(resource, []))
+            if not isinstance(page_items, list):
+                raise RuntimeError("Respuesta Nebius invalida al listar recursos.")
+            items.extend(page_items)
+            token = page.get("next_page_token") or page.get("nextPageToken")
+            if not token:
+                return items
+            if not isinstance(token, str) or token in seen_tokens:
+                raise RuntimeError("Paginacion Nebius invalida al listar recursos.")
+            seen_tokens.add(token)
+            params["pageToken"] = token
+
     def list_instances(self, project_id: str) -> list[dict[str, Any]]:
-        data = self._request("GET", f"instances?parent_id={project_id}")
-        items = data.get("items") or data.get("instances") or []
-        return list(items) if isinstance(items, list) else []
+        return self._list_resources("instances", project_id)
 
     def delete_instance(self, instance_id: str) -> None:
-        self._request("DELETE", f"instances/{instance_id}")
+        self._request("DELETE", f"instances/{quote(instance_id, safe='')}")
 
     def list_disks(self, project_id: str) -> list[dict[str, Any]]:
-        data = self._request("GET", f"disks?parent_id={project_id}")
-        items = data.get("items") or data.get("disks") or []
-        return list(items) if isinstance(items, list) else []
+        return self._list_resources("disks", project_id)
 
     def delete_disk(self, disk_id: str) -> None:
-        self._request("DELETE", f"disks/{disk_id}")
+        self._request("DELETE", f"disks/{quote(disk_id, safe='')}")
 
 
 def _is_studio_managed_resource(resource: dict[str, Any]) -> bool:
@@ -232,44 +255,57 @@ class NebiusBackend:
     def build_instance_payload(spec: NebiusInstanceSpec) -> dict[str, Any]:
         """Construct validated Nebius Compute v1 payload for ``gpu-rtx6000-a`` / ``ubuntu24.04-cuda13.0``."""
         payload: dict[str, Any] = {
-            "metadata": {
-                "parent_id": spec.project_id,
-                "name": spec.name,
-                "labels": dict(spec.labels),
-            },
+            "metadata": {"parentId": spec.project_id, "name": spec.name, "labels": dict(spec.labels)},
             "spec": {
-                "resources": {
-                    "platform": "gpu-rtx6000",
-                    "preset": spec.preset,
+                "resources": {"platform": "gpu-rtx6000", "preset": spec.preset},
+                "bootDisk": {
+                    "attachMode": "READ_WRITE",
+                    "managedDisk": {
+                        "name": f"{spec.name}-boot",
+                        "labels": dict(spec.labels),
+                        "spec": {
+                            "sourceImageFamily": {"imageFamily": spec.os_image},
+                            "sizeGibibytes": str(spec.boot_disk_size_gib),
+                            "type": "NETWORK_SSD",
+                        },
+                    },
                 },
-                "boot_disk": {
-                    "os_image": spec.os_image,
-                    "size_gib": spec.boot_disk_size_gib,
-                    "type": "NETWORK_SSD",
-                    "auto_delete": True,
-                },
-                "pricing_mode": spec.pricing_mode,
             },
         }
         if spec.pricing_mode == "spot_capped":
             assert spec.spot_policy is not None
-            payload["spec"]["preemptible"] = {
-                "on_preemption": "DELETE",
-                "priority": 1,
-                "pricing_policy": {
-                    "type": "SpotPricingPolicy",
-                    "follows_spot_price": False,
-                    "max_price_usd_per_hour": round(spec.spot_policy.max_spot_usd_h, 4),
-                },
-            }
+            if not spec.spot_policy.policy_id:
+                raise ValueError("Nebius Spot exige un ID de politica de precio verificada.")
+            payload["spec"]["spotPricingPolicy"] = {"id": spec.spot_policy.policy_id}
         else:
-            payload["spec"]["hourly_rate_usd"] = NEBIUS_ONDEMAND_USD_H
+            payload["spec"]["onDemand"] = {}
         return payload
 
     def provision_worker(self, spec: NebiusInstanceSpec) -> dict[str, Any]:
-        """Provision a validated Nebius Blackwell worker instance."""
+        """Provision only after verifying the provider-side Spot cap."""
         payload = self.build_instance_payload(spec)
-        return self._get_client().create_instance(payload)
+        client = self._get_client()
+        if spec.pricing_mode == "spot_capped":
+            policy = spec.spot_policy
+            assert policy is not None and policy.policy_id
+            lookup = getattr(client, "get_spot_policy", None)
+            try:
+                remote = lookup(policy.policy_id)
+                meta, remote_spec, status = (remote[key] for key in ("metadata", "spec", "status"))
+                max_price = Decimal(remote_spec["pricing"]["maxPriceV1"]["maxPrice"])
+                valid = (
+                    meta["parentId"] == spec.project_id
+                    and remote_spec["computeInstanceSpec"]["v1"]["platform"] == payload["spec"]["resources"]["platform"]
+                    and status["state"] == "STATE_ACTIVE"
+                    and status["currency"] == "USD"
+                    and max_price.is_finite()
+                    and Decimal(0) < max_price <= Decimal(str(policy.max_spot_usd_h))
+                )
+            except (TypeError, KeyError, ValueError, InvalidOperation, RuntimeError):
+                valid = False
+            if not valid:
+                raise RuntimeError("Nebius Spot rechazado: el techo de la politica remota no pudo verificarse.")
+        return client.create_instance(payload)
 
     def register_completed_segment(
         self,
@@ -302,14 +338,23 @@ class NebiusBackend:
                 "signal": int(signum) if signum is not None else int(signal.SIGTERM),
                 "flushed_at_unix": round(time.time(), 3),
             }
-            key = self.r2_store.write_segment_checkpoint(batch_id, seg_idx, enriched)
+            try:
+                key = self.r2_store.write_segment_checkpoint(batch_id, seg_idx, enriched)
+            except Exception:
+                continue
             self._flushed_checkpoints.add((batch_id, seg_idx))
             flushed_keys.append(key)
         return flushed_keys
 
     def install_sigterm_handler(self) -> Any:
         """Install ``handle_sigterm_preemption`` on ``signal.SIGTERM`` returning prior handler."""
-        return signal.signal(signal.SIGTERM, self.handle_sigterm_preemption)
+        def checkpoint_and_exit(signum: int, frame: Any) -> None:
+            try:
+                self.handle_sigterm_preemption(signum, frame)
+            finally:
+                raise SystemExit(128 + signum)
+
+        return signal.signal(signal.SIGTERM, checkpoint_and_exit)
 
     def delete_all_studio_resources(
         self,
@@ -333,60 +378,40 @@ class NebiusBackend:
         deleted_disks: list[str] = []
         actions_issued: list[str] = []
         errors: list[str] = []
-        remaining_ids: list[str] = []
-        verified_zero = False
-
-        # 1. Strict DELETE on every studio-managed instance (poll until nebius_live_instances == 0)
-        for attempt in range(1, max(1, max_poll_attempts) + 1):
-            try:
-                instances = client.list_instances(pid)
-                studio_instances = [inst for inst in instances if _is_studio_managed_resource(inst)]
-                remaining_ids = [
-                    iid for inst in studio_instances if (iid := _extract_resource_id(inst))
-                ]
-            except Exception as exc:
-                errors.append(f"list_instances intento #{attempt}: {exc}")
-                if attempt < max_poll_attempts:
+        def delete_and_verify(kind: str, list_fn: Any, delete_fn: Any, deleted: list[str]) -> tuple[bool, list[str]]:
+            remaining: list[str] = []
+            attempts = max(1, max_poll_attempts)
+            for attempt in range(attempts + 1):
+                try:
+                    remaining = [
+                        _extract_resource_id(resource)
+                        for resource in list_fn(pid) if _is_studio_managed_resource(resource)
+                    ]
+                    if not remaining:
+                        return True, []
+                    if not all(remaining):
+                        raise RuntimeError("Recurso administrado sin ID.")
+                    if attempt < attempts:
+                        for resource_id in remaining:
+                            try:
+                                delete_fn(resource_id)
+                                actions_issued.append(f"DELETE:{kind}:{resource_id}")
+                                if resource_id not in deleted:
+                                    deleted.append(resource_id)
+                            except Exception:
+                                errors.append(f"DELETE {kind} fallo.")
+                except Exception:
+                    errors.append(f"No se pudo verificar la lista de {kind}.")
+                if attempt < attempts:
                     sleep_fn(poll_interval_s)
-                continue
+            return False, remaining
 
-            if not remaining_ids:
-                verified_zero = True
-                break
-
-            for iid in remaining_ids:
-                try:
-                    # ADR-10 Phase C: STRICT DELETE ONLY (NEVER STOP)
-                    client.delete_instance(iid)
-                    actions_issued.append(f"DELETE:instance:{iid}")
-                    if iid not in deleted_instances:
-                        deleted_instances.append(iid)
-                except Exception as exc:
-                    errors.append(f"DELETE instance {iid}: {exc}")
-
-            if attempt < max_poll_attempts:
-                sleep_fn(poll_interval_s)
-
-        # 2. Strict DELETE on every studio-managed SSD disk (prevents lingering storage billing)
-        try:
-            disks = client.list_disks(pid)
-            for disk in disks:
-                if not _is_studio_managed_resource(disk):
-                    continue
-                did = _extract_resource_id(disk)
-                if not did:
-                    continue
-                try:
-                    client.delete_disk(did)
-                    actions_issued.append(f"DELETE:disk:{did}")
-                    if did not in deleted_disks:
-                        deleted_disks.append(did)
-                except Exception as exc:
-                    errors.append(f"DELETE disk {did}: {exc}")
-        except Exception as exc:
-            errors.append(f"list_disks: {exc}")
-
-        live_count = 0 if verified_zero else (len(remaining_ids) if remaining_ids else -1)
+        instances_zero, remaining_ids = delete_and_verify(
+            "instance", client.list_instances, client.delete_instance, deleted_instances
+        )
+        disks_zero, _ = delete_and_verify("disk", client.list_disks, client.delete_disk, deleted_disks)
+        verified_zero = instances_zero and disks_zero
+        live_count = 0 if instances_zero else (len(remaining_ids) if remaining_ids else -1)
         return NebiusTeardownReport(
             verified_zero=verified_zero,
             nebius_live_instances=live_count,

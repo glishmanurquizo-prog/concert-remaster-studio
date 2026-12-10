@@ -273,8 +273,8 @@ def compare_cloud_providers(
     """Compare real USD costs across Modal, Nebius On-Demand ($1.80/h), and Nebius Spot (<= $1.35/h).
 
     FinOps Policy (ADR-10 Phase C):
-    - Canaries and short batches (``< 10`` songs) default to **Modal Serverless** (Zero-Idle).
-    - Full concerts (``>= 10`` songs) recommend **Nebius + Cloudflare R2** ($0.00 egress).
+    - Canaries and batches through 10 hours default to Modal Serverless.
+    - Archive batches over 10 hours can favor Nebius + Cloudflare R2.
     """
     rc = rate_card or DEFAULT_RATE_CARD
     spec = worker_spec or WorkerResourceSpec()
@@ -344,16 +344,17 @@ def compare_cloud_providers(
     )
 
     song_count = len(songs)
-    if is_canary or song_count < rc.nebius_recommended_min_songs:
+    hours = sum(song.duration_s for song in songs) / 3600
+    if is_canary or hours <= rc.nebius_archive_threshold_hours or q_spot.savings_vs_modal_usd <= 0:
         recommended: CloudProvider = "modal"
         reason = (
-            "Modal Serverless recomendado para canarios y lotes cortos (< 10 canciones): "
+            "Modal Serverless recomendado para este lote: "
             "arranque rapido y Zero-Idle (scaledown_window=5)."
         )
     else:
         recommended = "nebius_spot_capped"
         reason = (
-            f"Nebius + Cloudflare R2 recomendado para conciertos completos ({song_count} canciones >= 10): "
+            f"Nebius + Cloudflare R2 para archivo de {hours:.1f} h: "
             f"ahorro estimado de ${q_spot.savings_vs_modal_usd:.2f} USD ({q_spot.savings_vs_modal_pct:.1f}%) "
             f"en Spot <= $1.35/h o ${q_od.savings_vs_modal_usd:.2f} USD en On-Demand ($1.80/h) con $0 egress."
         )

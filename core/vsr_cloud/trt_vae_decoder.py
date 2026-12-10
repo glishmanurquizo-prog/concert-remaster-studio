@@ -24,6 +24,7 @@ Implements the ADR-10 Phase B contract on Blackwell (``sm_120`` RTX-PRO-6000):
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -112,7 +113,7 @@ def validate_tensorrt_version_policy(spec_or_version: str | None) -> str:
                 f"PROHIBIDO (ADR-10 Fase B): TensorRT {banned_ver} vetado (TensorRT#4906 en RTX PRO 6000); "
                 f"fijar estrictamente {PINNED_TENSORRT_SPEC}."
             )
-    if PINNED_TENSORRT_VERSION not in lower:
+    if lower not in {PINNED_TENSORRT_SPEC, PINNED_TENSORRT_VERSION}:
         raise ValueError(
             f"PROHIBIDO (ADR-10 Fase B): version TensorRT no autorizada ({raw!r}); "
             f"se exige pin exacto {PINNED_TENSORRT_SPEC}."
@@ -149,21 +150,6 @@ def validate_trt_precision_policy(
             "PROHIBIDO (ADR-10 Fase B): FP8/INT8 ConvRot vetados en Conv3d del VAE; "
             "mantener FP16 con GroupNorm y conv_out bloqueados en FP32."
         )
-
-
-def _is_fp32_locked_layer_name(name: str, layer_type_name: str = "") -> bool:
-    """Return True when a TRT/ONNX layer belongs to ``GroupNorm`` or ``conv_out`` (must stay FP32)."""
-    low = (name or "").lower()
-    tlow = (layer_type_name or "").lower()
-    if "groupnorm" in low or "group_norm" in low or "norm_out" in low:
-        return True
-    if re.search(r"(?:^|[./_])gn\d*(?:$|[./_])", low):
-        return True
-    if "conv_out" in low or "out_conv" in low:
-        return True
-    if "normalization" in tlow and ("norm" in low or "gn" in low):
-        return True
-    return False
 
 
 @torch.no_grad()
@@ -262,6 +248,9 @@ class _StatefulDecoderOnnxWrapper(nn.Module):
     ) -> None:
         super().__init__()
         self._slice_fn = slice_fn
+        module = getattr(slice_fn, "export_module", None)
+        if isinstance(module, nn.Module):
+            self.decoder = module
         self._stage = stage
 
     def forward(
@@ -349,26 +338,27 @@ class TrtDecoderTelemetry:
 
 
 def _configure_strongly_typed_fp32_guards(network: Any, trt_mod: Any) -> list[str]:
-    """Force every ``GroupNorm`` and ``conv_out`` layer in a TRT network to FP32.
-
-    Returns the list of layer names locked to FP32.
-    """
+    """Verify FP32 at the math nodes of the already typed ONNX graph."""
     locked: list[str] = []
-    float_dt = getattr(getattr(trt_mod, "DataType", None), "FLOAT", None)
-    num_layers = int(getattr(network, "num_layers", 0))
-    for i in range(num_layers):
+    has_norm = False
+    has_conv_out = False
+    float_dt = trt_mod.DataType.FLOAT
+    for i in range(network.num_layers):
         layer = network.get_layer(i)
-        name = str(getattr(layer, "name", f"layer_{i}"))
-        ltype = str(getattr(layer, "type", ""))
-        if _is_fp32_locked_layer_name(name, ltype):
-            if float_dt is not None:
-                with contextlib.suppress(Exception):
-                    layer.precision = float_dt
-                num_out = int(getattr(layer, "num_outputs", 0))
-                for out_idx in range(num_out):
-                    with contextlib.suppress(Exception):
-                        layer.set_output_type(out_idx, float_dt)
-            locked.append(name)
+        name, kind = str(layer.name), str(layer.type).lower()
+        lower = name.lower()
+        is_norm = "normalization" in kind or "instancenormalization" in lower
+        is_conv_out = "convolution" in kind and ("conv_out" in lower or "out_conv" in lower)
+        if not (is_norm or is_conv_out):
+            continue
+        tensors = [layer.get_input(0), layer.get_output(0)]
+        if any(tensor is None or tensor.dtype != float_dt for tensor in tensors):
+            raise RuntimeError(f"TensorRT VAE sin FP32 en la capa {name}.")
+        locked.append(name)
+        has_norm |= is_norm
+        has_conv_out |= is_conv_out
+    if not (has_norm and has_conv_out):
+        raise RuntimeError("TensorRT VAE no pudo verificar GroupNorm y conv_out en FP32.")
     return locked
 
 
@@ -390,8 +380,18 @@ class _RealTensorRtPlanRunner:
         if self._engine is None:
             raise RuntimeError("No se pudo deserializar el motor TensorRT (.plan).")
         self._context = self._engine.create_execution_context()
+        if self._context is None:
+            raise RuntimeError("No se pudo crear el contexto de ejecucion TensorRT.")
         self._input_names = list(input_names)
         self._output_names = list(output_names)
+
+    def _torch_dtype(self, name: str) -> torch.dtype:
+        dtype = self._engine.get_tensor_dtype(name)
+        if dtype == self._trt.DataType.HALF:
+            return torch.float16
+        if dtype == self._trt.DataType.FLOAT:
+            return torch.float32
+        raise RuntimeError(f"Tipo TensorRT prohibido para {name}: {dtype}.")
 
     @torch.no_grad()
     def execute(
@@ -403,16 +403,19 @@ class _RealTensorRtPlanRunner:
         dev = latent_slice.device
         inputs = [latent_slice.contiguous(), *[c.contiguous() for c in cache_in]]
         for name, tensor in zip(self._input_names, inputs, strict=True):
-            self._context.set_input_shape(name, tuple(tensor.shape))
-            self._context.set_tensor_address(name, int(tensor.data_ptr()))
+            if tensor.dtype != self._torch_dtype(name) or not tensor.is_cuda:
+                raise RuntimeError(f"TensorRT VAE recibio un tensor incompatible para {name}.")
+            if not self._context.set_input_shape(name, tuple(tensor.shape)):
+                raise RuntimeError(f"TensorRT VAE rechazo la forma de {name}.")
+            if not self._context.set_tensor_address(name, int(tensor.data_ptr())):
+                raise RuntimeError(f"TensorRT VAE rechazo la direccion de {name}.")
 
         outputs: list[torch.Tensor] = []
         for name in self._output_names:
             shape = tuple(int(d) for d in self._context.get_tensor_shape(name))
-            dt = self._engine.get_tensor_dtype(name)
-            torch_dt = torch.float16 if "HALF" in str(dt).upper() else torch.float32
-            buf = torch.empty(shape, dtype=torch_dt, device=dev)
-            self._context.set_tensor_address(name, int(buf.data_ptr()))
+            buf = torch.empty(shape, dtype=self._torch_dtype(name), device=dev)
+            if not self._context.set_tensor_address(name, int(buf.data_ptr())):
+                raise RuntimeError(f"TensorRT VAE rechazo el buffer de {name}.")
             outputs.append(buf)
 
         stream = torch.cuda.current_stream(dev)
@@ -576,24 +579,30 @@ class StatefulTrtVaeDecoder:
 
         # Reference PyTorch FP16 (or FP32 on CPU) baseline for numerical PSNR >= 58 dB check
         ref_in = [] if stage == "INIT" else [c.detach().clone() for c in sample_cache_in]
-        ref_out, _ = slice_fn(sample_latent.detach().clone(), ref_in)
+        ref_out, ref_cache = slice_fn(sample_latent.detach().clone(), ref_in)
         validate_no_bf16(ref_out, "trt_reference_output")
 
-        if plan_dest.is_file() and plan_dest.stat().st_size > 0 and not force_rebuild:
-            plan_bytes = plan_dest.read_bytes()
-            fp32_locked: list[str] = []
-            meta_file = plan_dest.with_suffix(".meta.json")
-            if meta_file.is_file():
-                with contextlib.suppress(Exception):
-                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                    fp32_locked = list(meta.get("fp32_locked_layers") or [])
-        else:
+        plan_bytes = b""
+        meta_file = plan_dest.with_suffix(".meta.json")
+        onnx_bytes = onnx_path.read_bytes()
+        onnx_sha = hashlib.sha256(onnx_bytes).hexdigest()
+        if not force_rebuild:
+            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                raw_plan = plan_dest.read_bytes()
+                if (
+                    meta.get("onnx_sha256") == onnx_sha
+                    and meta.get("plan_sha256") == hashlib.sha256(raw_plan).hexdigest()
+                    and meta.get("fp32_locked_layers")
+                ):
+                    plan_bytes = raw_plan
+                    fp32_locked = list(meta["fp32_locked_layers"])
+        if not plan_bytes:
             logger = trt_mod.Logger(trt_mod.Logger.WARNING)
             builder = trt_mod.Builder(logger)
             flags = 1 << int(trt_mod.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
             network = builder.create_network(flags)
             parser = trt_mod.OnnxParser(network, logger)
-            onnx_bytes = onnx_path.read_bytes() if onnx_path.is_file() else b"ONNX_STUB"
             if not parser.parse(onnx_bytes):
                 errs = []
                 for idx in range(int(getattr(parser, "num_errors", 0))):
@@ -602,18 +611,23 @@ class StatefulTrtVaeDecoder:
 
             fp32_locked = _configure_strongly_typed_fp32_guards(network, trt_mod)
             config = builder.create_builder_config()
+            if hasattr(trt_mod, "BuilderFlag") and hasattr(trt_mod.BuilderFlag, "TF32"):
+                config.clear_flag(trt_mod.BuilderFlag.TF32)
             serialized = builder.build_serialized_network(network, config)
             if serialized is None:
                 raise RuntimeError("TensorRT build_serialized_network devolvio None.")
             plan_bytes = bytes(serialized)
 
         runner = self._instantiate_runner(plan_bytes, trt_mod, input_names, output_names)
-        cand_out, _ = runner.execute(
+        cand_out, cand_cache = runner.execute(
             sample_latent.detach().clone(),
             [] if stage == "INIT" else [c.detach().clone() for c in sample_cache_in],
         )
-        psnr_db = compute_psnr_db(ref_out, cand_out)
-        self.last_psnr_db = psnr_db
+        state_pairs = zip(ref_cache, cand_cache, strict=True)
+        scores = [compute_psnr_db(ref_out, cand_out)]
+        scores.extend(compute_psnr_db(ref, cand) for ref, cand in state_pairs)
+        psnr_db = min(scores)
+        self.last_psnr_db = min(psnr_db, 120.0)
         passed = psnr_db >= self.min_psnr_db
         if not passed:
             raise RuntimeError(
@@ -633,14 +647,18 @@ class StatefulTrtVaeDecoder:
             dynamo=REQUIRED_ONNX_DYNAMO,
             strongly_typed=True,
             fp32_locked_layers=fp32_locked,
-            psnr_db=psnr_db,
+            psnr_db=self.last_psnr_db,
             passed_psnr_gate=True,
             input_names=input_names,
             output_names=output_names,
             build_s=time.monotonic() - t0,
         )
         _atomic_promote_plan(
-            json.dumps(artifact.to_dict(), indent=2).encode("utf-8"),
+            json.dumps({
+                **artifact.to_dict(),
+                "onnx_sha256": onnx_sha,
+                "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+            }, indent=2).encode("utf-8"),
             plan_dest.with_suffix(".meta.json"),
         )
         key = (stage, (int(tile_hw[0]), int(tile_hw[1])))
@@ -672,6 +690,7 @@ class StatefulTrtVaeDecoder:
         *,
         tile_hw: tuple[int, int],
         slice_latents: int = 8,
+        output_buffer: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode one latent tile ``(B, C, T_lat, H_lat, W_lat)`` using TRT 10.15.1.29 or safe fallback."""
         validate_no_bf16(tile_5d, "vae_decoder_tile_in")
@@ -697,6 +716,16 @@ class StatefulTrtVaeDecoder:
             )
             cache_state: list[torch.Tensor] = []
             outputs: list[torch.Tensor] = []
+            offset = 0
+
+            def emit(out: torch.Tensor) -> None:
+                nonlocal offset
+                if output_buffer is None:
+                    outputs.append(out)
+                else:
+                    end = offset + out.size(2)
+                    output_buffer[:, :, offset:end].copy_(out)
+                    offset = end
             active_ref_t = int(slices[1].shape[2]) if len(slices) > 1 else int(slices[0].shape[2])
 
             for idx, slc in enumerate(slices):
@@ -704,7 +733,7 @@ class StatefulTrtVaeDecoder:
                 if stage == "ACTIVE" and int(slc.shape[2]) != active_ref_t:
                     out, cache_state = slice_fn(slc, cache_state)
                     validate_no_bf16(out, "vae_decoder_tail_out")
-                    outputs.append(out)
+                    emit(out)
                     continue
 
                 key = (stage, hw)
@@ -720,8 +749,12 @@ class StatefulTrtVaeDecoder:
                 runner = self._runners[key]
                 out, cache_state = runner.execute(slc, cache_state)
                 validate_no_bf16(out, "trt_vae_decoder_out")
-                outputs.append(out)
+                emit(out)
 
+            if output_buffer is not None:
+                if offset != output_buffer.size(2):
+                    raise RuntimeError("El decoder TRT produjo un conteo de cuadros incorrecto.")
+                return output_buffer
             return torch.cat(outputs, dim=2) if len(outputs) > 1 else outputs[0]
         except Exception as exc:
             self._degrade_to_compiled_graph(

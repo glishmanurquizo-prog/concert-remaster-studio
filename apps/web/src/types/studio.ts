@@ -1,5 +1,32 @@
 export type TrafficLight = "VERDE" | "AMARILLO" | "ROJO";
 
+export type AiReadinessLight = "GREEN" | "AMBER" | "RED";
+
+export type PremasterMode = "standard_2997p" | "ivtc_23976p" | "hero_5994p";
+
+export interface PremasterJobStatus {
+  job_id: string;
+  asset_id: string;
+  filename: string;
+  mode: PremasterMode;
+  codec: string;
+  status: "running" | "done" | "failed" | "cancelled";
+  percent: number;
+  stage: string;
+  message: string;
+  premaster_asset_id?: string | null;
+  premaster_path?: string | null;
+  plan_path?: string | null;
+  post_seedvr2_unpad?: Record<string, number> | null;
+  error?: string | null;
+}
+
+export interface StudioToolAvailability {
+  available: boolean;
+  path?: string | null;
+  version?: string | null;
+}
+
 export type TemporalPolicy = "29.97p" | "23.976p" | "59.94p_hero_2x";
 
 export type VsrRoutingMode = "fixed_2_5x" | "adaptive_2x_2_5x" | "fixed_2_0x";
@@ -264,6 +291,7 @@ export interface HealthStatus {
   db_path: string;
   kill_switch_frozen: boolean;
   uptime_s: number;
+  tools?: Record<string, StudioToolAvailability>;
 }
 
 export interface MediaAsset {
@@ -285,7 +313,12 @@ export interface MediaAsset {
   total_frames: number;
   segment_count_600f: number;
   ai_traffic_light: TrafficLight;
+  ai_readiness?: AiReadinessLight;
   ai_notes: string;
+  cadence_type?: string;
+  cadence_label?: string;
+  premaster_plan_path?: string | null;
+  post_seedvr2_unpad?: Record<string, number>;
   source_type?: "LOCAL" | "GDRIVE_RCLONE";
   remote_path?: string | null;
   staged_local_path?: string | null;

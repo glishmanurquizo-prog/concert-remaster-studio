@@ -937,13 +937,13 @@ export function RecipePanel({
                   Backend Cloud (ADR-10 Fase C) y VAE Decoder (Fase B)
                 </h2>
                 <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  Modal para canarios/lotes cortos (&lt; 10 canciones) o arbitraje Nebius + Cloudflare R2 para conciertos completos (&gt;= 10 canciones).
+                  Modal para ejecutar lotes. Comparativa Nebius + Cloudflare R2 para archivos de más de 10 horas.
                 </p>
               </div>
               <span className="gemini-gradient-badge">
-                {isCanary || selectedAssetIds.length < 10
+                {(estimate?.cloud_comparison?.recommended_provider ?? "modal") === "modal"
                   ? "RECOMENDADO: MODAL"
-                  : "RECOMENDADO: NEBIUS + R2"}
+                  : "COTIZACIÓN: NEBIUS + R2"}
               </span>
             </div>
 
@@ -951,11 +951,7 @@ export function RecipePanel({
               {CLOUD_PROVIDER_OPTIONS.map((opt) => {
                 const active = cloudProvider === opt.value;
                 const isRecommended =
-                  estimate?.cloud_comparison?.recommended_provider === opt.value ||
-                  (!estimate &&
-                    ((isCanary || selectedAssetIds.length < 10)
-                      ? opt.value === "modal"
-                      : opt.value === "nebius_spot_capped"));
+                  (estimate?.cloud_comparison?.recommended_provider ?? "modal") === opt.value;
                 const quote =
                   opt.value === "modal"
                     ? estimate?.cloud_comparison?.modal

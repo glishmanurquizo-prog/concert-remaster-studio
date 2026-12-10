@@ -17,6 +17,7 @@ Implements the ADR-02 VFI contract:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -104,6 +105,7 @@ class VfiDecisionsManifest(BaseModel):
     model_version: str = RIFE_TARGET_MODEL_VERSION
     backend: str = "optical_flow_fallback"
     rife_backend: str = "optical_flow_fallback"
+    fallback_reason: str | None = None
     source_frames: int
     output_frames: int
     counts: dict[str, int] = Field(default_factory=dict)
@@ -497,7 +499,7 @@ class _RifeIFBlock(nn.Module):
         )
         self.convblock = nn.Sequential(*[_RifeResConv(c) for _ in range(num_res)])
         self.lastconv = nn.Sequential(
-            nn.ConvTranspose2d(c, 4 * 5, 4, 2, 1),
+            nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1),
             nn.PixelShuffle(2),
         )
 
@@ -506,7 +508,7 @@ class _RifeIFBlock(nn.Module):
         x: torch.Tensor,
         flow: torch.Tensor | None = None,
         scale: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         h, w = int(x.shape[2]), int(x.shape[3])
         if scale != 1.0:
             x = F.interpolate(x, scale_factor=1.0 / scale, mode="bilinear", align_corners=False)
@@ -524,7 +526,7 @@ class _RifeIFBlock(nn.Module):
             tmp = F.interpolate(tmp, size=(h, w), mode="bilinear", align_corners=False)
         flow_out = tmp[:, :4] * float(scale)
         mask_out = tmp[:, 4:5]
-        return flow_out, mask_out
+        return flow_out, mask_out, tmp[:, 5:]
 
 
 def _rife_warp_bchw(img: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
@@ -563,15 +565,16 @@ class IFNetV425(nn.Module):
     def __init__(
         self,
         *,
-        channels: tuple[int, int, int, int] = (192, 128, 96, 64),
+        channels: tuple[int, int, int, int, int] = (192, 128, 96, 64, 32),
         num_res: int = 8,
     ) -> None:
         super().__init__()
         self.encode = _RifeHead(feature_channels=4)
         self.block0 = _RifeIFBlock(7 + 8, c=channels[0], num_res=num_res)
-        self.block1 = _RifeIFBlock(8 + 4 + 8, c=channels[1], num_res=num_res)
-        self.block2 = _RifeIFBlock(8 + 4 + 8, c=channels[2], num_res=num_res)
-        self.block3 = _RifeIFBlock(8 + 4 + 8, c=channels[3], num_res=num_res)
+        self.block1 = _RifeIFBlock(8 + 4 + 8 + 8, c=channels[1], num_res=num_res)
+        self.block2 = _RifeIFBlock(8 + 4 + 8 + 8, c=channels[2], num_res=num_res)
+        self.block3 = _RifeIFBlock(8 + 4 + 8 + 8, c=channels[3], num_res=num_res)
+        self.block4 = _RifeIFBlock(8 + 4 + 8 + 8, c=channels[4], num_res=num_res)
 
     def forward(
         self,
@@ -591,8 +594,9 @@ class IFNetV425(nn.Module):
 
         b, _, orig_h, orig_w = img0.shape
         # Pad to multiple of 64 so multi-scale pyramid (8x -> 1x) aligns cleanly
-        pad_h = (64 - (orig_h % 64)) % 64
-        pad_w = (64 - (orig_w % 64)) % 64
+        alignment = 128 if scale <= 0.5 else 64
+        pad_h = (-orig_h) % alignment
+        pad_w = (-orig_w) % alignment
         if pad_h > 0 or pad_w > 0:
             x0 = F.pad(img0, (0, pad_w, 0, pad_h), mode="replicate")
             x1 = F.pad(img1, (0, pad_w, 0, pad_h), mode="replicate")
@@ -610,8 +614,8 @@ class IFNetV425(nn.Module):
 
         # Coarse-to-fine scale pyramid: scale=0.5 (WHIP_PAN) doubles coarse field of view
         scale_factor = 2.0 if float(scale) <= 0.5 else 1.0
-        scale_list = [8.0 * scale_factor, 4.0 * scale_factor, 2.0 * scale_factor, 1.0 * scale_factor]
-        blocks = (self.block0, self.block1, self.block2, self.block3)
+        scale_list = [level * scale_factor for level in (16.0, 8.0, 4.0, 2.0, 1.0)]
+        blocks = (self.block0, self.block1, self.block2, self.block3, self.block4)
 
         flow: torch.Tensor | None = None
         mask: torch.Tensor | None = None
@@ -619,21 +623,16 @@ class IFNetV425(nn.Module):
         warped_img1 = x1
 
         for idx, (blk, sc) in enumerate(zip(blocks, scale_list, strict=True)):
-            # Clamp scale so downsampled resolution stays >= 4x4 on tiny synthetic test frames
-            eff_sc = sc
-            while eff_sc > 1.0 and (x0.shape[2] / eff_sc < 8 or x0.shape[3] / eff_sc < 8):
-                eff_sc *= 0.5
             if idx == 0:
                 inp = torch.cat((x0, x1, f0, f1, t_plane), dim=1)
-                flow, mask = blk(inp, flow=None, scale=eff_sc)
+                flow, mask, features = blk(inp, scale=sc)
             else:
                 assert flow is not None and mask is not None
                 wf0 = _rife_warp_bchw(f0, flow[:, :2])
                 wf1 = _rife_warp_bchw(f1, flow[:, 2:4])
-                inp = torch.cat((warped_img0, warped_img1, wf0, wf1, t_plane, mask), dim=1)
-                fd, md = blk(inp, flow=flow, scale=eff_sc)
-                flow = flow + fd
-                mask = mask + md
+                inp = torch.cat((warped_img0, warped_img1, wf0, wf1, t_plane, mask, features), dim=1)
+                delta_flow, mask, features = blk(inp, flow=flow, scale=sc)
+                flow = flow + delta_flow
             warped_img0 = _rife_warp_bchw(x0, flow[:, :2])
             warped_img1 = _rife_warp_bchw(x1, flow[:, 2:4])
 
@@ -656,7 +655,7 @@ def _load_ifnet_v425_checkpoint(path: Path, device: torch.device) -> IFNetV425:
 
         raw_sd: Any = safetensors_load_file(str(path), device=str(device))
     else:
-        raw_sd = torch.load(str(path), map_location=device, weights_only=False)
+        raw_sd = torch.load(str(path), map_location="cpu", weights_only=True)
     if isinstance(raw_sd, dict) and "state_dict" in raw_sd and isinstance(raw_sd["state_dict"], dict):
         raw_sd = raw_sd["state_dict"]
     if not isinstance(raw_sd, dict):
@@ -665,10 +664,10 @@ def _load_ifnet_v425_checkpoint(path: Path, device: torch.device) -> IFNetV425:
     cleaned_sd = {
         (k[7:] if k.startswith("module.") else k): v
         for k, v in raw_sd.items()
-        if isinstance(v, torch.Tensor)
+        if isinstance(v, torch.Tensor) and not k.removeprefix("module.").startswith(("teacher.", "caltime."))
     }
     model = IFNetV425()
-    model.load_state_dict(cleaned_sd, strict=False)
+    model.load_state_dict(cleaned_sd, strict=True)
     model = model.to(device=device).eval()
     if device.type == "cuda":
         model = model.half()
@@ -687,11 +686,16 @@ class _RifeTrtPlanRunner:
         if self._engine is None:
             raise RuntimeError(f"No se pudo deserializar motor TensorRT RIFE: {plan_path}")
         self._context = self._engine.create_execution_context()
+        if self._context is None:
+            raise RuntimeError("No se pudo crear el contexto de RIFE.")
+        if any(self._engine.get_tensor_dtype(name) != trt_module.DataType.HALF for name in ("pair_rgb", "mid_rgb")):
+            raise RuntimeError("El motor RIFE requiere entrada y salida TensorRT FP16.")
 
     @torch.no_grad()
     def infer(self, f0_fp16: torch.Tensor, f1_fp16: torch.Tensor) -> torch.Tensor:
         pair = torch.cat((f0_fp16, f1_fp16), dim=1).contiguous()
-        self._context.set_input_shape("pair_rgb", tuple(pair.shape))
+        if not self._context.set_input_shape("pair_rgb", tuple(pair.shape)):
+            raise RuntimeError("El motor RIFE rechazo la forma del lote.")
         out_shape = tuple(int(d) for d in self._context.get_tensor_shape("mid_rgb"))
         out = torch.empty(out_shape, dtype=torch.float16, device=pair.device)
         self._context.set_tensor_address("pair_rgb", int(pair.data_ptr()))
@@ -711,9 +715,11 @@ def build_rife_trt_fp16_plan(
     gpu_sku: str | None = None,
     height: int = 1200,
     width: int = 1800,
-    min_batch: int = RIFE_MIN_BATCH_SIZE,
+    min_batch: int = 1,
     opt_batch: int = 4,
     max_batch: int = RIFE_MAX_BATCH_SIZE,
+    scale: float = 1.0,
+    weights_digest: str,
     trt_module: Any | None = None,
     onnx_export_fn: Any | None = None,
 ) -> Path:
@@ -724,11 +730,10 @@ def build_rife_trt_fp16_plan(
     validate_onnx_export_policy(dynamo=REQUIRED_ONNX_DYNAMO, opset_version=REQUIRED_ONNX_OPSET)
 
     cache_dir = resolve_trt_cache_dir(work_mount=work_mount, gpu_sku=gpu_sku)
-    plan_dest = cache_dir / DEFAULT_RIFE_TRT_PLAN_NAME
+    plan_dest = cache_dir / f"rife_v425_fp16_{weights_digest}_{height}x{width}_s{scale:g}.plan"
     if plan_dest.is_file() and plan_dest.stat().st_size > 0:
         return plan_dest
 
-    onnx_path = cache_dir / "rife_v425_fp16.onnx"
     dev = next(ifnet_model.parameters()).device
     dtype = next(ifnet_model.parameters()).dtype
     dummy = torch.zeros((opt_batch, 6, height, width), dtype=dtype, device=dev)
@@ -739,33 +744,28 @@ def build_rife_trt_fp16_plan(
             self.inner = inner
 
         def forward(self, pair_rgb: torch.Tensor) -> torch.Tensor:
-            return self.inner(pair_rgb[:, :3], pair_rgb[:, 3:6], timestep=0.5, scale=1.0)
+            return self.inner(pair_rgb[:, :3], pair_rgb[:, 3:6], timestep=0.5, scale=scale)
 
     export_fn = onnx_export_fn or torch.onnx.export
-    export_fn(
-        _PairWrapper(ifnet_model).eval(),
-        (dummy,),
-        str(onnx_path),
-        export_params=True,
-        opset_version=REQUIRED_ONNX_OPSET,
-        do_constant_folding=True,
-        input_names=["pair_rgb"],
-        output_names=["mid_rgb"],
-        dynamic_axes={"pair_rgb": {0: "batch"}, "mid_rgb": {0: "batch"}},
-        dynamo=REQUIRED_ONNX_DYNAMO,
-    )
-
     trt_logger = trt_module.Logger(trt_module.Logger.WARNING)
     builder = trt_module.Builder(trt_logger)
-    flags = 1 << int(trt_module.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+    flags = 1 << int(trt_module.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
     network = builder.create_network(flags)
     parser = trt_module.OnnxParser(network, trt_logger)
-    if not parser.parse(onnx_path.read_bytes() if onnx_path.is_file() else b"ONNX_RIFE"):
-        raise RuntimeError("Error parseando ONNX de RIFE v4.25 en TensorRT 10.15.1.29.")
+    with tempfile.TemporaryDirectory(prefix="rife_onnx_") as scratch:
+        onnx_path = Path(scratch) / "rife.onnx"
+        export_fn(
+            _PairWrapper(ifnet_model).eval(), (dummy,), str(onnx_path),
+            export_params=True, opset_version=REQUIRED_ONNX_OPSET,
+            do_constant_folding=True,
+            input_names=["pair_rgb"], output_names=["mid_rgb"],
+            dynamic_axes={"pair_rgb": {0: "batch"}, "mid_rgb": {0: "batch"}},
+            dynamo=REQUIRED_ONNX_DYNAMO,
+        )
+        if not parser.parse(onnx_path.read_bytes()):
+            raise RuntimeError("Error parseando ONNX de RIFE v4.25 en TensorRT 10.15.1.29.")
 
     config = builder.create_builder_config()
-    if hasattr(trt_module, "BuilderFlag") and hasattr(trt_module.BuilderFlag, "FP16"):
-        config.set_flag(trt_module.BuilderFlag.FP16)
     profile = builder.create_optimization_profile()
     profile.set_shape(
         "pair_rgb",
@@ -838,6 +838,9 @@ class PracticalRifeV425Engine:
         self.model: nn.Module | None = None
         self.trt_runner: _RifeTrtPlanRunner | None = None
         self.trt_plan_path: Path | None = None
+        self._weights_digest = ""
+        self._trt_runners: dict[tuple[int, int, float], _RifeTrtPlanRunner] = {}
+        self._trt_failures: set[tuple[int, int, float]] = set()
         self.backend: str = "optical_flow_fallback"
         self.fallback_reason: str = ""
 
@@ -915,8 +918,7 @@ class PracticalRifeV425Engine:
                 self.backend = (
                     "rife_v4.25_pytorch_fp16" if self.device.type == "cuda" else "rife_v4.25_pytorch_fp32"
                 )
-                # Prefer cached TRT 10.15.1.29 FP16 plan on CUDA if already built
-                self._try_load_cached_trt_plan()
+                self._weights_digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 return
             if suffix in {".pt", ".ts"}:
                 loaded = torch.jit.load(str(path), map_location=self.device)
@@ -929,11 +931,7 @@ class PracticalRifeV425Engine:
                 return
             raise ValueError(f"Formato de pesos RIFE sin ejecutor: {path.suffix}.")
         except Exception as exc:
-            self.backend = "optical_flow_fallback"
-            self.fallback_reason = (
-                f"No se pudo inicializar Practical-RIFE v4.25 ({exc}); fallback optical_flow_fallback."
-            )
-            logger.warning(self.fallback_reason)
+            raise RuntimeError(f"No se pudo inicializar Practical-RIFE v4.25 desde {path}: {exc}") from exc
 
     @torch.no_grad()
     def _infer_midpoints_batch(
@@ -946,14 +944,43 @@ class PracticalRifeV425Engine:
         """Infer midpoint frames ``(B, 3, H, W)`` in FP32 for a batch of pairs at ``scale``."""
         _validate_not_bf16(f0_bchw, "f0_bchw")
         _validate_not_bf16(f1_bchw, "f1_bchw")
-        if self.trt_runner is not None and scale >= 1.0 and self.device.type == "cuda":
-            a = f0_bchw.to(device=self.device, dtype=torch.float16)
-            b = f1_bchw.to(device=self.device, dtype=torch.float16)
-            out = self.trt_runner.infer(a, b)
-            return out.to(device=f0_bchw.device, dtype=torch.float32).clamp(0.0, 1.0)
+        if self.enable_trt and self.device.type == "cuda":
+            h, w = f0_bchw.shape[-2:]
+            key = (h, w, scale)
+            if key not in self._trt_failures:
+                try:
+                    runner = self._trt_runners.get(key)
+                    if runner is None and isinstance(self.model, IFNetV425) and self._weights_digest:
+                        trt_mod = self._trt_module
+                        if trt_mod is None:
+                            import tensorrt as trt_mod  # type: ignore[import-not-found]
+                        plan = build_rife_trt_fp16_plan(
+                            self.model, work_mount=self.work_mount, height=h, width=w,
+                            scale=scale, weights_digest=self._weights_digest, trt_module=trt_mod,
+                        )
+                        runner = _RifeTrtPlanRunner(plan, trt_mod)
+                        self._trt_runners[key] = runner
+                        self.trt_plan_path = plan
+                    if runner is None and scale == 1.0:
+                        runner = self.trt_runner
+                    if runner is not None:
+                        a = f0_bchw.to(device=self.device, dtype=torch.float16)
+                        b = f1_bchw.to(device=self.device, dtype=torch.float16)
+                        out = runner.infer(a, b)
+                        self.backend = "rife_v4.25_trt_fp16"
+                        return out.to(device=f0_bchw.device, dtype=torch.float32).clamp(0.0, 1.0)
+                    if self.trt_runner is not None and self.model is None:
+                        raise RuntimeError("Motor RIFE sin pesos IFNet para la escala solicitada.")
+                except Exception as exc:
+                    if self.model is None:
+                        raise
+                    self._trt_failures.add(key)
+                    self.fallback_reason = f"TensorRT RIFE fallo para {key}: {exc}. Usando IFNet FP16."
+                    logger.warning(self.fallback_reason)
 
         if self.model is not None:
             use_fp16 = self.device.type == "cuda"
+            self.backend = "rife_v4.25_pytorch_fp16" if use_fp16 else "rife_v4.25_pytorch_fp32"
             a = f0_bchw.to(device=self.device, dtype=torch.float16 if use_fp16 else torch.float32)
             b = f1_bchw.to(device=self.device, dtype=torch.float16 if use_fp16 else torch.float32)
             try:
@@ -992,6 +1019,7 @@ class PracticalRifeV425Engine:
             empty_manifest = VfiDecisionsManifest(
                 backend=self.backend,
                 rife_backend=self.rife_backend,
+            fallback_reason=self.fallback_reason or None,
                 source_frames=0,
                 output_frames=0,
                 counts={"INTERPOLATE": 0, "WHIP_PAN": 0, "FLASH": 0, "CUT": 0},
@@ -1067,6 +1095,7 @@ class PracticalRifeV425Engine:
             model_version=RIFE_TARGET_MODEL_VERSION,
             backend=self.backend,
             rife_backend=self.rife_backend,
+            fallback_reason=self.fallback_reason or None,
             source_frames=n_frames,
             output_frames=2 * n_frames,
             counts=counts,
@@ -1147,6 +1176,7 @@ class PracticalRifeV425Engine:
             model_version=RIFE_TARGET_MODEL_VERSION,
             backend=self.backend,
             rife_backend=self.rife_backend,
+            fallback_reason=self.fallback_reason or None,
             source_frames=total_in,
             output_frames=2 * total_in,
             counts=counts,
@@ -1287,6 +1317,7 @@ def iter_closing_chain_rgb(
         rec.vfi_manifest = manifest_holder["manifest"]
         rec.telemetry["vfi_backend"] = engine.backend
         rec.telemetry["rife_backend"] = engine.rife_backend
+        rec.telemetry["rife_fallback_reason"] = engine.fallback_reason or None
         rec.telemetry["vfi_counts"] = dict(rec.vfi_manifest.counts)
 
 

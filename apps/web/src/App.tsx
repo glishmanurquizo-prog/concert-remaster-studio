@@ -26,6 +26,8 @@ import type {
   KillSwitchReport,
   LogEntry,
   MediaAsset,
+  PremasterJobStatus,
+  PremasterMode,
   PresetRecord,
   StudioEvent,
   TemporalPolicy,
@@ -59,6 +61,7 @@ export function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
   const [driveStageProgress, setDriveStageProgress] = useState<DriveStageProgress | null>(null);
+  const [premasterProgress, setPremasterProgress] = useState<PremasterJobStatus | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [wsConnected, setWsConnected] = useState(false);
@@ -252,6 +255,12 @@ export function App() {
             );
           } else if (msg.type === "drive.stage.progress") {
             setDriveStageProgress(msg.payload as unknown as DriveStageProgress);
+          } else if (msg.type === "premaster.progress") {
+            const pStatus = msg.payload as unknown as PremasterJobStatus;
+            setPremasterProgress(pStatus);
+            if (pStatus.status === "done") {
+              apiRequest<MediaAsset[]>("/api/library/assets").then(setAssets).catch(() => {});
+            }
           } else if (msg.type === "console.cleared") {
             setLogs([]);
           } else if (msg.type === "killswitch.status") {
@@ -374,6 +383,62 @@ export function App() {
       return result;
     } finally {
       setLibraryBusy(false);
+    }
+  };
+
+  const handleProbeCadence = async (assetId: string) => {
+    try {
+      const res = await apiRequest<{
+        asset_id: string;
+        plan: { cadence_label: string; ai_readiness: string };
+      }>(`/api/library/assets/${encodeURIComponent(assetId)}/probe-cadence`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await refreshAll();
+      pushToast(
+        "Diagnostico forense ADR-04",
+        `[${res.plan.ai_readiness}] Cadencia: ${res.plan.cadence_label}`
+      );
+    } catch (error) {
+      pushToast(
+        "Error en diagnostico de cadencia",
+        error instanceof ApiError ? error.message : "No se pudo analizar el activo."
+      );
+    }
+  };
+
+  const handleStartPremaster = async (assetId: string, mode: PremasterMode) => {
+    try {
+      const job = await apiRequest<PremasterJobStatus>(
+        `/api/library/assets/${encodeURIComponent(assetId)}/premaster`,
+        {
+          method: "POST",
+          body: JSON.stringify({ mode }),
+        }
+      );
+      setPremasterProgress((prev) => prev?.job_id === job.job_id ? prev : job);
+      pushToast(
+        "Premaster 10-bit iniciado ($0.00)",
+        `${job.filename} · modo ${mode}`
+      );
+    } catch (error) {
+      pushToast(
+        "No se pudo iniciar Premaster",
+        error instanceof ApiError ? error.message : "Verifica vspipe y ffmpeg locales."
+      );
+    }
+  };
+
+  const handleCancelPremaster = async (jobId: string) => {
+    try {
+      const job = await apiRequest<PremasterJobStatus>(
+        `/api/library/premaster/jobs/${encodeURIComponent(jobId)}/cancel`,
+        { method: "POST" }
+      );
+      setPremasterProgress((prev) => prev?.job_id === jobId && prev.status !== "running" ? prev : job);
+    } catch (error) {
+      pushToast("No se pudo cancelar el premaster", error instanceof ApiError ? error.message : "Error local.");
     }
   };
 
@@ -780,6 +845,7 @@ export function App() {
                 selectedIds={selectedAssetIds}
                 busy={libraryBusy}
                 driveStageProgress={driveStageProgress}
+                premasterProgress={premasterProgress}
                 onPickNative={handlePickNative}
                 onScanManualPaths={handleScanManualPaths}
                 onStageDriveFiles={handleStageDriveFiles}
@@ -792,6 +858,9 @@ export function App() {
                 onDeleteAsset={handleDeleteAsset}
                 onRescanLibrary={handleRescanLibrary}
                 onClearLibrary={handleClearLibrary}
+                onProbeCadence={handleProbeCadence}
+                onStartPremaster={handleStartPremaster}
+                onCancelPremaster={handleCancelPremaster}
                 onContinueToMastering={() => setActiveSection("mastering")}
               />
             )}

@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import errno
 import gc
+import hashlib
 import importlib.resources
 import inspect
 import json
@@ -67,6 +68,7 @@ from core.vsr_cloud.trt_vae_decoder import (
 from core.vsr_cloud.vae_accelerator import (
     DEFAULT_VAE_ACCEL_MODE,
     VaeSiliconAccelerator,
+    make_comfy_causal_slice,
     normalize_vae_accel_mode,
 )
 from core.vsr_cloud.zero_copy_io import (
@@ -268,7 +270,9 @@ DEPTH3D_DEFAULT_MODELS: tuple[dict[str, str], ...] = (
 # Commercial-clean (MIT) Practical-RIFE v4.25 weights synced under /cache/models/vfi/rife_v4_25/
 RIFE_V425_DEFAULT_MODEL: dict[str, str] = {
     "key": "rife_v4_25_ifnet",
-    "repo_id": "AlexWortega/RIFE",
+    "repo_id": "Upsampler/rife-4-25",
+    "revision": "f0fcc3b4c1d3a536baef3b496a235b7128a497c6",
+    "sha256": "6615790efd627772917205db291f51cd392528a157ecbb2ecaeec3bff8eb6de2",
     "filename": "flownet.pkl",
     "local_filename": "flownet.pkl",
     "subdir": "vfi/rife_v4_25",
@@ -1699,6 +1703,7 @@ def _stream_stage2_nvenc(
         closing_telemetry_out["enable_rife"] = bool(enable_rife)
         closing_telemetry_out["closing_stage_order"] = list(trace.stage_order)
         if trace.vfi_manifest is not None:
+            closing_telemetry_out["rife_fallback_reason"] = trace.vfi_manifest.fallback_reason
             closing_telemetry_out["vfi_summary"] = {
                 "fps": trace.vfi_manifest.fps,
                 "backend": trace.vfi_manifest.backend,
@@ -1709,6 +1714,25 @@ def _stream_stage2_nvenc(
     return report
 
 
+def build_post_seedvr2_unpad_crop_filter(
+    post_seedvr2_unpad: dict[str, int] | None,
+) -> str | None:
+    """Build exact FFmpeg ``crop`` filter removing sacrificable ADR-04 ``mirror_pad`` margins."""
+    if not post_seedvr2_unpad:
+        return None
+    left = int(post_seedvr2_unpad.get("left", 0) or 0)
+    right = int(post_seedvr2_unpad.get("right", 0) or 0)
+    top = int(post_seedvr2_unpad.get("top", 0) or 0)
+    bottom = int(post_seedvr2_unpad.get("bottom", 0) or 0)
+    if left == 0 and right == 0 and top == 0 and bottom == 0:
+        return None
+    if any(v < 0 or v % 2 for v in (left, right, top, bottom)):
+        raise ValueError(
+            f"post_seedvr2_unpad exige margenes pares para 4:2:0 10-bit: {post_seedvr2_unpad!r}"
+        )
+    return f"crop=iw-{left + right}:ih-{top + bottom}:{left}:{top}"
+
+
 def build_stage3_master_nvenc_cmd(
     input_concat_path: str,
     output_video_path: str,
@@ -1716,11 +1740,13 @@ def build_stage3_master_nvenc_cmd(
     fps: Fraction = NTSC_2997,
     sar: str = "1:1",
     dar: str | None = None,
+    post_seedvr2_unpad: dict[str, int] | None = None,
 ) -> list[str]:
     """Build empirically verified Stage 3 Master ``hevc_nvenc`` Main10 command (Hot RTX Seal).
 
     - 29.97p / 23.976p: ``45M`` (maxrate ``56M``, bufsize ``95M``)
     - 59.94p: ``60M`` (maxrate ``75M``, bufsize ``120M``)
+    - Optional ADR-04 ``post_seedvr2_unpad`` exact ``crop`` before sealing (removes ``mirror_pad``).
     - Enforces all 3 mandatory BT.709 ``1-1-1 tv`` VUI + NCLC layers, exact cloned SAR/DAR
       (``setsar`` + ``hevc_metadata`` ``sample_aspect_ratio`` + ``-aspect``), ``-spatial-aq 1``
       with ``-temporal-aq 0`` (never both), no ``-tune uhq``, no ``-shortest``.
@@ -1731,10 +1757,13 @@ def build_stage3_master_nvenc_cmd(
     bufsize = "120M" if is_hfr else "95M"
 
     sar_rat = _normalize_aspect_rational(sar, default="1/1")
-    vf = (
-        f"setsar={sar_rat}:max=65535,"
-        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
-    )
+    vf_parts: list[str] = []
+    crop_expr = build_post_seedvr2_unpad_crop_filter(post_seedvr2_unpad)
+    if crop_expr:
+        vf_parts.append(crop_expr)
+    vf_parts.append(f"setsar={sar_rat}:max=65535")
+    vf_parts.append("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+    vf = ",".join(vf_parts)
     clean_dar = _normalize_aspect_rational(dar, default="")
 
     cmd = [
@@ -2197,6 +2226,8 @@ class ComfySeedVR2Session:
         self.vae_accelerator: VaeSiliconAccelerator | None = None
         self.trt_vae_decoder: StatefulTrtVaeDecoder | None = None
         self.nvcodec_probe: NvCodecProbeResult | None = None
+        self._comfy_slice_calls: dict[tuple[str, int, int, bool], Any] = {}
+        self._decoder_fp32_params: dict[str, Any] = {}
 
     def set_vae_accel_mode(self, mode: str | None) -> None:
         """Update requested ``VAE_ACCEL_MODE`` for the next inference pass."""
@@ -2207,6 +2238,8 @@ class ComfySeedVR2Session:
                 mode=norm, work_mount=Path(WORK_MOUNT)
             )
             self.vae_accelerator.load_mega_cache()
+            if self.trt_vae_decoder is not None:
+                self.trt_vae_decoder.fallback_accelerator = self.vae_accelerator
 
     def set_vae_decoder_backend(self, backend: str | None) -> None:
         """Update requested ``VAE_DECODER_BACKEND`` (``compiled_graph`` | ``tensorrt_fp16``)."""
@@ -2239,7 +2272,7 @@ class ComfySeedVR2Session:
         self.nvcodec_probe = probe_nvcodec_zero_copy()
         print(
             f"[ADR-10-BOOT] vae_accel={self.vae_accelerator.effective_mode} "
-            f"vae_decoder_backend={self.trt_vae_decoder.effective_backend} "
+            f"vae_decoder_backend_requested={self.trt_vae_decoder.requested_backend} "
             f"mega_cache_hit={mega_hit} key={self.vae_accelerator.cache_key} "
             f"nvcodec_zero_copy={self.nvcodec_probe.zero_copy_active} "
             f"probe_ms={self.nvcodec_probe.probe_ms:.1f}",
@@ -2289,6 +2322,93 @@ class ComfySeedVR2Session:
         self.mm.load_models_gpu([self.vae.patcher, self.dit])
         self._booted = True
 
+    @contextlib.contextmanager
+    def _override_causal_slicing(
+        self, phase: Literal["encode", "decode"], max_slice: int
+    ) -> Iterator[bool]:
+        import torch
+
+        accel = self.vae_accelerator
+        trt_decoder = self.trt_vae_decoder if phase == "decode" else None
+        trt_enabled = trt_decoder is not None and trt_decoder.effective_backend == "tensorrt_fp16"
+        root = getattr(self.vae, "first_stage_model", None)
+        method = f"slicing_{phase}"
+        native = getattr(root, method, None)
+        if (
+            accel is None
+            or (accel.effective_mode != "compiled_graph" and not trt_enabled)
+            or not callable(native)
+            or not hasattr(self.vae_mod, "CausalMemoryCache")
+            or not hasattr(self.vae_mod, "_ck_eligible")
+            or not torch.cuda.is_available()
+        ):
+            yield False
+            return
+
+        def adapted(tile: Tensor, output_buffer: Tensor | None = None) -> Tensor:
+            use_fp32 = trt_enabled
+            size = tuple(tile.shape[-2:])
+            key = (phase, *size, use_fp32)
+            slice_call = self._comfy_slice_calls.get(key)
+            if slice_call is None:
+                slice_call = make_comfy_causal_slice(root, self.vae_mod, phase=phase)
+                self._comfy_slice_calls[key] = slice_call
+            tile = tile.to(root.device)
+            # The pinned native cache is used with dense tensors in this scope.
+            # Disable custom kitchen kernels while capturing/exporting this graph.
+            with contextlib.ExitStack() as stack:
+                old_eligible = self.vae_mod._ck_eligible
+                self.vae_mod._ck_eligible = lambda _: False
+                stack.callback(setattr, self.vae_mod, "_ck_eligible", old_eligible)
+                if use_fp32:
+                    norm = self.vae_mod.causal_norm_wrapper
+
+                    def fp32_norm(layer: Any, x: Tensor, silu: bool = False) -> Tensor:
+                        y = x.transpose(1, 2).flatten(0, 1).float()
+                        weight = layer.weight.float() if layer.weight is not None else None
+                        bias = layer.bias.float() if layer.bias is not None else None
+                        y = torch.nn.functional.group_norm(y, layer.num_groups, weight, bias, layer.eps)
+                        if silu:
+                            y = torch.nn.functional.silu(y)
+                        return y.reshape(x.shape[0], x.shape[2], x.shape[1], *x.shape[3:]).transpose(1, 2).to(x.dtype)
+
+                    self.vae_mod.causal_norm_wrapper = fp32_norm
+                    stack.callback(setattr, self.vae_mod, "causal_norm_wrapper", norm)
+                    conv = root.decoder.conv_out
+                    for name, param in conv.named_parameters(recurse=False):
+                        if name not in self._decoder_fp32_params:
+                            self._decoder_fp32_params[name] = torch.nn.Parameter(
+                                param.detach().float(), requires_grad=False
+                            )
+                        setattr(conv, name, self._decoder_fp32_params[name])
+                        stack.callback(setattr, conv, name, param)
+                    hook = conv.register_forward_pre_hook(lambda _m, args: (args[0].float(), *args[1:]))
+                    stack.callback(hook.remove)
+
+                if trt_enabled and trt_decoder is not None:
+                    result = trt_decoder.decode_tile_slices(
+                        tile, slice_call, tile_hw=tuple(n * root.spatial_downsample_factor for n in size),
+                        slice_latents=max_slice, output_buffer=output_buffer,
+                    )
+                else:
+                    result = accel.run_causal_tile_slices(
+                        tile, slice_call, phase=phase, tile_hw=size, slice_latents=max_slice,
+                    )
+                if output_buffer is not None and result is not output_buffer:
+                    return output_buffer.copy_(result)
+                return result
+
+        vars_root = vars(root)
+        old_override = vars_root.get(method, _MISSING)
+        setattr(root, method, adapted)
+        try:
+            yield True
+        finally:
+            if old_override is _MISSING:
+                delattr(root, method)
+            else:
+                setattr(root, method, old_override)
+
     def _run_vae_with_oom_fallback(
         self,
         fn: Any,
@@ -2301,44 +2421,33 @@ class ComfySeedVR2Session:
         import torch
 
         accel = self.vae_accelerator
-        use_accel = accel is not None and accel.effective_mode != "eager"
-        if use_accel and accel is not None:
+        try:
+            with configure_vae_phase(
+                self.vae_mod, fp16_conv=fp16_conv, no_offload=True, max_slice=max_slice,
+                gpu_storage=True, mm_module=self.mm, vae_object=self.vae,
+            ), self._override_causal_slicing(phase, max_slice) as adapted:
+                if adapted:
+                    return fn()
+        except Exception as exc:
+            if phase == "decode" and self.trt_vae_decoder is not None:
+                self.trt_vae_decoder._degrade_to_compiled_graph(str(exc))
+            if accel is not None:
+                accel._degrade_to_eager(f"Ruta causal adaptada fallo: {exc}")
+        if accel is not None and accel.effective_mode != "eager":
             try:
                 with (
                     configure_vae_phase(
-                        self.vae_mod,
-                        fp16_conv=fp16_conv,
-                        no_offload=True,
-                        max_slice=max_slice,
-                        gpu_storage=True,
-                        mm_module=self.mm,
-                        vae_object=self.vae,
+                        self.vae_mod, fp16_conv=fp16_conv, no_offload=True, max_slice=max_slice,
+                        gpu_storage=True, mm_module=self.mm, vae_object=self.vae,
                     ),
                     accel.accelerate_comfy_vae(
-                        self.vae,
-                        phase=phase,
-                        tile_hw=tile_hw,
+                        self.vae, phase=phase, tile_hw=tile_hw,
                         conv_cls=getattr(self.vae_mod, "InflatedCausalConv3d", None),
                     ),
                 ):
                     return fn()
-            except torch.cuda.OutOfMemoryError:
-                pass
             except Exception as exc:
-                print(
-                    f"[ADR-10-FALLBACK] VAE {phase} degradado limpiamente a eager: {exc}",
-                    flush=True,
-                )
-                with configure_vae_phase(
-                    self.vae_mod,
-                    fp16_conv=fp16_conv,
-                    no_offload=True,
-                    max_slice=max_slice,
-                    gpu_storage=True,
-                    mm_module=self.mm,
-                    vae_object=self.vae,
-                ):
-                    return fn()
+                print(f"[ADR-10] Respaldo {phase}: {exc}", flush=True)
 
         try:
             with configure_vae_phase(
@@ -2787,6 +2896,7 @@ def run_seedvr2_video_inference(
         "dit_pass_count": len(dit_passes),
         "fps": format_rational_fps(effective_fps),
         "enable_rife": bool(enable_rife),
+        "rife_fallback_reason": closing_telemetry.get("rife_fallback_reason"),
         "rife_backend": (
             (closing_telemetry.get("vfi_summary") or {}).get("backend")
             if isinstance(closing_telemetry.get("vfi_summary"), dict)
@@ -3216,6 +3326,9 @@ def build_comfy_import_smoke_script(comfy_dir: str = COMFYUI_DIR) -> str:
 
 def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
     """Build Modal GPU container image pinned to exact ComfyUI SHA + filtered reqs + import gate."""
+    validate_tensorrt_version_policy(lock.runtime.tensorrt_spec)
+    if lock.runtime.tensorrt_spec != PINNED_TENSORRT_SPEC:
+        raise ValueError(f"La imagen requiere exactamente {PINNED_TENSORRT_SPEC}.")
     lock_source = resolve_versions_lock_path()
     sha = lock.comfyui.commit_sha
     vae_rel = lock.comfyui.vae_module_relpath
@@ -3285,7 +3398,7 @@ def _build_blackwell_image(lock: VersionsLock) -> modal.Image:
             ),
             with_build_scratch_env(
                 f"pip install --no-cache-dir "
-                f"{shlex.quote(validate_tensorrt_version_policy(lock.runtime.tensorrt_spec) and lock.runtime.tensorrt_spec)} "
+                f"{shlex.quote(lock.runtime.tensorrt_spec)} "
                 f"{shlex.quote(lock.runtime.onnx_spec)}"
             ),
             with_build_scratch_env(f"python3 -c {shlex.quote(ast_check_script)}"),
@@ -3440,7 +3553,16 @@ def stage0_sync_weights(
         rife_remote = str(selected_rife["filename"])
         rife_local = str(selected_rife.get("local_filename") or Path(rife_remote).name)
         rife_dest = rife_dir / rife_local
-        if not rife_dest.is_file() or rife_dest.stat().st_size == 0:
+        rife_hash = selected_rife.get("sha256")
+        def valid_rife_file(path: Path) -> bool:
+            if not path.is_file() or path.stat().st_size == 0:
+                return False
+            if rife_hash is None:
+                return True
+            with path.open("rb") as fin:
+                return hashlib.file_digest(fin, "sha256").hexdigest() == rife_hash
+
+        if not valid_rife_file(rife_dest):
             rife_rev = checked_revision(rife_repo, selected_rife.get("revision"))
             tmp_rife = Path(
                 hf_hub_download(
@@ -3450,6 +3572,8 @@ def stage0_sync_weights(
                     revision=rife_rev,
                 )
             )
+            if not valid_rife_file(tmp_rife):
+                raise RuntimeError("SHA-256 invalido para el checkpoint RIFE v4.25.")
             atomic_commit_file(tmp_rife, rife_dest)
         synced["vfi:rife_v4_25"] = str(rife_dest)
 
@@ -3822,6 +3946,7 @@ class SeedVR2Worker:
         fps_den: int = 1001,
         sar: str = "1:1",
         dar: str | None = None,
+        post_seedvr2_unpad: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Primary Stage 3 Hot RTX Seal on warm RTX-PRO-6000 (0 s Pending) + dual delivery."""
         return _execute_stage3_seal(
@@ -3831,6 +3956,7 @@ class SeedVR2Worker:
             fps=Fraction(fps_num, fps_den),
             sar=sar,
             dar=dar,
+            post_seedvr2_unpad=post_seedvr2_unpad,
             seal_lane="hot_rtx_seal",
         )
 
@@ -3847,6 +3973,7 @@ def _execute_stage3_seal(
     fps: Fraction,
     sar: str,
     dar: str | None = None,
+    post_seedvr2_unpad: dict[str, int] | None = None,
     seal_lane: str,
 ) -> dict[str, Any]:
     """Encode Stage 3 Master Main10 HEVC + dual delivery (.mkv FLAC 24-bit & .mp4 AAC 320k)."""
@@ -3860,13 +3987,23 @@ def _execute_stage3_seal(
     input_fps = _parse_ratio_fraction(input_meta["r_frame_rate"])
     if input_fps == 2 * fps:
         fps = input_fps
+    unpad = post_seedvr2_unpad or {}
+    final_w = int(input_meta["width"]) - int(unpad.get("left", 0)) - int(unpad.get("right", 0))
+    final_h = int(input_meta["height"]) - int(unpad.get("top", 0)) - int(unpad.get("bottom", 0))
+    crop_filter = build_post_seedvr2_unpad_crop_filter(post_seedvr2_unpad)
+    if min(final_w, final_h) < 2 or final_w % 2 or final_h % 2:
+        raise ValueError("El recorte Stage 3 deja un lienzo invalido para HEVC 4:2:0.")
     sar, dar = resolve_output_sar_dar(
-        input_meta["width"],
-        input_meta["height"],
+        final_w,
+        final_h,
         sar=sar,
         dar=dar,
         source_sar=input_meta["sar"],
-        source_dar=input_meta["dar"] if not _parse_ratio_fraction(sar) or sar == "1:1" else None,
+        source_dar=(
+            input_meta["dar"]
+            if crop_filter is None and (not _parse_ratio_fraction(sar) or sar == "1:1")
+            else None
+        ),
     )
     v_cmd = build_stage3_master_nvenc_cmd(
         str(concat_list_path),
@@ -3874,6 +4011,7 @@ def _execute_stage3_seal(
         fps=fps,
         sar=sar,
         dar=dar,
+        post_seedvr2_unpad=post_seedvr2_unpad,
     )
     proc_v = subprocess.run(v_cmd, capture_output=True, text=True, check=False)
     if proc_v.returncode != 0:
@@ -3926,6 +4064,7 @@ def stage3_fallback_seal(
     fps_den: int = 1001,
     sar: str = "1:1",
     dar: str | None = None,
+    post_seedvr2_unpad: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Secondary Stage 3 fallback across L4/A10/T4/L40S when no warm RTX is available."""
     return _execute_stage3_seal(
@@ -3935,6 +4074,7 @@ def stage3_fallback_seal(
         fps=Fraction(fps_num, fps_den),
         sar=sar,
         dar=dar,
+        post_seedvr2_unpad=post_seedvr2_unpad,
         seal_lane="fallback_multi_gpu",
     )
 

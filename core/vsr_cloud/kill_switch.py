@@ -422,12 +422,20 @@ def universal_kill_switch(
         return modal_report
 
     # Stage 5: Strict DELETE of Nebius instances and SSD disks (NEVER STOP)
-    nebius_report = nebius_backend.delete_all_studio_resources(
-        project_id=nebius_project_id,
-        max_poll_attempts=max_poll_attempts,
-        poll_interval_s=poll_interval_s,
-        sleep_fn=sleep_fn,
-    )
+    from core.vsr_cloud.providers.nebius_backend import NebiusTeardownReport
+
+    try:
+        nebius_report = nebius_backend.delete_all_studio_resources(
+            project_id=nebius_project_id,
+            max_poll_attempts=max_poll_attempts,
+            poll_interval_s=poll_interval_s,
+            sleep_fn=sleep_fn,
+        )
+    except Exception:
+        nebius_report = NebiusTeardownReport(
+            verified_zero=False, nebius_live_instances=-1,
+            errors=["No se pudo verificar el borrado de recursos Nebius."],
+        )
     stages = list(modal_report.stages)
     if nebius_report.verified_zero:
         neb_status: Literal["ok", "warn", "error"] = "ok"
@@ -440,7 +448,7 @@ def universal_kill_switch(
         neb_status = "error"
         neb_detail = redact_modal_cli_output(
             f"ALERTA Nebius DELETE: nebius_live_instances={nebius_report.nebius_live_instances}, "
-            f"errores={'; '.join(nebius_report.errors)}",
+            f"DELETE sin confirmar para instancias o discos ({len(nebius_report.errors)} errores).",
             modal_env,
         )
     stages.append(

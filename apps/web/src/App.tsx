@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LibraryPanel } from "./components/LibraryPanel";
-import { QAViewerPanel } from "./components/QAViewerPanel";
-import { RecipePanel } from "./components/RecipePanel";
+import { LibraryPanel } from "./components/library/LibraryPanel";
+import { QAViewerPanel } from "./components/qa/QAViewerPanel";
+import { RecipePanel } from "./components/recipe/RecipePanel";
 import { KillSwitchModal } from "./components/modals/KillSwitchModal";
 import {
   VaultModal,
@@ -75,8 +75,16 @@ export function App() {
 
   const [activeSection, setActiveSection] = useState<StudioSection>("library");
   const [qaSongId, setQaSongId] = useState<string | null>(null);
+  const [zenMode, setZenMode] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
+  const handleSelectSection = useCallback((section: StudioSection) => {
+    if (section !== "qa") {
+      setZenMode(false);
+    }
+    setActiveSection(section);
+  }, []);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [cloud, setCloud] = useState<CloudStatusSnapshot | null>(null);
@@ -393,7 +401,12 @@ export function App() {
     }
   }, [refreshAll, pushToast]);
 
-  // Global shortcuts: Ctrl+K, Ctrl+Shift+K, Alt+1..4 (+ F hook for QA Zen in Sprint 2)
+  const qaReadyCount = batches.reduce(
+    (sum, b) => sum + b.songs.filter((s) => Boolean(s.output_mp4_path || s.output_mkv_path)).length,
+    0
+  );
+
+  // Global shortcuts: Ctrl+K, Ctrl+Shift+K, Alt+1..4, F (QA Zen Mode)
   useStudioShortcuts({
     activeSection,
     killBusy,
@@ -401,7 +414,12 @@ export function App() {
     onTriggerKillSwitch: () => {
       void handleTriggerKillSwitch();
     },
-    onSelectSection: setActiveSection,
+    onSelectSection: handleSelectSection,
+    onToggleZenQA: () => {
+      if (qaReadyCount > 0) {
+        setZenMode((prev) => !prev);
+      }
+    },
   });
 
   const handlePickNative = async (mode: "files" | "folder") => {
@@ -912,10 +930,7 @@ export function App() {
   const isElectron = Boolean(window.crsDesktop?.isElectron);
   const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
   const hasActiveBatch = batches.some((b) => b.status === "running" || b.status === "queued");
-  const qaReadyCount = batches.reduce(
-    (sum, b) => sum + b.songs.filter((s) => Boolean(s.output_mp4_path)).length,
-    0
-  );
+  const isZenActive = activeSection === "qa" && zenMode;
 
   const commandActions = useMemo<CommandAction[]>(
     () => [
@@ -953,7 +968,20 @@ export function App() {
         category: "Navegación",
         shortcut: "Alt+4",
         keywords: ["qa", "visor", "ab", "mpv", "srt"],
-        onExecute: () => setActiveSection("qa"),
+        onExecute: () => handleSelectSection("qa"),
+      },
+      {
+        id: "qa-zen",
+        title: zenMode ? "Salir de Modo Zen (Visor A/B)" : "Activar Modo Zen en Visor A/B",
+        subtitle: "Expande el lienzo 10-bit al 100% ocultando barras laterales",
+        category: "Navegación",
+        shortcut: "F",
+        keywords: ["zen", "pantalla", "completa", "visor", "qa"],
+        disabled: qaReadyCount === 0,
+        onExecute: () => {
+          setActiveSection("qa");
+          setZenMode((prev) => !prev);
+        },
       },
       {
         id: "vault-credentials",
@@ -1029,13 +1057,16 @@ export function App() {
       },
     ],
     [
+      handleSelectSection,
       isFrozen,
       killBusy,
       openVault,
+      qaReadyCount,
       refreshAll,
       studioOps.gpu_smoke_test.status,
       studioOps.sync_weights.status,
       theme,
+      zenMode,
       handleToggleTheme,
       handleTriggerKillSwitch,
     ]
@@ -1053,39 +1084,49 @@ export function App() {
 
       {/* Native Post-Production Cabin Shell: Integrated Full-Bleed TitleBar + Docked Rail + Workspace */}
       <div className="relative z-10 flex h-screen w-screen flex-col overflow-hidden">
-        <TopBar
-          health={health}
-          cloud={cloud}
-          cloudProviders={cloudProviders}
-          wsConnected={wsConnected}
-          killBusy={killBusy}
-          theme={theme}
-          isElectron={isElectron}
-          lastKillReport={lastKillReport}
-          onToggleTheme={handleToggleTheme}
-          onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
-          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-          onOpenVault={() => openVault("credentials", "modal")}
-          onOpenVaultProviders={() => openVault("providers")}
-          onTriggerKillSwitch={handleTriggerKillSwitch}
-        />
+        {!isZenActive && (
+          <TopBar
+            health={health}
+            cloud={cloud}
+            cloudProviders={cloudProviders}
+            wsConnected={wsConnected}
+            killBusy={killBusy}
+            theme={theme}
+            isElectron={isElectron}
+            lastKillReport={lastKillReport}
+            onToggleTheme={handleToggleTheme}
+            onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
+            onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+            onOpenVault={() => openVault("credentials", "modal")}
+            onOpenVaultProviders={() => openVault("providers")}
+            onTriggerKillSwitch={handleTriggerKillSwitch}
+          />
+        )}
 
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <Sidebar
-            activeSection={activeSection}
-            assetCount={assets.length}
-            selectedCount={selectedAssetIds.length}
-            hasActiveBatch={hasActiveBatch}
-            qaReadyCount={qaReadyCount}
-            cloudProviders={cloudProviders}
-            killSwitchFrozen={isFrozen}
-            mobileOpen={mobileNavOpen}
-            onSelectSection={setActiveSection}
-            onCloseMobile={() => setMobileNavOpen(false)}
-          />
+          {!isZenActive && (
+            <Sidebar
+              activeSection={activeSection}
+              assetCount={assets.length}
+              selectedCount={selectedAssetIds.length}
+              hasActiveBatch={hasActiveBatch}
+              qaReadyCount={qaReadyCount}
+              cloudProviders={cloudProviders}
+              killSwitchFrozen={isFrozen}
+              mobileOpen={mobileNavOpen}
+              onSelectSection={handleSelectSection}
+              onCloseMobile={() => setMobileNavOpen(false)}
+            />
+          )}
 
-          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 pt-4 pb-8">
-            <div className="mx-auto w-full max-w-[1840px]">
+          <main
+            className={
+              isZenActive
+                ? "min-h-0 min-w-0 flex-1 overflow-hidden"
+                : "min-h-0 min-w-0 flex-1 overflow-y-auto px-5 pt-4 pb-8"
+            }
+          >
+            <div className={isZenActive ? "h-full w-full" : "mx-auto w-full max-w-[1840px]"}>
             {activeSection === "library" && (
               <LibraryPanel
                 key="section-library"
@@ -1177,11 +1218,15 @@ export function App() {
                 initialSongId={qaSongId}
                 factoryFinishPresets={factoryFinishPresets}
                 customFinishPresets={customFinishPresets}
+                zenMode={isZenActive}
+                onToggleZenMode={() => setZenMode((prev) => !prev)}
+                onExitZenMode={() => setZenMode(false)}
                 onSaveCustomFinishPreset={handleSaveCustomFinishPreset}
                 onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}
                 onDeleteQAEntry={handleDeleteQAEntry}
                 onRevealPath={handleRevealPath}
-                onGoToMonitor={() => setActiveSection("monitor")}
+                onGoToMonitor={() => handleSelectSection("monitor")}
+                onGoToMastering={() => handleSelectSection("mastering")}
               />
             )}
             </div>

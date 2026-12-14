@@ -833,3 +833,166 @@ def test_clear_cache_during_decode_does_not_restore_stale_webp(
         assert pending.result(timeout=5) == b"old frame"
     assert extractor.cache_size() == 0
     extractor.close()
+
+
+@pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg/ffprobe not installed")
+def test_qa_visual_black_frame_contrasted_against_premaster_avoids_false_fail(
+    tmp_path: Path,
+) -> None:
+    """black_frame degrades to PASS when Premaster is also dark, and stays FAIL when Premaster is bright."""
+    from core.qa_lab.detectors import VisualMetrics
+
+    def _make_intro_blackout_clip(path: Path, intro_expr: str) -> None:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                intro_expr,
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=30000/1001:d=0.5",
+                "-filter_complex",
+                "[0:v]trim=start_frame=0:end_frame=4,setpts=PTS-STARTPTS[a];"
+                "[1:v]trim=start_frame=0:end_frame=8,setpts=PTS-STARTPTS[b];"
+                "[a][b]concat=n=2:v=1:a=0",
+                "-c:v",
+                "ffv1",
+                str(path),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    master_black = tmp_path / "master_blackout.mkv"
+    premaster_black = tmp_path / "premaster_blackout.mkv"
+    premaster_bright = tmp_path / "premaster_bright.mkv"
+    _make_intro_blackout_clip(master_black, "color=c=0x000000:s=160x120:r=30000/1001:d=0.25")
+    _make_intro_blackout_clip(premaster_black, "color=c=0x020202:s=160x120:r=30000/1001:d=0.25")
+    _make_intro_blackout_clip(premaster_bright, "testsrc2=size=160x120:rate=30000/1001:d=0.25")
+
+    vm = VisualMetrics()
+
+    # 1. Legitimate concert blackout (both Master and Premaster are dark) -> PASS
+    rep_legit = vm.fast_gate(
+        master_black,
+        total_frames=12,
+        fps=NTSC_2997,
+        sample_count=4,
+        premaster_path=premaster_black,
+    )
+    assert rep_legit.status == "PASS"
+    assert rep_legit.black_frames_detected == 0
+    assert any(
+        a.category == "black_frame" and a.status == "PASS" and "Apagon legitimo" in a.message
+        for a in rep_legit.alerts
+    )
+
+    # 2. Genuine AI black-screen regression (Master is black, Premaster is bright) -> FAIL
+    rep_real_fail = vm.fast_gate(
+        master_black,
+        total_frames=12,
+        fps=NTSC_2997,
+        sample_count=4,
+        premaster_path=premaster_bright,
+    )
+    assert rep_real_fail.status == "FAIL"
+    assert rep_real_fail.black_frames_detected >= 1
+    assert any(a.category == "black_frame" and a.status == "FAIL" for a in rep_real_fail.alerts)
+
+
+@pytest.mark.skipif(not FFMPEG_AVAILABLE, reason="ffmpeg/ffprobe not installed")
+def test_qa_seam_auditor_contrasts_against_premaster_camera_cut(tmp_path: Path) -> None:
+    """SeamAuditor degrades FAIL -> PASS when Premaster has the same camera cut/flash, but fails synthetic seams."""
+    cut_master = tmp_path / "master_cut.mkv"
+    cut_premaster = tmp_path / "premaster_cut.mkv"
+    smooth_premaster = tmp_path / "premaster_smooth.mkv"
+
+    for out_p in (cut_master, cut_premaster):
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x101830:s=160x120:r=30000/1001:d=0.333667",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x88e8ff:s=160x120:r=30000/1001:d=0.333667",
+                "-filter_complex",
+                "[0:v]trim=start_frame=0:end_frame=10,setpts=PTS-STARTPTS[a];"
+                "[1:v]trim=start_frame=0:end_frame=10,setpts=PTS-STARTPTS[b];"
+                "[a][b]concat=n=2:v=1:a=0",
+                "-c:v",
+                "ffv1",
+                str(out_p),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+
+    proc_s = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2a4470:s=160x120:r=30000/1001",
+            "-frames:v",
+            "20",
+            "-c:v",
+            "ffv1",
+            str(smooth_premaster),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc_s.returncode == 0
+
+    auditor = SeamAuditor()
+
+    # 1. Cut present in Premaster at 9|10 -> degraded to PASS ("corte/flash presente en origen")
+    rep_origin_cut = auditor.audit(
+        cut_master,
+        total_frames=20,
+        fps=NTSC_2997,
+        boundary_frames=[10],
+        premaster_path=cut_premaster,
+    )
+    assert rep_origin_cut.status == "PASS"
+    assert len(rep_origin_cut.alerts) == 1
+    assert rep_origin_cut.alerts[0].status == "PASS"
+    assert "corte/flash presente en origen" in rep_origin_cut.alerts[0].message
+    assert rep_origin_cut.alerts[0].source_delta_luma is not None
+    assert rep_origin_cut.alerts[0].source_delta_luma >= 0.65 * rep_origin_cut.alerts[0].delta_luma
+
+    # 2. Synthetic seam defect absent in Premaster -> stays FAIL
+    rep_real_seam = auditor.audit(
+        cut_master,
+        total_frames=20,
+        fps=NTSC_2997,
+        boundary_frames=[10],
+        premaster_path=smooth_premaster,
+    )
+    assert rep_real_seam.status == "FAIL"
+    assert rep_real_seam.alerts[0].status == "FAIL"
+    assert rep_real_seam.alerts[0].source_delta_luma is not None
+    assert rep_real_seam.alerts[0].source_delta_luma < 0.05
+

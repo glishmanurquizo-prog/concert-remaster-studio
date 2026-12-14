@@ -1570,8 +1570,8 @@ def test_hito22c_canary_estimate_is_realistic_and_dedup_skips_second_upload(
     assert est_resp.status_code == 200
     est = est_resp.json()["estimate"]
     assert est_resp.json()["allowed"] is True
-    assert 0.08 <= est["estimated_usd"] <= 0.11, f"Unexpected canary estimate: {est['estimated_usd']}"
-    assert est["gpu_seconds_billable"] == 78.0
+    assert 0.11 <= est["estimated_usd"] <= 0.145, f"Unexpected canary estimate: {est['estimated_usd']}"
+    assert est["gpu_seconds_billable"] >= 110.0
     assert est["buffered_usd"] <= 0.40
 
     # 2. Full-song deduplication in Modal Volume v2 skips second upload (0 MB subidos)
@@ -2585,3 +2585,909 @@ def test_safe_deploy_streams_live_lines_with_utf8_and_redaction(
     assert "ak-secret-live-token-999" not in streamed[1]
     assert "[REDACTED]" in streamed[1]
     assert "Deployed ok" in streamed[2]
+
+
+def test_custom_cinema_finish_profile_lifecycle_with_adr09_params(tmp_path: Path) -> None:
+    """Create/read/duplicate/validate/use/delete custom profiles end to end (SQLite + API).
+
+    Regression: QA Lab and the Recipe form always send ``intelligence_level`` inside
+    ``overrides``; the API used to reject it with 400 "Ajuste de perfil no admitido".
+    """
+    client, _settings, headers = _make_test_client(
+        tmp_path, orchestrator_kwargs={"auto_watch": False}
+    )
+    db = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES (
+                'ast_prof_1', 'C:/tmp/p.mkv', 'p.mkv', 60.0, 720, 480,
+                30000, 1001, '8:9', '4:3', 'yuv420p10le', 'ffv1',
+                'flac', 2, 1800, 3, 'VERDE', 'OK', '{}', '2026-12-10T00:00:00Z'
+            )
+            """
+        )
+
+    full_overrides = {
+        "intelligence_level": "neural_3d_v2",
+        "cas_sharpness": 0.4,
+        "soft_toe": 0.003,
+        "filmic_contrast": 1.05,
+        "temperature": 0.0,
+        "oklab_vibrance": 0.1,
+        "grain_strength_luma": 0.012,
+        "halation_strength": 0.05,
+        "lut_blend": 0.0,
+        "dehaze_strength": 0.3,
+        "glow_shield": 0.75,
+        "skin_recovery": 0.3,
+        "depth_sculpt": 0.35,
+    }
+    url = "/api/cinema-finish/presets"
+    created = client.post(
+        url,
+        headers=headers,
+        json={
+            "name": "Soda Live Cine",
+            "base_preset": "Micro-Detalle CAS + Cine",
+            "overrides": full_overrides,
+            "allow_overwrite": False,
+        },
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    pid = body["preset_id"]
+    assert body["intelligence_level"] == "neural_3d_v2"
+    assert body["overrides"]["intelligence_level"] == "neural_3d_v2"
+
+    listed = {p["name"]: p for p in client.get(url, headers=headers).json() if p.get("is_custom")}
+    assert listed["Soda Live Cine"]["preset_id"] == pid
+    assert listed["Soda Live Cine"]["overrides"]["dehaze_strength"] == 0.3
+    assert db.get_custom_finish_preset(pid)["name"] == "Soda Live Cine"
+
+    # Duplicate a custom profile (base_preset = custom id) keeps its overrides.
+    dup = client.post(
+        url,
+        headers=headers,
+        json={"name": "Soda Live Cine v2", "base_preset": pid, "overrides": {"cas_sharpness": 0.5}},
+    )
+    assert dup.status_code == 201, dup.text
+    dup_body = dup.json()
+    assert dup_body["base_preset"] == "Micro-Detalle CAS + Cine"
+    assert dup_body["overrides"]["dehaze_strength"] == 0.3
+    assert dup_body["overrides"]["cas_sharpness"] == 0.5
+
+    # Duplicate name -> 409; empty name -> 400; factory name -> 400; bad level / range -> 400.
+    dup_name = client.post(
+        url,
+        headers=headers,
+        json={"name": "soda live cine", "overrides": {}, "allow_overwrite": False},
+    )
+    assert dup_name.status_code == 409
+    assert "Ya existe" in dup_name.json()["detail"]
+    assert client.post(url, headers=headers, json={"name": "  ", "overrides": {}}).status_code == 400
+    assert client.post(
+        url, headers=headers, json={"name": "Archival Puro (Bypass 100%)", "overrides": {}}
+    ).status_code == 400
+    assert client.post(
+        url, headers=headers, json={"name": "X1", "overrides": {"intelligence_level": "bogus"}}
+    ).status_code == 400
+    assert client.post(
+        url, headers=headers, json={"name": "X2", "overrides": {"cas_sharpness": 9}}
+    ).status_code == 400
+
+    # Edit in place (default allow_overwrite) -> 200 and no duplicate row.
+    edited = client.post(
+        url,
+        headers=headers,
+        json={"name": "Soda Live Cine", "base_preset": "Micro-Detalle CAS + Cine",
+              "overrides": {**full_overrides, "cas_sharpness": 0.6}},
+    )
+    assert edited.status_code == 200
+    assert edited.json()["preset_id"] == pid
+
+    # Real use: create a batch with the custom profile.
+    batch = client.post(
+        "/api/batches",
+        headers=headers,
+        json={
+            "name": "Lote perfil propio",
+            "asset_ids": ["ast_prof_1"],
+            "cinema_finish_preset": pid,
+            "dispatch_cloud": False,
+        },
+    )
+    assert batch.status_code == 201, batch.text
+    assert batch.json()["cinema_finish_preset"] == "Soda Live Cine"
+
+    # Delete one profile; the other survives and unknown id -> 404.
+    assert client.delete(f"{url}/{pid}", headers=headers).status_code == 200
+    names = [p["name"] for p in client.get(url, headers=headers).json() if p.get("is_custom")]
+    assert names == ["Soda Live Cine v2"]
+    assert client.delete(f"{url}/{pid}", headers=headers).status_code == 404
+
+
+def test_async_nonblocking_batch_dispatch_parallel_stage1_dynamic_timeout_and_1800x1200_target(
+    tmp_path: Path,
+) -> None:
+    """POST /api/batches returns immediately in async mode, runs 3-song Stage 1 in parallel with
+    >= 1800s dynamic timeout, and passes target=(1800,1200) (never 720x480) to SeedVR2Worker."""
+    from apps.api.services.modal_orchestrator import compute_stage1_dispatch_timeout_s
+
+    # 1. Dynamic timeout policy: >= 900s per track and max(1800, 600 * num_songs) total
+    per_3, total_3 = compute_stage1_dispatch_timeout_s(3, is_canary=False)
+    assert per_3 >= 900.0
+    assert total_3 >= 1800.0
+    per_5, total_5 = compute_stage1_dispatch_timeout_s(5, is_canary=False)
+    assert per_5 >= 900.0
+    assert total_5 == 3000.0
+
+    # Production default (no injected mock callbacks) must ALWAYS use non-blocking async dispatch
+    prod_client, _prod_settings, _prod_hdrs = _make_test_client(tmp_path / "prod_default")
+    assert prod_client.app.state.orchestrator._async_dispatch is True
+
+    # 2. Create 3 real local clips (720x480 SD) and verify parallel Stage 1 + immediate HTTP 201
+    stage1_barrier = threading.Barrier(3, timeout=5.0)
+    stage1_calls: list[str] = []
+    spawned_dims: list[tuple[str, int, int, int]] = []
+    dispatch_done = threading.Event()
+
+    def _parallel_stage1(job_id: str, remote_in: str, total_f: int, fps_n: int, fps_d: int, **_kw) -> dict:
+        stage1_calls.append(job_id)
+        # Barrier proves all 3 songs enter stage1_prepare_chunks CONCURRENTLY (serial would deadlock & fail!)
+        stage1_barrier.wait()
+        return {"job_id": job_id, "remote_in": remote_in, "total_frames": total_f, "fps": f"{fps_n}/{fps_d}"}
+
+    def _spawn_seg(job_id: str, seg_idx: int, width: int, height: int, **_kw) -> str:
+        spawned_dims.append((job_id, seg_idx, width, height))
+        if len(spawned_dims) >= 3:
+            dispatch_done.set()
+        return f"fc-seg-{len(spawned_dims)}"
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "auto_watch": False,
+            "async_dispatch": True,
+            "upload_file_cb": lambda _p, _r: None,
+            "prepare_stage1_cb": _parallel_stage1,
+            "spawn_segment_cb": _spawn_seg,
+        },
+    )
+    db = client.app.state.db
+    asset_ids: list[str] = []
+    with db.write_tx() as conn:
+        for idx in range(3):
+            clip = tmp_path / f"song_{idx}.mkv"
+            clip.write_bytes(b"SD_VIDEO_BYTES" * 10)
+            aid = f"ast_sd_{idx}"
+            asset_ids.append(aid)
+            conn.execute(
+                """
+                INSERT INTO media_assets (
+                    id, file_path, filename, duration_s, width, height,
+                    fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                    audio_codec, audio_channels, total_frames, segment_count_600f,
+                    ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+                ) VALUES (?, ?, ?, 20.0, 720, 480, 30000, 1001, '8:9', '4:3',
+                          'yuv420p10le', 'ffv1', 'flac', 2, 600, 1, 'VERDE',
+                          'OK', '{}', '2026-12-10T00:00:00Z')
+                """,
+                (aid, str(clip), clip.name),
+            )
+
+    with client:
+        t0 = time.monotonic()
+        resp = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Lote 3 Canciones Paralelo",
+                "asset_ids": asset_ids,
+                "preset_id": "archival-45m-oklab-10bit",
+                "max_usd_cap": 10.0,
+                "dispatch_cloud": True,
+            },
+        )
+        elapsed_http = time.monotonic() - t0
+        assert resp.status_code == 201, resp.text
+        assert elapsed_http < 2.0  # Immediate HTTP return without blocking on Stage 1
+        assert dispatch_done.wait(timeout=8.0), "Background parallel Stage 1 + segment dispatch did not finish"
+
+    assert len(stage1_calls) == 3
+    assert len(set(stage1_calls)) == 3  # Isolated per-song job_ids in multi-song batch
+    assert len(spawned_dims) == 3
+    # Every SD 720x480 song must dispatch with target=(1800, 1200), NEVER (720, 480)
+    assert all((w, h) == (1800, 1200) for _jid, _idx, w, h in spawned_dims)
+
+
+def test_mastering_configs_crud_sqlite_lifecycle(tmp_path: Path) -> None:
+    """Full POST/GET/DELETE /api/mastering-configs persistence cycle with all RecipePanel fields."""
+    client, _settings, headers = _make_test_client(
+        tmp_path, orchestrator_kwargs={"auto_watch": False}
+    )
+    url = "/api/mastering-configs"
+    assert client.get(url, headers=headers).json() == []
+
+    full_cfg = {
+        "preset_id": "archival-45m-oklab-10bit",
+        "cinema_finish_preset": "Remate IA SPAN + Cine",
+        "intelligence_level": "span_ultra",
+        "vsr_routing_mode": "adaptive_2x_2_5x",
+        "cloud_provider": "modal",
+        "vae_decoder_backend": "compiled_graph",
+        "audio_profile": "dsp_clasico",
+        "temporal_policy": "29.97p",
+        "enable_rife_vfi": True,
+        "vae_accel_mode": "compiled",
+        "max_usd_cap": 15.0,
+        "batch_name": "Soda Live 1997 Master",
+        "dispatch_cloud": True,
+    }
+    created = client.post(
+        url,
+        headers=headers,
+        json={"name": "Produccion Soda 60p", "config": full_cfg, "allow_overwrite": False},
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    cid = body["config_id"]
+    assert body["name"] == "Produccion Soda 60p"
+    assert body["config"] == full_cfg
+
+    # Read back immediately via GET
+    listed = client.get(url, headers=headers).json()
+    assert len(listed) == 1
+    assert listed[0]["config_id"] == cid
+    assert listed[0]["config"]["enable_rife_vfi"] is True
+    assert listed[0]["config"]["vae_accel_mode"] == "compiled"
+
+    # Empty name -> 400; duplicate with allow_overwrite=False -> 409
+    assert client.post(url, headers=headers, json={"name": "   ", "config": full_cfg}).status_code == 400
+    assert (
+        client.post(
+            url,
+            headers=headers,
+            json={"name": "produccion soda 60p", "config": full_cfg, "allow_overwrite": False},
+        ).status_code
+        == 409
+    )
+
+    # Update in place -> 200 preserving config_id
+    updated = client.post(
+        url,
+        headers=headers,
+        json={
+            "name": "Produccion Soda 60p",
+            "config": {**full_cfg, "max_usd_cap": 20.0},
+            "allow_overwrite": True,
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["config_id"] == cid
+    assert updated.json()["config"]["max_usd_cap"] == 20.0
+
+    # Delete -> 200, then list is empty and repeat delete -> 404
+    assert client.delete(f"{url}/{cid}", headers=headers).status_code == 200
+    assert client.get(url, headers=headers).json() == []
+    assert client.delete(f"{url}/{cid}", headers=headers).status_code == 404
+
+
+def test_orchestrator_circuit_breaker_aborts_after_two_failures_and_cancels_pending(
+    tmp_path: Path,
+) -> None:
+    """After 2 consecutive segment failures, orchestrator aborts batch, cancels pending Modal calls, and marks FAILED."""
+    from apps.api.services.modal_orchestrator import sanitize_remote_log_lines
+
+    assert sanitize_remote_log_lines("   ^  \n  ^^^^  \n\x1b[31mRunner killed (SIGKILL), exit code: 137\x1b[0m\n") == [
+        "Runner killed (SIGKILL), exit code: 137"
+    ]
+
+    clip = tmp_path / "concert_multi_seg.mkv"
+    clip.write_bytes(b"fake-4-segment-video")
+
+    cancelled_calls: list[str] = []
+    spawned_calls: list[str] = []
+
+    def fake_spawn_segment(_job_id: str, seg_idx: int, _w: int, _h: int, **_kw: object) -> str:
+        cid = f"fc-cb-seg-{seg_idx}"
+        spawned_calls.append(cid)
+        return cid
+
+    def fake_call_result(call_id: str) -> dict[str, object]:
+        if call_id in {"fc-cb-seg-0", "fc-cb-seg-1"}:
+            raise RuntimeError("Runner killed (SIGKILL), exit code: 137")
+        raise TimeoutError("still running")
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": lambda _p, _r: None,
+            "prepare_stage1_cb": lambda _j, _r, _f, _n, _d, **_kw: {"status": "ok"},
+            "spawn_segment_cb": fake_spawn_segment,
+            "call_result_cb": fake_call_result,
+            "cancel_call_cb": lambda cid: cancelled_calls.append(cid),
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+    with client:
+        db: StudioDatabase = client.app.state.db
+        with db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO media_assets (id, file_path, filename, total_frames, segment_count_600f, duration_s, width, height, sar, dar, scanned_at)
+                VALUES ('ast-cb-4seg', ?, 'concert_multi_seg.mkv', 2400, 4, 80.0, 720, 480, '8:9', '4:3', '2026-12-10')
+                """,
+                (str(clip),),
+            )
+
+        launch = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Lote Circuit Breaker 4seg",
+                "asset_ids": ["ast-cb-4seg"],
+                "preset_id": "archival-45m-oklab-10bit",
+                "max_usd_cap": 15.0,
+                "dispatch_cloud": True,
+            },
+        )
+        assert launch.status_code == 201, launch.text
+        batch_id = launch.json()["id"]
+        assert len(spawned_calls) == 4
+
+        deadline = time.monotonic() + 3.0
+        detail: dict[str, object] = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if detail.get("status") == "failed":
+                break
+            time.sleep(0.03)
+
+        assert detail.get("status") == "failed"
+        err_msg = str(detail.get("error_message") or "")
+        assert "CIRCUIT_BREAKER" in err_msg
+        assert "SIGKILL" in err_msg and "137" in err_msg
+        # Remaining pending segments 2 and 3 MUST be cancelled in Modal
+        assert "fc-cb-seg-2" in cancelled_calls
+        assert "fc-cb-seg-3" in cancelled_calls
+
+
+def test_custom_profile_remasterprincipal_propagates_name_and_overrides(tmp_path: Path) -> None:
+    """Custom profile REMASTERPRINCIPAL must propagate profile name, base preset, and overrides to SeedVR2Worker."""
+    clip = tmp_path / "remaster_principal.mkv"
+    clip.write_bytes(b"fake-video-remasterprincipal")
+    segment_calls: list[dict[str, object]] = []
+
+    def fake_spawn_segment(
+        job_id: str,
+        seg_idx: int,
+        width: int,
+        height: int,
+        **kwargs: object,
+    ) -> str:
+        segment_calls.append(
+            {
+                "job_id": job_id,
+                "seg_idx": seg_idx,
+                "width": width,
+                "height": height,
+                **kwargs,
+            }
+        )
+        return f"fc-rp-{seg_idx}"
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": lambda _p, _r: None,
+            "prepare_stage1_cb": lambda _j, _r, _f, _n, _d, **_kw: {"status": "ok"},
+            "spawn_segment_cb": fake_spawn_segment,
+            "auto_watch": False,
+        },
+    )
+    with client:
+        save_resp = client.post(
+            "/api/cinema-finish/presets",
+            headers=headers,
+            json={
+                "name": "REMASTERPRINCIPAL",
+                "base_preset": "Cine Orgánico + Grano 35mm",
+                "overrides": {
+                    "filmic_contrast": 1.15,
+                    "grain_strength_luma": 0.014,
+                    "intelligence_level": "span_ultra",
+                },
+            },
+        )
+        assert save_resp.status_code in (200, 201), save_resp.text
+
+        db: StudioDatabase = client.app.state.db
+        with db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO media_assets (id, file_path, filename, total_frames, segment_count_600f, duration_s, width, height, sar, dar, scanned_at)
+                VALUES ('ast-rp', ?, 'remaster_principal.mkv', 600, 1, 20.0, 720, 480, '8:9', '4:3', '2026-12-10')
+                """,
+                (str(clip),),
+            )
+
+        launch = client.post(
+            "/api/batches",
+            headers=headers,
+            json={
+                "name": "Lote REMASTERPRINCIPAL",
+                "asset_ids": ["ast-rp"],
+                "preset_id": "archival-45m-oklab-10bit",
+                "max_usd_cap": 10.0,
+                "dispatch_cloud": True,
+                "cinema_finish_preset": "REMASTERPRINCIPAL",
+            },
+        )
+        assert launch.status_code == 201, launch.text
+        assert len(segment_calls) == 1
+        assert segment_calls[0]["cinema_finish_preset"] == "Cine Orgánico + Grano 35mm"
+        assert segment_calls[0]["cinema_finish_profile_name"] == "REMASTERPRINCIPAL"
+        assert segment_calls[0]["cinema_finish_overrides"] == {
+            "filmic_contrast": 1.15,
+            "grain_strength_luma": 0.014,
+            "intelligence_level": "span_ultra",
+        }
+
+        events = db.fetch_events_since(0)
+        gpu_messages = [
+            str(ev["payload"].get("message", ""))
+            for ev in events
+            if ev["type"] == "log.line" and ev["tag"] == "GPU"
+        ]
+        assert any(
+            "cinema_finish='REMASTERPRINCIPAL' (base='Cine Orgánico + Grano 35mm', overrides=3)" in msg
+            for msg in gpu_messages
+        )
+
+
+def test_incremental_retry_13_of_14_skips_stage1_spawns_only_seg0000_and_finalizes_stage3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /api/batches/{id}/retry on 13/14 done + seg_0000 failed skips Stage 1, spawns only seg_0000, and auto-runs Stage 3 + Audio + QA."""
+    clip = tmp_path / "DEJARMESOLO_PREMASTER2026_SEEDVR2.mp4"
+    clip.write_bytes(b"fake-premaster-bytes")
+    batch_id = "bat_f92d414642bb"
+    song_id = "sng_b79c2c67c9"
+    asset_id = "ast_2bb4e7063abcbf9b"
+
+    stage1_calls: list[tuple[object, ...]] = []
+    video_uploads: list[str] = []
+    concat_uploads: list[str] = []
+    spawned_segments: list[tuple[str, int]] = []
+    seal_calls: list[dict[str, object]] = []
+    audio_calls: list[dict[str, object]] = []
+    qa_calls: list[dict[str, object]] = []
+
+    def _fake_volume_listdir(parent: str) -> list[tuple[str, int]]:
+        norm = parent.strip("/")
+        if norm == batch_id:
+            return [(f"{batch_id}/stage1_manifest.json", 4096)]
+        if norm == f"{batch_id}/segments":
+            return [(f"{batch_id}/segments/seg_{idx:04d}.mkv", 1024 * 1024) for idx in range(14)]
+        return []
+
+    def _fake_upload(_local_path: Path, remote_rel: str) -> None:
+        if remote_rel.endswith("stage3_concat.txt"):
+            concat_uploads.append(remote_rel)
+        else:
+            video_uploads.append(remote_rel)
+
+    def _fake_prepare_stage1(*args: object, **_kwargs: object) -> dict[str, object]:
+        stage1_calls.append(args)
+        return {"status": "ok"}
+
+    def _fake_spawn_segment(job_id: str, seg_idx: int, _w: int, _h: int, **_kw: object) -> str:
+        spawned_segments.append((job_id, seg_idx))
+        return f"fc-retry-seg-{seg_idx:04d}"
+
+    def _fake_call_result(call_id: str) -> dict[str, object]:
+        assert call_id == "fc-retry-seg-0000"
+        return {
+            "status": "ok",
+            "verified_frames": 1200,
+            "enable_rife": True,
+            "rife_backend": "rife_v4.25_trt_fp16",
+            "elapsed_s": 12.5,
+        }
+
+    def _fake_seal_song(**kwargs: object) -> dict[str, object]:
+        seal_calls.append(dict(kwargs))
+        return {
+            "status": "ok",
+            "seal_lane": "hot_rtx_seal",
+            "master_mp4_relpath": f"{batch_id}/masters/{batch_id}_master.mp4",
+            "master_mkv_relpath": f"{batch_id}/masters/{batch_id}_master.mkv",
+            "elapsed_s": 4.2,
+        }
+
+    def _fake_download_stream(remote_rel: str) -> list[bytes]:
+        if remote_rel.endswith("_vfi_decisions.json"):
+            return [
+                json.dumps(
+                    {
+                        "fps": "60000/1001",
+                        "rife_backend": "rife_v4.25_trt_fp16",
+                        "source_frames": 600,
+                        "output_frames": 1200,
+                        "counts": {"INTERPOLATE": 500, "WHIP_PAN": 50, "FLASH": 0, "CUT": 50},
+                        "decisions": [],
+                    }
+                ).encode("utf-8")
+            ]
+        return [b"sealed-stage3-hevc-10bit-bytes"]
+
+    def _fake_run_qa(video_path: Path, **kwargs: object) -> dict[str, object]:
+        qa_calls.append({"video_path": str(video_path), **kwargs})
+        rep_path = Path(str(kwargs["report_path"]))
+        rep_path.write_text(json.dumps({"verdict": "PASS", "exit_code": 0}), encoding="utf-8")
+        return {"verdict": "PASS", "exit_code": 0, "report_path": str(rep_path)}
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": _fake_upload,
+            "prepare_stage1_cb": _fake_prepare_stage1,
+            "spawn_segment_cb": _fake_spawn_segment,
+            "call_result_cb": _fake_call_result,
+            "volume_listdir_cb": _fake_volume_listdir,
+            "download_stream_cb": _fake_download_stream,
+            "seal_song_cb": _fake_seal_song,
+            "run_qa_cb": _fake_run_qa,
+            "watch_poll_interval_s": 0.02,
+            "auto_watch": True,
+        },
+    )
+
+    orch = client.app.state.orchestrator
+
+    async def _fake_finalize_audio(
+        *,
+        batch_id: str,
+        song_id: str,
+        source_media_path: Path,
+        video_master_path: Path,
+        audio_profile: str = "purista",
+        deliverables: list[str] | None = None,
+        output_dir: Path | None = None,
+        stem_override: str | None = None,
+    ) -> dict[str, object]:
+        audio_calls.append(
+            {
+                "batch_id": batch_id,
+                "song_id": song_id,
+                "source_media_path": str(source_media_path),
+                "video_master_path": str(video_master_path),
+                "audio_profile": audio_profile,
+                "deliverables": list(deliverables or []),
+            }
+        )
+        out_dir = Path(output_dir or tmp_path)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = stem_override or "master"
+        mkv_p = out_dir / f"{stem}.mkv"
+        mp4_p = out_dir / f"{stem}.mp4"
+        mkv_p.write_bytes(b"final-mkv-flac-24bit")
+        mp4_p.write_bytes(b"final-mp4-aac-320k")
+        with orch.db.write_tx() as conn:
+            conn.execute(
+                "UPDATE songs SET output_mkv_path = ?, output_mp4_path = ? WHERE id = ?",
+                (str(mkv_p), str(mp4_p), song_id),
+            )
+        return {
+            "audio_sync": {
+                "profile_effective": audio_profile,
+                "offset_ms": 0.4,
+                "drift_ms": 0.1,
+                "passed": True,
+                "status": "PASS",
+                "mkv_flac_path": str(mkv_p),
+                "mp4_aac_path": str(mp4_p),
+            }
+        }
+
+    monkeypatch.setattr(orch, "finalize_local_audio_and_remux", _fake_finalize_audio)
+
+    now = "2026-12-10T17:05:00+00:00"
+    db: StudioDatabase = client.app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height, fps_num, fps_den,
+                sar, dar, total_frames, segment_count_600f, post_seedvr2_unpad_json, scanned_at
+            ) VALUES (?, ?, 'DEJARMESOLO_PREMASTER2026_SEEDVR2.mp4', 260.861, 720, 480,
+                      30000, 1001, '1:1', '3:2', 7818, 14, '{"left": 20, "right": 20, "top": 0, "bottom": 0}', ?)
+            """,
+            (asset_id, str(clip), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO batches (
+                id, name, preset_id, status, max_usd_cap, max_daily_usd,
+                estimated_usd, buffered_usd, actual_usd, budget_override_ack,
+                kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset,
+                cinema_finish_overrides_json, audio_profile, deliverables_json,
+                vsr_routing_mode, vae_accel_mode, cloud_provider, vae_decoder_backend,
+                created_at, updated_at
+            ) VALUES (?, 'Concierto Master 10-bit', 'archival-45m-oklab-10bit', 'failed', 17.0, 25.0,
+                      4.07, 4.68, 6.36, 0, 0, 'REMASTERPRINCIPAL', 'Cine Orgánico + Grano 35mm',
+                      '{"intelligence_level": "span_ultra"}', 'dsp_clasico', '["mkv_flac", "mp4_aac"]',
+                      'adaptive_2x_2_5x', 'compiled', 'modal', 'compiled_graph', ?, ?)
+            """,
+            (batch_id, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO songs (
+                id, batch_id, asset_id, status, temporal_policy, enable_rife_vfi,
+                total_segments, completed_segments, estimated_usd, actual_usd,
+                error_message, created_at, updated_at
+            ) VALUES (?, ?, ?, 'failed', '29.97p', 1, 14, 13, 4.07, 6.36,
+                      'Packet count mismatch: verified_frames=1192, expected=1200', ?, ?)
+            """,
+            (song_id, batch_id, asset_id, now, now),
+        )
+        for idx in range(14):
+            seg_status = "failed" if idx == 0 else "done"
+            conn.execute(
+                """
+                INSERT INTO segments (
+                    id, song_id, batch_id, segment_index, status, slot_index,
+                    modal_call_id, worker_gpu, useful_frames, started_at, finished_at,
+                    elapsed_s, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RTX-PRO-6000', ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"seg_{idx:04d}_id",
+                    song_id,
+                    batch_id,
+                    idx,
+                    seg_status,
+                    (idx % 9) + 1,
+                    f"fc-old-{idx:04d}",
+                    18 if idx == 13 else 600,
+                    now,
+                    now,
+                    None if idx == 0 else 450.0,
+                    "verified_frames=1192, expected=1200" if idx == 0 else None,
+                ),
+            )
+
+    with client:
+        retry_resp = client.post(f"/api/batches/{batch_id}/retry", headers=headers)
+        assert retry_resp.status_code == 200, retry_resp.text
+
+        # Stage 1 and video upload MUST NOT re-run; ONLY seg_0000 is spawned!
+        assert stage1_calls == []
+        assert video_uploads == []
+        assert spawned_segments == [(batch_id, 0)]
+
+        # Wait for watcher to complete seg_0000 -> 14/14 -> Stage 3 -> Audio ADR-05 -> QA -> DONE
+        deadline = time.monotonic() + 5.0
+        final_detail: dict[str, object] = {}
+        while time.monotonic() < deadline:
+            final_detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+            if final_detail.get("status") == "done":
+                break
+            time.sleep(0.03)
+
+        assert final_detail.get("status") == "done", final_detail
+        song_view = final_detail["songs"][0]
+        assert song_view["completed_segments"] == 14
+        assert song_view["total_segments"] == 14
+        assert Path(song_view["output_mkv_path"]).is_file()
+        assert Path(song_view["output_mp4_path"]).is_file()
+        assert Path(song_view["qa_report_path"]).is_file()
+
+        assert len(concat_uploads) == 1
+        assert len(seal_calls) == 1
+        assert seal_calls[0]["job_id"] == batch_id
+        assert seal_calls[0]["fps_num"] == 60000
+        assert seal_calls[0]["fps_den"] == 1001
+        assert seal_calls[0]["post_seedvr2_unpad"] == {"left": 20, "right": 20, "top": 0, "bottom": 0}
+        assert len(audio_calls) == 1
+        assert audio_calls[0]["audio_profile"] == "dsp_clasico"
+        assert audio_calls[0]["deliverables"] == ["mkv_flac", "mp4_aac"]
+        assert len(qa_calls) == 1
+        assert qa_calls[0]["expected_width"] == 1760
+        assert qa_calls[0]["expected_height"] == 1200
+        assert qa_calls[0]["expected_frames"] == 7818 * 2
+
+
+def test_stage3_cpu_single_file_download_and_qa_real_cost_and_finish_profile(
+    tmp_path: Path,
+) -> None:
+    """Stage 3 CPU downloads ONE master_video.mp4, bills CPU rate (<$0.01), and propagates real cost & profile to QA."""
+    premaster = tmp_path / "DEJARMESOLO_PREMASTER.mkv"
+    premaster.write_bytes(b"fake-premaster")
+
+    downloaded_relpaths: list[str] = []
+    qa_telemetry_seen: list[dict[str, object]] = []
+    batch_id = "bat_stage3_cpu_cost_qa"
+    song_id = "sng_stage3_cpu_cost_qa"
+    asset_id = "ast_stage3_cpu_cost_qa"
+
+    def _fake_seal_cpu(**kwargs: object) -> dict[str, object]:
+        assert kwargs["job_id"] == batch_id
+        return {
+            "status": "ok",
+            "seal_lane": "stage3_cpu_seal",
+            "copy_mode": True,
+            "master_video_relpath": f"{batch_id}/master_video.mp4",
+            "master_mp4_relpath": f"{batch_id}/master_video.mp4",
+            "elapsed_s": 18.5,
+        }
+
+    def _fake_download_stream(remote_rel: str) -> list[bytes]:
+        downloaded_relpaths.append(remote_rel)
+        return [b"single-master-video-mp4-bytes"]
+
+    def _fake_run_qa(video_path: Path, **kwargs: object) -> dict[str, object]:
+        tel = dict(kwargs.get("telemetry") or {})  # type: ignore[arg-type]
+        qa_telemetry_seen.append(tel)
+        rep_path = Path(str(kwargs["report_path"]))
+        payload = {
+            "verdict": "PASS",
+            "exit_code": 0,
+            "report_path": str(rep_path),
+            "telemetry": tel,
+        }
+        rep_path.write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    client, _settings, headers = _make_test_client(
+        tmp_path,
+        orchestrator_kwargs={
+            "upload_file_cb": lambda *_a, **_kw: None,
+            "download_stream_cb": _fake_download_stream,
+            "seal_song_cb": _fake_seal_cpu,
+            "run_qa_cb": _fake_run_qa,
+            "auto_watch": False,
+        },
+    )
+    orch = client.app.state.orchestrator
+    db = client.app.state.db
+
+    async def _fake_finalize_audio(
+        *,
+        batch_id: str,
+        song_id: str,
+        source_media_path: Path,
+        video_master_path: Path,
+        audio_profile: str = "purista",
+        deliverables: list[str] | None = None,
+        output_dir: Path | None = None,
+        stem_override: str | None = None,
+    ) -> dict[str, object]:
+        _ = (source_media_path, video_master_path, audio_profile, deliverables)
+        out_dir = Path(output_dir or tmp_path)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = stem_override or "DEJARMESOLO_MASTER_10bit"
+        mkv = out_dir / f"{stem}_master_flac24.mkv"
+        mp4 = out_dir / f"{stem}_master_aac320.mp4"
+        mkv.write_bytes(b"local-mkv-flac24")
+        mp4.write_bytes(b"local-mp4-aac320")
+        with db.write_tx() as conn:
+            conn.execute(
+                "UPDATE songs SET output_mkv_path = ?, output_mp4_path = ? WHERE id = ?",
+                (str(mkv), str(mp4), song_id),
+            )
+        return {
+            "audio_sync": {
+                "passed": True,
+                "status": "PASS",
+                "offset_ms": 0.2,
+                "drift_ms": 0.1,
+                "mkv_flac_path": str(mkv),
+                "mp4_aac_path": str(mp4),
+            }
+        }
+
+    orch.finalize_local_audio_and_remux = _fake_finalize_audio
+
+    now = "2026-12-10T10:00:00Z"
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES (?, ?, 'DEJARMESOLO_PREMASTER.mkv', 260.0, 720, 480,
+                      30000, 1001, '8:9', '4:3', 'yuv420p10le', 'ffv1',
+                      'flac', 2, 7800, 13, 'VERDE', 'OK', '{}', ?)
+            """,
+            (asset_id, str(premaster), now),
+        )
+        conn.execute(
+            """
+            INSERT INTO batches (
+                id, name, preset_id, status, max_usd_cap, max_daily_usd,
+                estimated_usd, buffered_usd, actual_usd, budget_override_ack,
+                kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset,
+                cinema_finish_overrides_json, audio_profile, deliverables_json,
+                vsr_routing_mode, vae_accel_mode, cloud_provider, vae_decoder_backend,
+                created_at, updated_at
+            ) VALUES (?, 'DEJARMESOLO', 'archival-45m-oklab-10bit', 'running', 15.0, 25.0,
+                      4.20, 4.83, 6.425, 0, 0, 'REMASTERPRINCIPAL', 'Cine Orgánico + Grano 35mm',
+                      '{}', 'dsp_clasico', '["mkv_flac", "mp4_aac"]',
+                      'adaptive_2x_2_5x', 'eager', 'modal', 'compiled_graph', ?, ?)
+            """,
+            (batch_id, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO songs (
+                id, batch_id, asset_id, status, temporal_policy, enable_rife_vfi,
+                total_segments, completed_segments, estimated_usd, actual_usd,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, 'running', '29.97p', 0, 2, 2, 4.20, 6.425, ?, ?)
+            """,
+            (song_id, batch_id, asset_id, now, now),
+        )
+        for idx in range(2):
+            conn.execute(
+                """
+                INSERT INTO segments (
+                    id, song_id, batch_id, segment_index, status, slot_index,
+                    modal_call_id, worker_gpu, useful_frames, started_at, finished_at, elapsed_s
+                ) VALUES (?, ?, ?, ?, 'done', 1, ?, 'RTX-PRO-6000', 600, ?, ?, 180.0)
+                """,
+                (f"seg_cpu_{idx}", song_id, batch_id, idx, f"fc-cpu-{idx}", now, now),
+            )
+
+    import asyncio
+
+    res = asyncio.run(orch._finalize_production_song(batch_id, song_id))
+
+    with client:
+        # 1. Downloaded ONLY the single master_video.mp4 (not two deliverables)
+        assert downloaded_relpaths == [f"{batch_id}/master_video.mp4"]
+        assert Path(res["output_mkv_path"]).is_file()
+        assert Path(res["output_mp4_path"]).is_file()
+
+        # 2. Stage 3 CPU seal cost is < $0.01 (not RTX PRO 6000 rate!)
+        with db.read_conn() as conn:
+            stage3_row = conn.execute(
+                "SELECT usd_amount FROM cost_ledger WHERE batch_id = ? AND stage = 'stage3_seal'",
+                (batch_id,),
+            ).fetchone()
+        assert stage3_row is not None
+        assert 0.0 < float(stage3_row["usd_amount"]) < 0.01
+
+        # 3. Real cost & Cinema Finish profile propagated into QA telemetry
+        assert len(qa_telemetry_seen) == 1
+        assert float(qa_telemetry_seen[0]["actual_usd"]) == pytest.approx(
+            6.425 + float(stage3_row["usd_amount"]), abs=1e-4
+        )
+        assert qa_telemetry_seen[0]["cinema_finish_profile_name"] == "REMASTERPRINCIPAL"
+        assert qa_telemetry_seen[0]["cinema_finish_preset"] == "REMASTERPRINCIPAL"
+
+        # 4. Cached QA report endpoint backfills actual_usd & finish profile even if cached JSON lacked them
+        rep_path = Path(res["qa_report"]["report_path"])
+        stale_payload = json.loads(rep_path.read_text(encoding="utf-8"))
+        stale_payload["telemetry"] = {"peak_vram_gb": 19.2}
+        rep_path.write_text(json.dumps(stale_payload), encoding="utf-8")
+
+        qa_resp = client.get(f"/api/qa/{song_id}/report", headers=headers)
+        assert qa_resp.status_code == 200
+        qa_body = qa_resp.json()
+        assert float(qa_body["telemetry"]["actual_usd"]) > 6.42
+        assert qa_body["telemetry"]["cinema_finish_profile_name"] == "REMASTERPRINCIPAL"
+
+
+

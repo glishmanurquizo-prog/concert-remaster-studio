@@ -23,6 +23,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 _SECRET_PATTERN = re.compile(
     r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_)[A-Za-z0-9._\-]{4,}"
     r"|(?i:token|secret|password|api_key|secret_access_key|access_key_id)\s*[=:]\s*[^\s,;\"']+"
@@ -103,6 +105,7 @@ def _default_cmd_runner(
         timeout=timeout_s,
         check=False,
         env=env,
+        **hidden_subprocess_kwargs(),
     )
     return completed.returncode, completed.stdout, completed.stderr
 

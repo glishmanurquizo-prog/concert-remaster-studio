@@ -32,6 +32,7 @@ from core.audio_master.analyzer import (
     write_wav_float32,
     write_wav_pcm24_tpdf,
 )
+from core.process_utils import hidden_subprocess_kwargs
 
 AudioProfile = Literal["purista", "dsp_clasico", "hibrido_ia"]
 
@@ -253,7 +254,15 @@ def _apply_ffmpeg_adeclip(audio: np.ndarray, sample_rate: int = AUDIO_SAMPLE_RAT
             "pcm_f32le",
             str(out_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
         if proc.returncode != 0 or not out_wav.is_file():
             raise RuntimeError(f"FFmpeg adeclip fallo: {proc.stderr.strip()}")
         declipped, _ = read_wav_float32(out_wav)

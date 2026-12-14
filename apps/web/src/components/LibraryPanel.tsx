@@ -707,7 +707,7 @@ export function LibraryPanel({
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className="font-display truncate text-sm font-semibold"
+                              className="selectable-text font-display truncate text-sm font-semibold"
                               style={{ color: "var(--text-strong)" }}
                               title={asset.file_path}
                             >

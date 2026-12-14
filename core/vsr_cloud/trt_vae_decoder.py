@@ -30,6 +30,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -40,18 +41,27 @@ import torch
 import torch.nn as nn
 
 from core.vsr_cloud.vae_accelerator import (
+    DECODE_TEMPORAL_SLICE_LATENTS,
     SUPPORTED_TILE_RESOLUTIONS,
     VaeSiliconAccelerator,
     detect_silicon_versions,
+    release_cuda_vram,
+    resolve_safe_decode_slice_latents,
     validate_no_bf16,
 )
 
 VaeDecoderBackend = Literal["compiled_graph", "tensorrt_fp16"]
+EffectiveVaeDecoderBackend = Literal["tensorrt_fp16", "compiled_graph", "compiled", "eager"]
 VALID_VAE_DECODER_BACKENDS: tuple[VaeDecoderBackend, ...] = (
     "compiled_graph",
     "tensorrt_fp16",
 )
 DEFAULT_VAE_DECODER_BACKEND: VaeDecoderBackend = "compiled_graph"
+
+DEFAULT_TRT_DECODE_TEMPORAL_SLICE: int = DECODE_TEMPORAL_SLICE_LATENTS
+MAX_TRT_WORKSPACE_GIB: int = 8
+MAX_TRT_WORKSPACE_BYTES: int = MAX_TRT_WORKSPACE_GIB * (1024 ** 3)
+DEFAULT_TRT_BUILD_TIMEOUT_S: float = 14.0
 
 PINNED_TENSORRT_VERSION: str = "10.15.1.29"
 PINNED_TENSORRT_SPEC: str = f"tensorrt-cu13=={PINNED_TENSORRT_VERSION}"
@@ -316,7 +326,7 @@ class TrtDecoderTelemetry:
     """Telemetry snapshot emitted for ADR-10 Phase B VAE Decoder backend selection."""
 
     vae_decoder_backend_requested: VaeDecoderBackend = DEFAULT_VAE_DECODER_BACKEND
-    vae_decoder_backend: VaeDecoderBackend = DEFAULT_VAE_DECODER_BACKEND
+    vae_decoder_backend: EffectiveVaeDecoderBackend = DEFAULT_VAE_DECODER_BACKEND
     trt_version: str = "none"
     trt_cache_dir: str = ""
     plans_ready: list[str] = field(default_factory=list)
@@ -447,22 +457,33 @@ class StatefulTrtVaeDecoder:
         work_mount: Path = Path("/work"),
         gpu_sku: str | None = None,
         min_psnr_db: float = MIN_TRT_PSNR_DB,
+        decode_temporal_slice: int = DEFAULT_TRT_DECODE_TEMPORAL_SLICE,
+        workspace_limit_bytes: int = MAX_TRT_WORKSPACE_BYTES,
+        build_timeout_s: float = DEFAULT_TRT_BUILD_TIMEOUT_S,
         trt_module: Any | None = None,
         onnx_export_fn: Callable[..., Any] | None = None,
         runner_factory: Callable[[bytes, Sequence[str], Sequence[str]], TrtRunnerProtocol] | None = None,
         fallback_accelerator: VaeSiliconAccelerator | None = None,
     ) -> None:
         self.requested_backend: VaeDecoderBackend = normalize_vae_decoder_backend(backend)
-        self.effective_backend: VaeDecoderBackend = self.requested_backend
+        self.effective_backend: EffectiveVaeDecoderBackend = self.requested_backend
         self.work_mount = Path(work_mount)
         self.gpu_sku = _sanitize_gpu_sku(gpu_sku)
         self.cache_dir = resolve_trt_cache_dir(work_mount=self.work_mount, gpu_sku=self.gpu_sku)
         self.min_psnr_db = float(min_psnr_db)
+        self.decode_temporal_slice: int = resolve_safe_decode_slice_latents(decode_temporal_slice)
+        if int(workspace_limit_bytes) <= 0 or int(workspace_limit_bytes) > MAX_TRT_WORKSPACE_BYTES:
+            raise ValueError(
+                f"PROHIBIDO (OOM VRAM): workspace TensorRT ({workspace_limit_bytes}) debe ser <= {MAX_TRT_WORKSPACE_GIB} GiB."
+            )
+        self.workspace_limit_bytes: int = int(workspace_limit_bytes)
+        self.build_timeout_s: float = max(0.05, float(build_timeout_s))
         self._trt_module = trt_module
         self._onnx_export_fn = onnx_export_fn
         self._runner_factory = runner_factory
+        self._explicit_fallback_accelerator: bool = fallback_accelerator is not None
         self.fallback_accelerator = fallback_accelerator or VaeSiliconAccelerator(
-            mode="compiled_graph", work_mount=self.work_mount
+            mode="compiled", work_mount=self.work_mount
         )
         self.artifacts: dict[tuple[Literal["INIT", "ACTIVE"], tuple[int, int]], TrtBuildArtifact] = {}
         self._runners: dict[tuple[Literal["INIT", "ACTIVE"], tuple[int, int]], TrtRunnerProtocol] = {}
@@ -481,9 +502,20 @@ class StatefulTrtVaeDecoder:
         self.trt_version = version
         return mod
 
+    def _degrade_to_compiled(self, reason: str) -> None:
+        self.effective_backend = "compiled"
+        self.fallback_reason = reason
+        release_cuda_vram()
+
     def _degrade_to_compiled_graph(self, reason: str) -> None:
         self.effective_backend = "compiled_graph"
         self.fallback_reason = reason
+        release_cuda_vram()
+
+    def _degrade_to_eager(self, reason: str) -> None:
+        self.effective_backend = "eager"
+        self.fallback_reason = reason
+        release_cuda_vram()
 
     def plan_path(self, stage: Literal["INIT", "ACTIVE"], tile_hw: tuple[int, int]) -> Path:
         return self.cache_dir / plan_filename_for(stage, tile_hw)
@@ -509,6 +541,12 @@ class StatefulTrtVaeDecoder:
             )
         validate_onnx_export_policy(dynamo=dynamo, opset_version=opset_version)
         validate_no_bf16(sample_latent, "onnx_export_latent")
+        if sample_latent.ndim == 5 and int(sample_latent.shape[2]) > self.decode_temporal_slice:
+            raise ValueError(
+                f"PROHIBIDO (OOM VRAM): la exportacion ONNX/TRT del VAE Decoder exige "
+                f"temporal_slice <= {self.decode_temporal_slice} latentes "
+                f"(recibido T={int(sample_latent.shape[2])})."
+            )
         for idx, c in enumerate(sample_cache_in):
             validate_no_bf16(c, f"onnx_export_cache_in_{idx}")
 
@@ -598,25 +636,73 @@ class StatefulTrtVaeDecoder:
                     plan_bytes = raw_plan
                     fp32_locked = list(meta["fp32_locked_layers"])
         if not plan_bytes:
-            logger = trt_mod.Logger(trt_mod.Logger.WARNING)
-            builder = trt_mod.Builder(logger)
-            flags = 1 << int(trt_mod.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
-            network = builder.create_network(flags)
-            parser = trt_mod.OnnxParser(network, logger)
-            if not parser.parse(onnx_bytes):
-                errs = []
-                for idx in range(int(getattr(parser, "num_errors", 0))):
-                    errs.append(str(parser.get_error(idx)))
-                raise RuntimeError(f"Error parseando ONNX en TensorRT 10.15.1.29: {'; '.join(errs)}")
+            remaining_before = self.build_timeout_s - (time.monotonic() - t0)
+            if remaining_before <= 0.0:
+                release_cuda_vram()
+                raise TimeoutError(
+                    f"TensorRT builder excedio el limite de {self.build_timeout_s:.1f}s antes de compilar."
+                )
 
-            fp32_locked = _configure_strongly_typed_fp32_guards(network, trt_mod)
-            config = builder.create_builder_config()
-            if hasattr(trt_mod, "BuilderFlag") and hasattr(trt_mod.BuilderFlag, "TF32"):
-                config.clear_flag(trt_mod.BuilderFlag.TF32)
-            serialized = builder.build_serialized_network(network, config)
-            if serialized is None:
-                raise RuntimeError("TensorRT build_serialized_network devolvio None.")
-            plan_bytes = bytes(serialized)
+            build_result: dict[str, Any] = {}
+            build_error: list[BaseException] = []
+
+            def _build_plan_worker() -> None:
+                try:
+                    if torch.cuda.is_available():
+                        torch.cuda.set_device(0)
+                    logger = trt_mod.Logger(trt_mod.Logger.WARNING)
+                    builder = trt_mod.Builder(logger)
+                    flags = 1 << int(trt_mod.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+                    network = builder.create_network(flags)
+                    parser = trt_mod.OnnxParser(network, logger)
+                    if not parser.parse(onnx_bytes):
+                        errs = []
+                        for idx in range(int(getattr(parser, "num_errors", 0))):
+                            errs.append(str(parser.get_error(idx)))
+                        raise RuntimeError(
+                            f"Error parseando ONNX en TensorRT 10.15.1.29: {'; '.join(errs)}"
+                        )
+
+                    locked_layers = _configure_strongly_typed_fp32_guards(network, trt_mod)
+                    config = builder.create_builder_config()
+                    if (
+                        hasattr(config, "set_memory_pool_limit")
+                        and hasattr(trt_mod, "MemoryPoolType")
+                        and hasattr(trt_mod.MemoryPoolType, "WORKSPACE")
+                    ):
+                        config.set_memory_pool_limit(
+                            trt_mod.MemoryPoolType.WORKSPACE,
+                            int(self.workspace_limit_bytes),
+                        )
+                    elif hasattr(config, "max_workspace_size"):
+                        config.max_workspace_size = int(self.workspace_limit_bytes)
+                    if hasattr(config, "builder_optimization_level"):
+                        with contextlib.suppress(Exception):
+                            config.builder_optimization_level = 1
+                    if hasattr(trt_mod, "BuilderFlag") and hasattr(trt_mod.BuilderFlag, "TF32"):
+                        config.clear_flag(trt_mod.BuilderFlag.TF32)
+                    serialized = builder.build_serialized_network(network, config)
+                    if serialized is None:
+                        raise RuntimeError("TensorRT build_serialized_network devolvio None.")
+                    build_result["plan_bytes"] = bytes(serialized)
+                    build_result["fp32_locked"] = locked_layers
+                except BaseException as exc:  # noqa: BLE001
+                    build_error.append(exc)
+
+            worker = threading.Thread(target=_build_plan_worker, daemon=True)
+            worker.start()
+            worker.join(timeout=remaining_before)
+            if worker.is_alive():
+                release_cuda_vram()
+                raise TimeoutError(
+                    f"TensorRT builder excedio el limite rapido de {self.build_timeout_s:.1f}s "
+                    f"(< 15s); abortando hacia compiled."
+                )
+            if build_error:
+                release_cuda_vram()
+                raise build_error[0]
+            plan_bytes = build_result["plan_bytes"]
+            fp32_locked = build_result["fp32_locked"]
 
         runner = self._instantiate_runner(plan_bytes, trt_mod, input_names, output_names)
         cand_out, cand_cache = runner.execute(
@@ -689,26 +775,36 @@ class StatefulTrtVaeDecoder:
         slice_fn: Callable[[torch.Tensor, list[torch.Tensor]], tuple[torch.Tensor, list[torch.Tensor]]],
         *,
         tile_hw: tuple[int, int],
-        slice_latents: int = 8,
+        slice_latents: int = DEFAULT_TRT_DECODE_TEMPORAL_SLICE,
         output_buffer: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Decode one latent tile ``(B, C, T_lat, H_lat, W_lat)`` using TRT 10.15.1.29 or safe fallback."""
+        """Decode one latent tile ``(B, C, T_lat, H_lat, W_lat)`` using TRT 10.15.1.29 or safe fallback.
+
+        Always caps temporal slicing to ``decode_temporal_slice`` (default ``2`` latents / ``<= 8``
+        frames) to prevent single-tensor OOM on 96 GB Blackwell, and degrades first to ``compiled``
+        (releasing VRAM) before ever falling back to ``eager``.
+        """
         validate_no_bf16(tile_5d, "vae_decoder_tile_in")
         hw = (int(tile_hw[0]), int(tile_hw[1]))
+        effective_slice = max(1, min(int(slice_latents), self.decode_temporal_slice))
 
         if self.effective_backend != "tensorrt_fp16":
-            return self.fallback_accelerator.run_causal_tile_slices(
+            out = self.fallback_accelerator.run_causal_tile_slices(
                 tile_5d,
                 slice_fn,
                 phase="decode",
                 tile_hw=hw,
-                slice_latents=slice_latents,
+                slice_latents=effective_slice,
             )
+            self.effective_backend = self.fallback_accelerator.effective_mode
+            if output_buffer is not None and out is not output_buffer:
+                return output_buffer.copy_(out)
+            return out
 
         try:
-            # Split into causal INIT (first slice_latents) + ACTIVE (remaining chunks of slice_latents)
+            # Split into bounded temporal slices (<= 2 latents = <= 8 frames/step)
             total_t = int(tile_5d.shape[2])
-            step = int(slice_latents)
+            step = effective_slice
             slices = (
                 [tile_5d]
                 if total_t <= step
@@ -757,16 +853,30 @@ class StatefulTrtVaeDecoder:
                 return output_buffer
             return torch.cat(outputs, dim=2) if len(outputs) > 1 else outputs[0]
         except Exception as exc:
-            self._degrade_to_compiled_graph(
-                f"Degradacion automatica VAE Decoder TRT -> compiled_graph ({type(exc).__name__}): {exc}"
-            )
-            return self.fallback_accelerator.run_causal_tile_slices(
+            release_cuda_vram()
+            # Degrade first to compiled (or explicit fallback accelerator mode) before eager
+            if self._explicit_fallback_accelerator and self.fallback_accelerator.effective_mode == "compiled_graph":
+                self._degrade_to_compiled_graph(
+                    f"Degradacion automatica VAE Decoder TRT -> compiled_graph ({type(exc).__name__}): {exc}"
+                )
+            else:
+                if self.fallback_accelerator.effective_mode != "compiled":
+                    self.fallback_accelerator.effective_mode = "compiled"
+                self._degrade_to_compiled(
+                    f"Degradacion automatica VAE Decoder TRT -> compiled ({type(exc).__name__}): {exc}"
+                )
+            out = self.fallback_accelerator.run_causal_tile_slices(
                 tile_5d,
                 slice_fn,
                 phase="decode",
                 tile_hw=hw,
-                slice_latents=slice_latents,
+                slice_latents=effective_slice,
             )
+            # Reflect the true executed backend (e.g. compiled or eager if compiled also failed)
+            self.effective_backend = self.fallback_accelerator.effective_mode
+            if output_buffer is not None and out is not output_buffer:
+                return output_buffer.copy_(out)
+            return out
 
     def snapshot_telemetry(self) -> TrtDecoderTelemetry:
         locked_total = sum(len(a.fp32_locked_layers) for a in self.artifacts.values())
@@ -785,7 +895,12 @@ class StatefulTrtVaeDecoder:
 __all__ = [
     "BANNED_TENSORRT_RTX_PATTERNS",
     "BANNED_TENSORRT_VERSIONS",
+    "DEFAULT_TRT_BUILD_TIMEOUT_S",
+    "DEFAULT_TRT_DECODE_TEMPORAL_SLICE",
     "DEFAULT_VAE_DECODER_BACKEND",
+    "EffectiveVaeDecoderBackend",
+    "MAX_TRT_WORKSPACE_BYTES",
+    "MAX_TRT_WORKSPACE_GIB",
     "MIN_TRT_PSNR_DB",
     "PINNED_TENSORRT_SPEC",
     "PINNED_TENSORRT_VERSION",

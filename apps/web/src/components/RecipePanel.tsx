@@ -9,8 +9,10 @@ import {
   type CloudProvider,
   type CustomCinemaFinishPreset,
   type IntelligenceLevel,
+  type MasteringConfigValues,
   type MediaAsset,
   type PresetRecord,
+  type SavedMasteringConfig,
   type TemporalPolicy,
   type VaeAccelMode,
   type VaeDecoderBackend,
@@ -20,6 +22,7 @@ import {
 interface RecipePanelProps {
   presets: PresetRecord[];
   customFinishPresets: CustomCinemaFinishPreset[];
+  masteringConfigs: SavedMasteringConfig[];
   assets: MediaAsset[];
   batches: BatchDetail[];
   selectedAssetIds: string[];
@@ -66,6 +69,18 @@ interface RecipePanelProps {
   onDeleteBatch: (batchId: string, force?: boolean) => Promise<void>;
   onClearBatchHistory: () => Promise<void>;
   onDeleteCustomFinishPreset: (presetId: string) => Promise<void>;
+  onSaveCustomFinishPreset: (payload: {
+    name: string;
+    base_preset: string;
+    overrides: CinemaFinishOverrides;
+    allow_overwrite?: boolean;
+  }) => Promise<CustomCinemaFinishPreset>;
+  onSaveMasteringConfig: (payload: {
+    name: string;
+    config: MasteringConfigValues;
+    allow_overwrite?: boolean;
+  }) => Promise<SavedMasteringConfig>;
+  onDeleteMasteringConfig: (configId: string) => Promise<void>;
   onGoToLibrary: () => void;
 }
 
@@ -167,9 +182,9 @@ const VAE_ACCEL_OPTIONS: Array<{
   label: string;
   hint: string;
 }> = [
-  { value: "eager", label: "eager", hint: "Default seguro · slice8 + VRAM sin cuelgues" },
-  { value: "compiled", label: "compiled", hint: "torch.compile default (ATen Conv3D)" },
-  { value: "compiled_graph", label: "compiled_graph", hint: "Compile default + Grafos INIT/ACTIVE" },
+  { value: "eager", label: "eager", hint: "Recomendado · Nativo sin overhead (~135s)" },
+  { value: "compiled", label: "compiled", hint: "Opcional · torch.compile 29 submodulos (~152s)" },
+  { value: "compiled_graph", label: "compiled_graph", hint: "Opcional · Compile + Grafos INIT/ACTIVE" },
 ];
 
 const VAE_DECODER_BACKEND_OPTIONS: Array<{
@@ -180,15 +195,15 @@ const VAE_DECODER_BACKEND_OPTIONS: Array<{
 }> = [
   {
     value: "compiled_graph",
-    label: "Compiled Graph (Fase A)",
-    badge: "DEFAULT SEGURO",
-    hint: "Adaptador CausalMemoryCache + 2 grafos CUDA estaticos INIT/ACTIVE.",
+    label: "Nativo ComfyUI (Eager)",
+    badge: "RECOMENDADO · RAPIDO",
+    hint: "Flujo nativo ComfyUI FP16 sin overhead de 29 submodulos compilados (usa VAE_ACCEL_MODE).",
   },
   {
     value: "tensorrt_fp16",
-    label: "TensorRT 10.15.1.29 FP16 (Fase B)",
-    badge: "SOLO DECODER · FP32 GN",
-    hint: "STRONGLY_TYPED opset=17, GroupNorm/conv_out en FP32, compuerta PSNR >= 58 dB.",
+    label: "TensorRT 10.15.1.29 FP16 (Experimental)",
+    badge: "EXPERIMENTAL · ONNX",
+    hint: "Experimental: exporta ONNX opset=17 (solo Decoder) con compuerta PSNR >= 58 dB y respaldo a compiled.",
   },
 ];
 
@@ -228,6 +243,29 @@ const INTELLIGENCE_LEVEL_OPTIONS: Array<{
   { value: "span_ultra", label: "Nivel 3 Master Ultra", hint: "Cine 3D + SPAN 2x ch48" },
 ];
 
+type NewProfileKey =
+  | "cas_sharpness"
+  | "filmic_contrast"
+  | "grain_strength_luma"
+  | "dehaze_strength"
+  | "skin_recovery"
+  | "depth_sculpt";
+
+const NEW_PROFILE_FIELDS: Array<{
+  key: NewProfileKey;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+}> = [
+  { key: "cas_sharpness", label: "CAS", min: 0, max: 1, step: 0.01 },
+  { key: "filmic_contrast", label: "Contraste", min: 0.5, max: 1.6, step: 0.01 },
+  { key: "grain_strength_luma", label: "Grano", min: 0, max: 0.05, step: 0.001 },
+  { key: "dehaze_strength", label: "Dehaze", min: 0, max: 0.85, step: 0.01 },
+  { key: "skin_recovery", label: "Piel", min: 0, max: 0.75, step: 0.01 },
+  { key: "depth_sculpt", label: "3D", min: 0, max: 1, step: 0.01 },
+];
+
 const INTELLIGENCE_LEVEL_LABELS: Record<IntelligenceLevel, string> = {
   off: "Bypass (Nivel 0)",
   analytic_v1: "Nivel 1 Analitico",
@@ -235,9 +273,46 @@ const INTELLIGENCE_LEVEL_LABELS: Record<IntelligenceLevel, string> = {
   span_ultra: "Nivel 3 Master Ultra (SPAN+3D)",
 };
 
+function profileDefaultsFor(
+  base: string,
+  customs: CustomCinemaFinishPreset[]
+): Record<NewProfileKey, number> {
+  const custom = customs.find((c) => c.preset_id === base);
+  const factoryName = custom ? custom.base_preset : base;
+  const spec = CINEMA_FINISH_PRESETS.find((p) => p.name === factoryName) ?? CINEMA_FINISH_PRESETS[2];
+  const out = {} as Record<NewProfileKey, number>;
+  for (const f of NEW_PROFILE_FIELDS) {
+    const fromCustom = custom ? (custom.overrides?.[f.key] ?? custom[f.key]) : undefined;
+    out[f.key] = typeof fromCustom === "number" ? fromCustom : spec.defaults[f.key];
+  }
+  return out;
+}
+
+function profileLevelFor(base: string, customs: CustomCinemaFinishPreset[]): IntelligenceLevel {
+  const custom = customs.find((c) => c.preset_id === base);
+  if (custom) {
+    return (custom.overrides?.intelligence_level ?? custom.intelligence_level ?? "off") as IntelligenceLevel;
+  }
+  return CINEMA_FINISH_PRESETS.find((p) => p.name === base)?.intelligence_level ?? "off";
+}
+
+const LAST_MASTERING_CONFIG_STORAGE_KEY = "crs.mastering.last_config.v1";
+
+function loadStoredMasteringConfig(): Partial<MasteringConfigValues> {
+  try {
+    const raw = window.localStorage.getItem(LAST_MASTERING_CONFIG_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Partial<MasteringConfigValues>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function RecipePanel({
   presets,
   customFinishPresets,
+  masteringConfigs,
   assets,
   batches,
   selectedAssetIds,
@@ -248,32 +323,74 @@ export function RecipePanel({
   onDeleteBatch,
   onClearBatchHistory,
   onDeleteCustomFinishPreset,
+  onSaveCustomFinishPreset,
+  onSaveMasteringConfig,
+  onDeleteMasteringConfig,
   onGoToLibrary,
 }: RecipePanelProps) {
-  const [presetId, setPresetId] = useState("archival-45m-oklab-10bit");
+  const [initialStored] = useState<Partial<MasteringConfigValues>>(() => loadStoredMasteringConfig());
+  const [presetId, setPresetId] = useState(
+    () => initialStored.preset_id || "archival-45m-oklab-10bit"
+  );
   const [cinemaFinishPreset, setCinemaFinishPreset] = useState<string>(
-    "Micro-Detalle CAS + Cine"
+    () => initialStored.cinema_finish_preset || "Micro-Detalle CAS + Cine"
   );
   const [cinemaFinishOverrides, setCinemaFinishOverrides] = useState<
     CinemaFinishOverrides | undefined
   >(undefined);
-  const [intelligenceLevel, setIntelligenceLevel] = useState<IntelligenceLevel>("analytic_v1");
+  const [intelligenceLevel, setIntelligenceLevel] = useState<IntelligenceLevel>(
+    () => initialStored.intelligence_level || "analytic_v1"
+  );
   const [deletingCustomId, setDeletingCustomId] = useState<string | null>(null);
+  const [newProfileOpen, setNewProfileOpen] = useState(false);
+  const [newProfileBase, setNewProfileBase] = useState<string>("Micro-Detalle CAS + Cine");
+  const [newProfileName, setNewProfileName] = useState("");
+  const [newProfileLevel, setNewProfileLevel] = useState<IntelligenceLevel>("analytic_v1");
+  const [newProfileVals, setNewProfileVals] = useState<Record<NewProfileKey, number>>(
+    () => profileDefaultsFor("Micro-Detalle CAS + Cine", [])
+  );
+  const [newProfileBusy, setNewProfileBusy] = useState(false);
+  const [newProfileError, setNewProfileError] = useState<string | null>(null);
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  const [saveConfigOpen, setSaveConfigOpen] = useState(false);
+  const [saveConfigName, setSaveConfigName] = useState("");
+  const [saveConfigBusy, setSaveConfigBusy] = useState(false);
+  const [saveConfigError, setSaveConfigError] = useState<string | null>(null);
+  const [configNotice, setConfigNotice] = useState<string | null>(null);
+  const [deletingConfigId, setDeletingConfigId] = useState<string | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
   const [confirmDeleteBatchId, setConfirmDeleteBatchId] = useState<string | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
-  const [batchName, setBatchName] = useState("Concierto Master 10-bit");
-  const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>("29.97p");
-  const [vsrRoutingMode, setVsrRoutingMode] = useState<VsrRoutingMode>("fixed_2_5x");
-  const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>("eager");
-  const [cloudProvider, setCloudProvider] = useState<CloudProvider>("modal");
-  const [vaeDecoderBackend, setVaeDecoderBackend] = useState<VaeDecoderBackend>("compiled_graph");
-  const [audioProfile, setAudioProfile] = useState<AudioProfile>("purista");
+  const [batchName, setBatchName] = useState(
+    () => initialStored.batch_name || "Concierto Master 10-bit"
+  );
+  const [temporalPolicy, setTemporalPolicy] = useState<TemporalPolicy>(
+    () => initialStored.temporal_policy || "29.97p"
+  );
+  const [vsrRoutingMode, setVsrRoutingMode] = useState<VsrRoutingMode>(
+    () => initialStored.vsr_routing_mode || "fixed_2_5x"
+  );
+  const [vaeAccelMode, setVaeAccelMode] = useState<VaeAccelMode>(
+    () => initialStored.vae_accel_mode || "eager"
+  );
+  const [cloudProvider, setCloudProvider] = useState<CloudProvider>(
+    () => initialStored.cloud_provider || "modal"
+  );
+  const [vaeDecoderBackend, setVaeDecoderBackend] = useState<VaeDecoderBackend>(
+    () => initialStored.vae_decoder_backend || "compiled_graph"
+  );
+  const [audioProfile, setAudioProfile] = useState<AudioProfile>(
+    () => initialStored.audio_profile || "purista"
+  );
   const [audioRemuxBusy, setAudioRemuxBusy] = useState(false);
-  const [rifeRequested, setEnableRife] = useState(false);
+  const [rifeRequested, setEnableRife] = useState(() => Boolean(initialStored.enable_rife_vfi));
   const enableRife = rifeRequested && temporalPolicy !== "59.94p_hero_2x";
-  const [maxUsdCap, setMaxUsdCap] = useState(10.0);
-  const [dispatchCloud, setDispatchCloud] = useState(false);
+  const [maxUsdCap, setMaxUsdCap] = useState(() =>
+    typeof initialStored.max_usd_cap === "number" && initialStored.max_usd_cap > 0
+      ? initialStored.max_usd_cap
+      : 10.0
+  );
+  const [dispatchCloud, setDispatchCloud] = useState(() => Boolean(initialStored.dispatch_cloud));
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [canaryStartInput, setCanaryStartInput] = useState("00:00");
   const [canaryStartSec, setCanaryStartSec] = useState(0);
@@ -296,6 +413,71 @@ export function RecipePanel({
       setCinemaFinishOverrides(undefined);
     }
   }, [cinemaFinishPreset, customFinishPresets]);
+
+  // Auto-persist last used Mastering configuration to localStorage for instant restore on relaunch
+  useEffect(() => {
+    try {
+      const snapshot: MasteringConfigValues = {
+        preset_id: presetId,
+        cinema_finish_preset: cinemaFinishPreset,
+        intelligence_level: intelligenceLevel,
+        vsr_routing_mode: vsrRoutingMode,
+        cloud_provider: cloudProvider,
+        vae_decoder_backend: vaeDecoderBackend,
+        audio_profile: audioProfile,
+        temporal_policy: temporalPolicy,
+        enable_rife_vfi: rifeRequested,
+        vae_accel_mode: vaeAccelMode,
+        max_usd_cap: maxUsdCap,
+        batch_name: batchName,
+        dispatch_cloud: dispatchCloud,
+      };
+      window.localStorage.setItem(LAST_MASTERING_CONFIG_STORAGE_KEY, JSON.stringify(snapshot));
+    } catch {
+      // Ignore storage quota / private mode restrictions
+    }
+  }, [
+    presetId,
+    cinemaFinishPreset,
+    intelligenceLevel,
+    vsrRoutingMode,
+    cloudProvider,
+    vaeDecoderBackend,
+    audioProfile,
+    temporalPolicy,
+    rifeRequested,
+    vaeAccelMode,
+    maxUsdCap,
+    batchName,
+    dispatchCloud,
+  ]);
+
+  const applySavedMasteringConfig = (entry: SavedMasteringConfig) => {
+    const cfg = entry.config;
+    if (cfg.preset_id) setPresetId(cfg.preset_id);
+    const finishValid =
+      CINEMA_FINISH_PRESETS.some((p) => p.name === cfg.cinema_finish_preset) ||
+      customFinishPresets.some((p) => p.preset_id === cfg.cinema_finish_preset);
+    setCinemaFinishPreset(finishValid ? cfg.cinema_finish_preset : "Micro-Detalle CAS + Cine");
+    setCinemaFinishOverrides(undefined);
+    if (cfg.intelligence_level) setIntelligenceLevel(cfg.intelligence_level);
+    if (cfg.vsr_routing_mode) setVsrRoutingMode(cfg.vsr_routing_mode);
+    if (cfg.cloud_provider) setCloudProvider(cfg.cloud_provider);
+    if (cfg.vae_decoder_backend) setVaeDecoderBackend(cfg.vae_decoder_backend);
+    if (cfg.audio_profile) setAudioProfile(cfg.audio_profile);
+    if (cfg.temporal_policy) setTemporalPolicy(cfg.temporal_policy);
+    setEnableRife(Boolean(cfg.enable_rife_vfi));
+    if (cfg.vae_accel_mode) setVaeAccelMode(cfg.vae_accel_mode);
+    if (typeof cfg.max_usd_cap === "number" && cfg.max_usd_cap > 0) setMaxUsdCap(cfg.max_usd_cap);
+    if (cfg.batch_name) setBatchName(cfg.batch_name);
+    setDispatchCloud(Boolean(cfg.dispatch_cloud));
+    setSaveConfigError(null);
+    setConfigNotice(
+      finishValid
+        ? `Configuracion "${entry.name}" aplicada.`
+        : `Configuracion "${entry.name}" aplicada (perfil cine borrado -> Micro-Detalle CAS + Cine).`
+    );
+  };
 
   const finishLabel = customFinishPresets.find((p) => p.preset_id === cinemaFinishPreset)?.name ?? cinemaFinishPreset;
   const selectedPreset = presets.find((p) => p.id === presetId);
@@ -451,6 +633,178 @@ export function RecipePanel({
             ? `${selectedAssetIds.length} seleccionados · Cambiar`
             : "Elegir canciones en Biblioteca"}
         </button>
+      </div>
+
+      {/* Compact Saved Mastering Configurations Bar */}
+      <div className="glass-panel exec-stagger-1 rounded-3xl px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="font-display text-xs font-semibold"
+              style={{ color: "var(--text-strong)" }}
+            >
+              Configuraciones Guardadas
+            </span>
+            <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+              Memoria automatica activa · {masteringConfigs.length} guardadas
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSaveConfigOpen((prev) => !prev);
+              setSaveConfigError(null);
+              setConfigNotice(null);
+            }}
+            className="btn-gemini-shimmer h-7 px-3 text-[11px]"
+          >
+            {saveConfigOpen ? "Cerrar" : "Guardar config actual"}
+          </button>
+        </div>
+
+        {masteringConfigs.length > 0 && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {masteringConfigs.map((entry) => (
+              <div
+                key={entry.config_id}
+                className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1"
+                style={{
+                  background: "var(--glass-card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => applySavedMasteringConfig(entry)}
+                  className="cursor-pointer font-display text-[11px] font-semibold"
+                  style={{ color: "var(--text-strong)" }}
+                  title={`Aplicar "${entry.name}" (${entry.config.temporal_policy} · ${entry.config.vsr_routing_mode} · ${entry.config.vae_accel_mode})`}
+                >
+                  {entry.name}
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingConfigId === entry.config_id}
+                  onClick={async () => {
+                    setDeletingConfigId(entry.config_id);
+                    setSaveConfigError(null);
+                    try {
+                      await onDeleteMasteringConfig(entry.config_id);
+                      setConfigNotice(`Configuracion "${entry.name}" eliminada.`);
+                    } catch (err) {
+                      setSaveConfigError(
+                        err instanceof Error ? err.message : "No se pudo eliminar la configuracion."
+                      );
+                    } finally {
+                      setDeletingConfigId(null);
+                    }
+                  }}
+                  className="ml-0.5 cursor-pointer px-1 font-mono-tabular text-[10px]"
+                  style={{ color: "var(--text-muted)" }}
+                  title="Eliminar configuracion guardada"
+                >
+                  {deletingConfigId === entry.config_id ? "..." : "x"}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {saveConfigOpen && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              maxLength={80}
+              value={saveConfigName}
+              placeholder="Ej. Produccion Soda 60p"
+              onChange={(e) => setSaveConfigName(e.target.value)}
+              className="studio-input max-w-xs flex-1 text-xs"
+            />
+            <button
+              type="button"
+              disabled={saveConfigBusy}
+              onClick={async () => {
+                const clean = saveConfigName.trim();
+                if (!clean) {
+                  setSaveConfigError("Escribe un nombre para guardar la configuracion.");
+                  return;
+                }
+                setSaveConfigBusy(true);
+                setSaveConfigError(null);
+                try {
+                  const saved = await onSaveMasteringConfig({
+                    name: clean,
+                    config: {
+                      preset_id: presetId,
+                      cinema_finish_preset: cinemaFinishPreset,
+                      intelligence_level: intelligenceLevel,
+                      vsr_routing_mode: vsrRoutingMode,
+                      cloud_provider: cloudProvider,
+                      vae_decoder_backend: vaeDecoderBackend,
+                      audio_profile: audioProfile,
+                      temporal_policy: temporalPolicy,
+                      enable_rife_vfi: rifeRequested,
+                      vae_accel_mode: vaeAccelMode,
+                      max_usd_cap: maxUsdCap,
+                      batch_name: batchName,
+                      dispatch_cloud: dispatchCloud,
+                    },
+                  });
+                  setConfigNotice(`Configuracion "${saved.name}" guardada.`);
+                  setSaveConfigName("");
+                  setSaveConfigOpen(false);
+                } catch (err) {
+                  setSaveConfigError(
+                    err instanceof Error ? err.message : "No se pudo guardar la configuracion."
+                  );
+                } finally {
+                  setSaveConfigBusy(false);
+                }
+              }}
+              className="btn-gemini-shimmer h-8 px-3.5 text-xs"
+            >
+              {saveConfigBusy ? "Guardando..." : "Guardar"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSaveConfigOpen(false);
+                setSaveConfigError(null);
+              }}
+              className="btn-expressive h-8 px-3 text-xs"
+            >
+              Cancelar
+            </button>
+          </div>
+        )}
+
+        {saveConfigError && (
+          <p
+            role="alert"
+            className="mt-2 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+            style={{
+              background: "rgba(239,68,68,0.12)",
+              color: "#ef4444",
+              border: "1px solid rgba(239,68,68,0.45)",
+            }}
+          >
+            {saveConfigError}
+          </p>
+        )}
+
+        {configNotice && (
+          <p
+            role="status"
+            className="mt-2 rounded-xl px-3 py-1.5 text-[11px] font-semibold"
+            style={{
+              background: "var(--accent-cyan-soft-bg)",
+              color: "var(--accent-cyan)",
+            }}
+          >
+            {configNotice}
+          </p>
+        )}
       </div>
 
       {/* 2-Column 7 / 5 Layout */}
@@ -761,7 +1115,178 @@ export function RecipePanel({
                 >
                   {customFinishPresets.length} guardados
                 </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewProfileOpen((prev) => !prev);
+                    setNewProfileError(null);
+                    setProfileNotice(null);
+                  }}
+                  className="btn-gemini-shimmer h-7 px-3 text-[11px]"
+                >
+                  {newProfileOpen ? "Cerrar" : "+ Nuevo perfil"}
+                </button>
               </div>
+
+              {profileNotice && (
+                <p
+                  role="status"
+                  className="mb-2.5 rounded-2xl px-3.5 py-2 text-[11px] font-semibold"
+                  style={{
+                    background: "var(--accent-cyan-soft-bg)",
+                    color: "var(--accent-cyan)",
+                    border: "1px solid var(--border-accent)",
+                  }}
+                >
+                  {profileNotice}
+                </p>
+              )}
+
+              {newProfileOpen && (
+                <div
+                  className="mb-3 space-y-3 rounded-2xl p-3.5"
+                  style={{
+                    background: "var(--glass-card-bg)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      Perfil base
+                      <select
+                        value={newProfileBase}
+                        onChange={(e) => {
+                          const base = e.target.value;
+                          setNewProfileBase(base);
+                          setNewProfileVals(profileDefaultsFor(base, customFinishPresets));
+                          setNewProfileLevel(profileLevelFor(base, customFinishPresets));
+                        }}
+                        className="studio-input mt-1 text-xs"
+                      >
+                        {CINEMA_FINISH_PRESETS.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
+                        {customFinishPresets.map((c) => (
+                          <option key={c.preset_id} value={c.preset_id}>
+                            {c.name} (duplicar)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      Nombre
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={newProfileName}
+                        placeholder="Ej. Soda Live Cine"
+                        onChange={(e) => setNewProfileName(e.target.value)}
+                        className="studio-input mt-1 text-xs"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    Nivel 3D / SPAN
+                    <select
+                      value={newProfileLevel}
+                      onChange={(e) => setNewProfileLevel(e.target.value as IntelligenceLevel)}
+                      className="studio-input mt-1 text-xs"
+                    >
+                      {INTELLIGENCE_LEVEL_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label} · {o.hint}
+                        </option>
+                      ))}
+                      <option value="off">Bypass (Nivel 0)</option>
+                    </select>
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                    {NEW_PROFILE_FIELDS.map((f) => (
+                      <label key={f.key} className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                        {f.label} ({f.min}–{f.max})
+                        <input
+                          type="number"
+                          step={f.step}
+                          min={f.min}
+                          max={f.max}
+                          value={newProfileVals[f.key]}
+                          onChange={(e) =>
+                            setNewProfileVals((prev) => ({
+                              ...prev,
+                              [f.key]: Number(e.target.value),
+                            }))
+                          }
+                          className="studio-input mt-1 font-mono-tabular text-xs"
+                        />
+                      </label>
+                    ))}
+                  </div>
+
+                  {newProfileError && (
+                    <p
+                      role="alert"
+                      className="rounded-xl px-3 py-2 text-[11px] font-semibold"
+                      style={{
+                        background: "rgba(239,68,68,0.12)",
+                        color: "#ef4444",
+                        border: "1px solid rgba(239,68,68,0.45)",
+                      }}
+                    >
+                      {newProfileError}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setNewProfileOpen(false)}
+                      className="btn-expressive h-8 px-3 text-xs"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={newProfileBusy}
+                      onClick={async () => {
+                        const name = newProfileName.trim();
+                        if (!name) {
+                          setNewProfileError("Escribe un nombre para el perfil.");
+                          return;
+                        }
+                        setNewProfileBusy(true);
+                        setNewProfileError(null);
+                        try {
+                          const saved = await onSaveCustomFinishPreset({
+                            name,
+                            base_preset: newProfileBase,
+                            overrides: { ...newProfileVals, intelligence_level: newProfileLevel },
+                            allow_overwrite: false,
+                          });
+                          setCinemaFinishPreset(saved.preset_id);
+                          setCinemaFinishOverrides(undefined);
+                          setIntelligenceLevel(saved.intelligence_level ?? newProfileLevel);
+                          setProfileNotice(`Perfil "${saved.name}" guardado y seleccionado.`);
+                          setNewProfileOpen(false);
+                          setNewProfileName("");
+                        } catch (err) {
+                          setNewProfileError(
+                            err instanceof Error ? err.message : "No se pudo guardar el perfil."
+                          );
+                        } finally {
+                          setNewProfileBusy(false);
+                        }
+                      }}
+                      className="btn-gemini-shimmer h-8 px-4 text-xs"
+                    >
+                      {newProfileBusy ? "Guardando..." : "Guardar perfil"}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {customFinishPresets.length === 0 ? (
                 <p
@@ -1350,11 +1875,11 @@ export function RecipePanel({
           </div>
         </div>
 
-        {/* Right Column (5/12): Sticky FinOps Projection + Batch Queue with History Controls */}
-        <div className="exec-stagger-3 space-y-5 lg:sticky lg:top-6 lg:col-span-5">
+        {/* Right Column (5/12): Sticky Compact FinOps Projection + Batch Queue with History Controls */}
+        <div className="exec-stagger-3 space-y-4 lg:sticky lg:top-2 lg:col-span-5">
           <div className="glass-panel rounded-3xl">
             <div className="top-accent-bar" />
-            <div className="space-y-5 p-6">
+            <div className="space-y-3.5 p-5">
               <div className="flex items-center justify-between">
                 <span
                   className="font-display text-xs font-semibold uppercase tracking-wider"
@@ -1373,74 +1898,82 @@ export function RecipePanel({
                 </span>
               </div>
 
-              <div className="flex justify-between gap-2">
-                <span style={{ color: "var(--text-secondary)" }}>Acabado Cine (ADR-08)</span>
-                <span
-                  className="truncate text-right"
-                  style={{ color: "var(--accent-cyan)" }}
-                  title={finishLabel}
-                >
-                  {finishLabel}
-                </span>
-              </div>
+              <div
+                className="space-y-1.5 rounded-2xl p-3 text-xs"
+                style={{
+                  background: "var(--glass-card-bg)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>Acabado Cine (ADR-08)</span>
+                  <span
+                    className="truncate text-right font-mono-tabular font-semibold"
+                    style={{ color: "var(--accent-cyan)" }}
+                    title={finishLabel}
+                  >
+                    {finishLabel}
+                  </span>
+                </div>
 
-              <div className="flex justify-between gap-2 text-xs">
-                <span style={{ color: "var(--text-secondary)" }}>Nivel Inteligencia (ADR-09)</span>
-                <span
-                  className="truncate text-right font-mono-tabular font-semibold"
-                  style={{ color: "var(--accent-cyan)" }}
-                >
-                  {INTELLIGENCE_LEVEL_LABELS[intelligenceLevel]}
-                </span>
-              </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>Nivel Inteligencia (ADR-09)</span>
+                  <span
+                    className="truncate text-right font-mono-tabular font-semibold"
+                    style={{ color: "var(--accent-cyan)" }}
+                  >
+                    {INTELLIGENCE_LEVEL_LABELS[intelligenceLevel]}
+                  </span>
+                </div>
 
-              <div className="flex justify-between gap-2 text-xs">
-                <span style={{ color: "var(--text-secondary)" }}>Interpolacion RIFE v4.25</span>
-                <span
-                  className="truncate text-right font-mono-tabular font-semibold"
-                  style={{
-                    color: enableRife ? "var(--accent-cyan)" : "var(--text-muted)",
-                  }}
-                >
-                  {enableRife ? "Activa · 2× FPS del origen" : "Desactivada"}
-                </span>
-              </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>Interpolacion RIFE v4.25</span>
+                  <span
+                    className="truncate text-right font-mono-tabular font-semibold"
+                    style={{
+                      color: enableRife ? "var(--accent-cyan)" : "var(--text-muted)",
+                    }}
+                  >
+                    {enableRife ? "Activa · 2× FPS del origen" : "Desactivada"}
+                  </span>
+                </div>
 
-              <div className="flex justify-between gap-2 text-xs">
-                <span style={{ color: "var(--text-secondary)" }}>Enrutamiento VSR (ADR-10)</span>
-                <span
-                  className="truncate text-right font-mono-tabular font-semibold"
-                  style={{
-                    color:
-                      vsrRoutingMode === "adaptive_2x_2_5x"
-                        ? "var(--accent-cyan)"
-                        : "var(--text-strong)",
-                  }}
-                >
-                  {vsrRoutingMode === "adaptive_2x_2_5x"
-                    ? `Adaptativo 2.0x/2.5x (-${estimate?.routing_savings_pct ?? 27}% GPU)`
-                    : "2.5x Nativo (1800x1200)"}
-                </span>
-              </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>Enrutamiento VSR (ADR-10)</span>
+                  <span
+                    className="truncate text-right font-mono-tabular font-semibold"
+                    style={{
+                      color:
+                        vsrRoutingMode === "adaptive_2x_2_5x"
+                          ? "var(--accent-cyan)"
+                          : "var(--text-strong)",
+                    }}
+                  >
+                    {vsrRoutingMode === "adaptive_2x_2_5x"
+                      ? `Adaptativo 2.0x/2.5x (-${estimate?.routing_savings_pct ?? 27}% GPU)`
+                      : "2.5x Nativo (1800x1200)"}
+                  </span>
+                </div>
 
-              <div className="flex justify-between gap-2 text-xs">
-                <span style={{ color: "var(--text-secondary)" }}>Backend Cloud / Decoder</span>
-                <span
-                  className="truncate text-right font-mono-tabular font-semibold"
-                  style={{ color: "var(--accent-cyan)" }}
-                >
-                  {cloudProvider === "modal"
-                    ? "Modal"
-                    : cloudProvider === "nebius_ondemand"
-                    ? "Nebius $1.80/h + R2"
-                    : "Nebius Spot <=$1.35/h + R2"}{" "}
-                  · {vaeDecoderBackend === "tensorrt_fp16" ? "TRT 10.15.1.29" : "Compiled Graph"}
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span style={{ color: "var(--text-secondary)" }}>Backend Cloud / Decoder</span>
+                  <span
+                    className="truncate text-right font-mono-tabular font-semibold"
+                    style={{ color: "var(--accent-cyan)" }}
+                  >
+                    {cloudProvider === "modal"
+                      ? "Modal"
+                      : cloudProvider === "nebius_ondemand"
+                      ? "Nebius $1.80/h + R2"
+                      : "Nebius Spot <=$1.35/h + R2"}{" "}
+                    · {vaeDecoderBackend === "tensorrt_fp16" ? "TRT 10.15.1.29 (Experimental)" : "Compiled (Fase A)"}
+                  </span>
+                </div>
               </div>
 
               {estError && (
                 <div
-                  className="rounded-2xl p-3 text-xs"
+                  className="selectable-text rounded-2xl p-3 text-xs"
                   style={{
                     background: "var(--accent-indigo-soft-bg)",
                     border: "1px solid var(--border-accent)",
@@ -1452,14 +1985,14 @@ export function RecipePanel({
               )}
 
               {!estimate && !estError ? (
-                <div className="py-6 text-center">
+                <div className="py-4 text-center">
                   <p
-                    className="font-display text-3xl font-bold tracking-tight"
+                    className="font-display font-mono-tabular text-3xl font-bold tracking-tight"
                     style={{ color: "var(--text-muted)" }}
                   >
                     $0.0000
                   </p>
-                  <p className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+                  <p className="mt-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
                     Selecciona al menos una cancion en Biblioteca o elige Canario 129f para proyectar USD y ETA.
                   </p>
                 </div>
@@ -1469,7 +2002,7 @@ export function RecipePanel({
                   <div>
                     <div className="flex items-baseline gap-2">
                       <span
-                        className="font-display font-mono-tabular text-4xl font-extrabold tracking-tight"
+                        className="font-display font-mono-tabular text-3xl font-extrabold tracking-tight"
                         style={{ color: "var(--text-strong)" }}
                       >
                         ${estimate.estimate.estimated_usd.toFixed(4)}
@@ -1482,7 +2015,7 @@ export function RecipePanel({
                       </span>
                     </div>
                     <p
-                      className="mt-1 font-mono-tabular text-xs"
+                      className="mt-0.5 font-mono-tabular text-[11px]"
                       style={{ color: "var(--accent-cyan)" }}
                     >
                       Guarda 1.15x: ${estimate.estimate.buffered_usd.toFixed(4)} USD · Tope $
@@ -1491,7 +2024,7 @@ export function RecipePanel({
                   </div>
 
                   {/* Clean Breakdown Grid */}
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-2 gap-2">
                     {[
                       {
                         label: "Canciones",
@@ -1510,12 +2043,12 @@ export function RecipePanel({
                         val: `${estimate.estimate.projected_volume_gib.toFixed(1)} GiB`,
                       },
                     ].map((stat) => (
-                      <div key={stat.label} className="glass-card rounded-2xl p-3">
-                        <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      <div key={stat.label} className="glass-card rounded-xl px-3 py-2">
+                        <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
                           {stat.label}
                         </div>
                         <div
-                          className="mt-1 font-mono-tabular text-sm font-semibold"
+                          className="mt-0.5 font-mono-tabular text-sm font-semibold"
                           style={{ color: "var(--text-strong)" }}
                         >
                           {stat.val}
@@ -1535,10 +2068,21 @@ export function RecipePanel({
                         {(
                           estimate.estimate.stage1_usd +
                           estimate.estimate.stage2_gpu_usd +
-                          estimate.estimate.stage2_cpu_ram_usd
+                          estimate.estimate.stage2_cpu_ram_usd +
+                          (estimate.estimate.boot_overhead_usd ?? 0)
                         ).toFixed(4)}
                       </span>
                     </div>
+                    {(estimate.estimate.boot_amortization_savings_usd ?? 0) > 0.0001 && (
+                      <div className="flex justify-between">
+                        <span style={{ color: "var(--accent-cyan)" }}>
+                          Ahorro amortizacion lote ({estimate.estimate.song_count} pistas)
+                        </span>
+                        <span className="font-semibold" style={{ color: "var(--accent-cyan)" }}>
+                          -${(estimate.estimate.boot_amortization_savings_usd ?? 0).toFixed(4)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span style={{ color: "var(--text-secondary)" }}>RIFE VFI + Hot RTX Seal</span>
                       <span style={{ color: "var(--text-strong)" }}>

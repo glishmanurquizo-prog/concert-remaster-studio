@@ -19,6 +19,8 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 QAStatus = Literal["PASS", "WARN", "FAIL"]
 
 FALSE_FREEZE_WARN_PCT: float = 0.8
@@ -128,7 +130,9 @@ def _decode_video_luma_360x240(
         "gray",
         "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, timeout=60, check=False, **hidden_subprocess_kwargs()
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"FFmpeg VFI scan fallo para {video_path}: {proc.stderr.decode(errors='replace').strip()}"

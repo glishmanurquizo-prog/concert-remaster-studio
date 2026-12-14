@@ -11,6 +11,20 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  input,
+  textarea,
+  select,
+  code,
+  pre {
+    user-select: text;
+  }
+
+  input[type="number"] {
+    font-variant-numeric: tabular-nums;
   }
 
   h1,
@@ -20,9 +34,18 @@
     font-family: var(--font-display);
   }
 
+  .font-mono-tabular,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
   .font-mono-tabular {
     font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
+  }
+
+  .selectable-text {
+    user-select: text;
+    cursor: text;
   }
 
   .material-symbols-outlined {
@@ -32,19 +55,44 @@
   }
 }
 
-/* Custom 5px Scrollbar */
+/* Electron Native Frameless Titlebar Drag Regions */
+.desktop-drag-region {
+  -webkit-app-region: drag;
+}
+
+.desktop-no-drag,
+.desktop-drag-region button,
+.desktop-drag-region input,
+.desktop-drag-region select,
+.desktop-drag-region a {
+  -webkit-app-region: no-drag;
+}
+
+.studio-titlebar {
+  background: var(--titlebar-bg);
+  border-bottom: 1px solid var(--border-subtle);
+  user-select: none;
+}
+
+.studio-sidebar-rail {
+  background: var(--sidebar-rail-bg);
+  border-right: 1px solid var(--border-subtle);
+  user-select: none;
+}
+
+/* Custom Thin Studio Scrollbar */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: var(--scrollbar-track);
 }
 
 ::-webkit-scrollbar-thumb {
@@ -54,6 +102,10 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* Ambient 4-Orb Background */
@@ -493,4 +545,9 @@
 .console-surface {
   background: var(--glass-console-bg);
   border: 1px solid var(--border-subtle);
+  user-select: text;
+}
+
+.console-surface * {
+  user-select: text;
 }

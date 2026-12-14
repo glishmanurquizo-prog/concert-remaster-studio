@@ -17,11 +17,13 @@ Implements the ADR-02 VFI contract:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import tempfile
+import uuid
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -42,12 +44,15 @@ from core.color_and_vfi.cinema_finish import (
 from core.color_and_vfi.oklab_p010 import rgb_fp32_to_p010le_gpu
 from core.color_and_vfi.smart_cinema import SmartCinemaConfig, SmartCinemaPipeline
 from core.vsr_cloud.trt_vae_decoder import (
+    PINNED_TENSORRT_VERSION,
     REQUIRED_ONNX_DYNAMO,
     REQUIRED_ONNX_OPSET,
+    _sanitize_gpu_sku,
     resolve_trt_cache_dir,
     validate_onnx_export_policy,
     validate_tensorrt_version_policy,
 )
+from core.vsr_cloud.vae_accelerator import resolve_mega_cache_dir
 
 logger = logging.getLogger(__name__)
 
@@ -668,10 +673,25 @@ def _load_ifnet_v425_checkpoint(path: Path, device: torch.device) -> IFNetV425:
     }
     model = IFNetV425()
     model.load_state_dict(cleaned_sd, strict=True)
-    model = model.to(device=device).eval()
-    if device.type == "cuda":
-        model = model.half()
+    # Keep weights strictly in FP32 and use torch.amp.autocast("cuda", float16) during forward().
+    model = model.to(device=device, dtype=torch.float32).eval()
     return model
+
+
+def resolve_rife_trt_cache_dir(
+    *,
+    work_mount: Path = Path("/work"),
+    gpu_sku: str | None = None,
+    fallback_root: Path = Path("/tmp/runtime_mega_cache"),
+) -> Path:
+    """Resolve runtime RIFE TRT cache dir under ``/work/.mega_cache/rife_{sku}_trt10.15.1.29/``."""
+    sku = _sanitize_gpu_sku(gpu_sku)
+    cache_key = f"rife_{sku}_trt{PINNED_TENSORRT_VERSION}"
+    return resolve_mega_cache_dir(
+        work_mount=work_mount,
+        cache_key=cache_key,
+        fallback_root=fallback_root,
+    )
 
 
 class _RifeTrtPlanRunner:
@@ -690,19 +710,39 @@ class _RifeTrtPlanRunner:
             raise RuntimeError("No se pudo crear el contexto de RIFE.")
         if any(self._engine.get_tensor_dtype(name) != trt_module.DataType.HALF for name in ("pair_rgb", "mid_rgb")):
             raise RuntimeError("El motor RIFE requiere entrada y salida TensorRT FP16.")
+        self._stream: Any = None
+
+    def _get_dedicated_stream(self, device: torch.device) -> Any:
+        """Lazily create and reuse a dedicated non-default ``torch.cuda.Stream``."""
+        if self._stream is None:
+            self._stream = (
+                torch.cuda.Stream(device=device)
+                if device.type == "cuda"
+                else torch.cuda.Stream()
+            )
+        return self._stream
 
     @torch.no_grad()
     def infer(self, f0_fp16: torch.Tensor, f1_fp16: torch.Tensor) -> torch.Tensor:
-        pair = torch.cat((f0_fp16, f1_fp16), dim=1).contiguous()
-        if not self._context.set_input_shape("pair_rgb", tuple(pair.shape)):
-            raise RuntimeError("El motor RIFE rechazo la forma del lote.")
-        out_shape = tuple(int(d) for d in self._context.get_tensor_shape("mid_rgb"))
-        out = torch.empty(out_shape, dtype=torch.float16, device=pair.device)
-        self._context.set_tensor_address("pair_rgb", int(pair.data_ptr()))
-        self._context.set_tensor_address("mid_rgb", int(out.data_ptr()))
-        stream = torch.cuda.current_stream(pair.device)
-        if not self._context.execute_async_v3(int(stream.cuda_stream)):
-            raise RuntimeError("TensorRT RIFE execute_async_v3 devolvio False.")
+        stream = self._get_dedicated_stream(f0_fp16.device)
+        if f0_fp16.is_cuda:
+            stream.wait_stream(torch.cuda.current_stream(f0_fp16.device))
+        stream_ctx = torch.cuda.stream(stream) if f0_fp16.is_cuda else contextlib.nullcontext()
+        with stream_ctx:
+            pair = torch.cat((f0_fp16, f1_fp16), dim=1).contiguous()
+            if not self._context.set_input_shape("pair_rgb", tuple(pair.shape)):
+                raise RuntimeError("El motor RIFE rechazo la forma del lote.")
+            out_shape = tuple(int(d) for d in self._context.get_tensor_shape("mid_rgb"))
+            out = torch.empty(out_shape, dtype=torch.float16, device=pair.device)
+            self._context.set_tensor_address("pair_rgb", int(pair.data_ptr()))
+            self._context.set_tensor_address("mid_rgb", int(out.data_ptr()))
+            stream_handle = int(stream.cuda_stream)
+            if stream_handle == 0:
+                raise RuntimeError(
+                    "TensorRT RIFE requiere un stream CUDA dedicado no-default (cuda_stream != 0)."
+                )
+            if not self._context.execute_async_v3(stream_handle):
+                raise RuntimeError("TensorRT RIFE execute_async_v3 devolvio False.")
         stream.synchronize()
         return out
 
@@ -723,20 +763,20 @@ def build_rife_trt_fp16_plan(
     trt_module: Any | None = None,
     onnx_export_fn: Any | None = None,
 ) -> Path:
-    """Compile ``IFNetV425`` to TensorRT ``10.15.1.29`` FP16 ``.plan`` under ``/work/.trt_cache/``."""
+    """Compile ``IFNetV425`` to TensorRT ``10.15.1.29`` FP16 ``.plan`` under ``/work/.mega_cache/``."""
     if trt_module is None:
         import tensorrt as trt_module  # type: ignore[import-not-found]
     validate_tensorrt_version_policy(str(getattr(trt_module, "__version__", "")))
     validate_onnx_export_policy(dynamo=REQUIRED_ONNX_DYNAMO, opset_version=REQUIRED_ONNX_OPSET)
 
-    cache_dir = resolve_trt_cache_dir(work_mount=work_mount, gpu_sku=gpu_sku)
+    cache_dir = resolve_rife_trt_cache_dir(work_mount=work_mount, gpu_sku=gpu_sku)
     plan_dest = cache_dir / f"rife_v425_fp16_{weights_digest}_{height}x{width}_s{scale:g}.plan"
     if plan_dest.is_file() and plan_dest.stat().st_size > 0:
         return plan_dest
 
     dev = next(ifnet_model.parameters()).device
-    dtype = next(ifnet_model.parameters()).dtype
-    dummy = torch.zeros((opt_batch, 6, height, width), dtype=dtype, device=dev)
+    export_dtype = torch.float16 if dev.type == "cuda" else torch.float32
+    dummy = torch.zeros((opt_batch, 6, height, width), dtype=export_dtype, device=dev)
 
     class _PairWrapper(nn.Module):
         def __init__(self, inner: IFNetV425) -> None:
@@ -744,7 +784,14 @@ def build_rife_trt_fp16_plan(
             self.inner = inner
 
         def forward(self, pair_rgb: torch.Tensor) -> torch.Tensor:
-            return self.inner(pair_rgb[:, :3], pair_rgb[:, 3:6], timestep=0.5, scale=scale)
+            amp_ctx = (
+                torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+                if pair_rgb.is_cuda
+                else contextlib.nullcontext()
+            )
+            with amp_ctx:
+                out = self.inner(pair_rgb[:, :3].float(), pair_rgb[:, 3:6].float(), timestep=0.5, scale=scale)
+            return out.to(dtype=pair_rgb.dtype)
 
     export_fn = onnx_export_fn or torch.onnx.export
     trt_logger = trt_module.Logger(trt_module.Logger.WARNING)
@@ -780,12 +827,14 @@ def build_rife_trt_fp16_plan(
 
     plan_bytes = bytes(serialized)
     plan_dest.parent.mkdir(parents=True, exist_ok=True)
+    unique_prefix = f".{plan_dest.name}.pid{os.getpid()}.{uuid.uuid4().hex[:8]}."
     with tempfile.NamedTemporaryFile(
-        dir=plan_dest.parent, prefix=f".{plan_dest.name}.", suffix=".tmp", delete=False
+        dir=plan_dest.parent, prefix=unique_prefix, suffix=".tmp", delete=False
     ) as tmp:
         tmp_path = Path(tmp.name)
         try:
             tmp.write(plan_bytes)
+            tmp.flush()
             tmp.close()
             if tmp_path.stat().st_size != len(plan_bytes):
                 raise OSError(f"Escritura atomica incompleta para {plan_dest}")
@@ -845,9 +894,8 @@ class PracticalRifeV425Engine:
         self.fallback_reason: str = ""
 
         if model_override is not None:
-            self.model = model_override.to(device=self.device).eval()
-            if self.device.type == "cuda":
-                self.model = self.model.half()
+            # Keep weights strictly in FP32 and execute CUDA forward under autocast(float16).
+            self.model = model_override.to(device=self.device, dtype=torch.float32).eval()
             self.backend = (
                 "rife_v4.25_pytorch_fp16" if self.device.type == "cuda" else "rife_v4.25_pytorch_fp32"
             )
@@ -892,10 +940,15 @@ class PracticalRifeV425Engine:
             if trt_mod is None:
                 import tensorrt as trt_mod  # type: ignore[import-not-found]
             validate_tensorrt_version_policy(str(getattr(trt_mod, "__version__", "")))
-            plan_path = explicit_plan or (
-                resolve_trt_cache_dir(work_mount=self.work_mount) / DEFAULT_RIFE_TRT_PLAN_NAME
-            )
-            if plan_path.is_file() and plan_path.stat().st_size > 0:
+            if explicit_plan is not None:
+                candidate_plans = [explicit_plan]
+            else:
+                candidate_plans = [
+                    resolve_rife_trt_cache_dir(work_mount=self.work_mount) / DEFAULT_RIFE_TRT_PLAN_NAME,
+                    resolve_trt_cache_dir(work_mount=self.work_mount) / DEFAULT_RIFE_TRT_PLAN_NAME,
+                ]
+            plan_path = next((p for p in candidate_plans if p.is_file() and p.stat().st_size > 0), None)
+            if plan_path is not None:
                 self.trt_runner = _RifeTrtPlanRunner(plan_path, trt_mod)
                 self.trt_plan_path = plan_path
                 self.backend = "rife_v4.25_trt_fp16"
@@ -922,9 +975,7 @@ class PracticalRifeV425Engine:
                 return
             if suffix in {".pt", ".ts"}:
                 loaded = torch.jit.load(str(path), map_location=self.device)
-                self.model = loaded.eval()
-                if self.device.type == "cuda":
-                    self.model = self.model.half()
+                self.model = loaded.to(device=self.device, dtype=torch.float32).eval()
                 self.backend = (
                     "rife_v4.25_pytorch_fp16" if self.device.type == "cuda" else "rife_v4.25_pytorch_fp32"
                 )
@@ -981,13 +1032,21 @@ class PracticalRifeV425Engine:
         if self.model is not None:
             use_fp16 = self.device.type == "cuda"
             self.backend = "rife_v4.25_pytorch_fp16" if use_fp16 else "rife_v4.25_pytorch_fp32"
-            a = f0_bchw.to(device=self.device, dtype=torch.float16 if use_fp16 else torch.float32)
-            b = f1_bchw.to(device=self.device, dtype=torch.float16 if use_fp16 else torch.float32)
-            try:
-                out = self.model(a, b, scale=scale)
-            except TypeError:
-                out = self.model(torch.cat((a, b), dim=1))
-            return out.to(device=f0_bchw.device, dtype=torch.float32).clamp(0.0, 1.0)
+            a = f0_bchw.to(device=self.device, dtype=torch.float32)
+            b = f1_bchw.to(device=self.device, dtype=torch.float32)
+            amp_ctx = (
+                torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+                if use_fp16
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), amp_ctx:
+                try:
+                    out = self.model(a, b, scale=scale)
+                except TypeError:
+                    out = self.model(torch.cat((a, b), dim=1))
+            return torch.nan_to_num(
+                out.to(device=f0_bchw.device, dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0
+            ).clamp(0.0, 1.0)
 
         return _optical_flow_midpoint(f0_bchw, f1_bchw, scale=scale)
 
@@ -1256,16 +1315,19 @@ def iter_closing_chain_rgb(
             return
 
         assert pipeline is not None
-        for batch in pipeline.iter_stream(
-            frames_iter,
-            channels_last=channels_last,
-            trim_left=trim_left,
-            trim_right=right_trim,
-            frame_index_offset=frame_index_offset,
-            defer_grain=enable_rife,
-        ):
-            _record_stage("smart_cinema_pre_rife" if enable_rife else "smart_cinema_with_grain")
-            yield batch
+        try:
+            for batch in pipeline.iter_stream(
+                frames_iter,
+                channels_last=channels_last,
+                trim_left=trim_left,
+                trim_right=right_trim,
+                frame_index_offset=frame_index_offset,
+                defer_grain=enable_rife,
+            ):
+                _record_stage("smart_cinema_pre_rife" if enable_rife else "smart_cinema_with_grain")
+                yield batch
+        finally:
+            rec.telemetry.update(pipeline.telemetry)
 
     if not enable_rife:
         yield from _stage1_smart()
@@ -1381,6 +1443,7 @@ __all__ = [
     "build_rife_trt_fp16_plan",
     "iter_closing_chain_p010le",
     "iter_closing_chain_rgb",
+    "resolve_rife_trt_cache_dir",
     "validate_rife_version_policy",
     "write_vfi_decisions_json",
 ]

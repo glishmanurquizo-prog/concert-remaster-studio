@@ -15,7 +15,6 @@ import type {
   BatchEstimateResponse,
   CinemaFinishApiPreset,
   CinemaFinishOverrides,
-  CinemaFinishPresetName,
   CloudProvider,
   CloudStatusSnapshot,
   CustomCinemaFinishPreset,
@@ -25,11 +24,15 @@ import type {
   IntelligenceLevel,
   KillSwitchReport,
   LogEntry,
+  MasteringConfigValues,
   MediaAsset,
   PremasterJobStatus,
   PremasterMode,
   PresetRecord,
+  SavedMasteringConfig,
   StudioEvent,
+  StudioOpsMap,
+  StudioOpSnapshot,
   TemporalPolicy,
   VaeAccelMode,
   VaeDecoderBackend,
@@ -38,6 +41,12 @@ import type {
 } from "./types/studio";
 
 const THEME_STORAGE_KEY = "crs_studio_theme";
+
+const DEFAULT_STUDIO_OPS: StudioOpsMap = {
+  redeploy: { op: "redeploy", status: "idle", message: "" },
+  sync_weights: { op: "sync_weights", status: "idle", message: "" },
+  gpu_smoke_test: { op: "gpu_smoke_test", status: "idle", message: "" },
+};
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -57,6 +66,7 @@ export function App() {
   const [presets, setPresets] = useState<PresetRecord[]>([]);
   const [factoryFinishPresets, setFactoryFinishPresets] = useState<CinemaFinishApiPreset[]>([]);
   const [customFinishPresets, setCustomFinishPresets] = useState<CustomCinemaFinishPreset[]>([]);
+  const [masteringConfigs, setMasteringConfigs] = useState<SavedMasteringConfig[]>([]);
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
@@ -71,6 +81,7 @@ export function App() {
   const [killModalReport, setKillModalReport] = useState<KillSwitchReport | null>(null);
   const [lastKillReport, setLastKillReport] = useState<KillSwitchReport | null>(null);
   const [killResetError, setKillResetError] = useState("");
+  const [studioOps, setStudioOps] = useState<StudioOpsMap>(DEFAULT_STUDIO_OPS);
 
   const lastSeqRef = useRef<number>(0);
 
@@ -82,7 +93,7 @@ export function App() {
     }, 4200);
   }, []);
 
-  // Sync HTML .dark class with theme state
+  // Sync HTML .dark class and Electron titleBarOverlay with theme state
   useEffect(() => {
     const root = document.documentElement;
     if (theme === "dark") {
@@ -91,6 +102,7 @@ export function App() {
       root.classList.remove("dark");
     }
     localStorage.setItem(THEME_STORAGE_KEY, theme);
+    window.crsDesktop?.setTheme(theme);
   }, [theme]);
 
   const handleToggleTheme = useCallback(() => {
@@ -105,7 +117,7 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, c, a, p, b, v, fp] = await Promise.all([
+      const [h, c, a, p, b, v, fp, ops, mcfgs] = await Promise.all([
         apiRequest<HealthStatus>("/api/health"),
         apiRequest<CloudStatusSnapshot>("/api/cloud/status"),
         apiRequest<MediaAsset[]>("/api/library/assets"),
@@ -113,6 +125,8 @@ export function App() {
         apiRequest<BatchDetail[]>("/api/batches"),
         apiRequest<VaultStatusResponse>("/api/vault/credentials"),
         apiRequest<CinemaFinishApiPreset[]>("/api/cinema-finish/presets"),
+        apiRequest<StudioOpsMap>("/api/studio/ops-status").catch(() => null),
+        apiRequest<SavedMasteringConfig[]>("/api/mastering-configs").catch(() => []),
       ]);
       setHealth(h);
       setCloud(c);
@@ -120,10 +134,14 @@ export function App() {
       setPresets(p);
       setBatches(b);
       setVaultStatus(v);
+      if (ops) {
+        setStudioOps((prev) => ({ ...prev, ...ops }));
+      }
       setFactoryFinishPresets(fp.filter((item) => !item.is_custom));
       setCustomFinishPresets(
         fp.filter((item): item is CustomCinemaFinishPreset => Boolean(item.is_custom && item.preset_id))
       );
+      setMasteringConfigs(Array.isArray(mcfgs) ? mcfgs : []);
     } catch {
       // Backend still starting or unreachable
     }
@@ -132,8 +150,9 @@ export function App() {
   const handleSaveCustomFinishPreset = useCallback(
     async (payload: {
       name: string;
-      base_preset: CinemaFinishPresetName;
+      base_preset: string;
       overrides: CinemaFinishOverrides;
+      allow_overwrite?: boolean;
     }): Promise<CustomCinemaFinishPreset> => {
       const saved = await apiRequest<CustomCinemaFinishPreset>("/api/cinema-finish/presets", {
         method: "POST",
@@ -156,6 +175,34 @@ export function App() {
       });
       setCustomFinishPresets((items) => items.filter((item) => item.preset_id !== presetId));
       pushToast("Perfil eliminado", "Perfil personalizado removido de SQLite.");
+    },
+    [pushToast]
+  );
+
+  const handleSaveMasteringConfig = useCallback(
+    async (payload: {
+      name: string;
+      config: MasteringConfigValues;
+      allow_overwrite?: boolean;
+    }): Promise<SavedMasteringConfig> => {
+      const saved = await apiRequest<SavedMasteringConfig>("/api/mastering-configs", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setMasteringConfigs((items) => [saved, ...items.filter((item) => item.config_id !== saved.config_id)]);
+      pushToast("Configuracion guardada", `"${saved.name}" lista en Configuraciones Guardadas.`);
+      return saved;
+    },
+    [pushToast]
+  );
+
+  const handleDeleteMasteringConfig = useCallback(
+    async (configId: string): Promise<void> => {
+      await apiRequest(`/api/mastering-configs/${encodeURIComponent(configId)}`, {
+        method: "DELETE",
+      });
+      setMasteringConfigs((items) => items.filter((item) => item.config_id !== configId));
+      pushToast("Configuracion eliminada", "Configuracion de Masterizacion eliminada de SQLite.");
     },
     [pushToast]
   );
@@ -195,13 +242,15 @@ export function App() {
           }
           if (msg.type === "log.line") {
             const p = msg.payload;
+            const rawMessage =
+              p.message ?? p.detail ?? p.error ?? p.text ?? p.reason ?? "";
             setLogs((prev) => [
               ...prev.slice(-499),
               {
                 seq: msg.seq,
                 tag: String(p.tag || msg.tag || "SYSTEM"),
                 level: String(p.level || "INFO"),
-                message: String(p.message || ""),
+                message: String(rawMessage),
                 created_at: msg.created_at,
               },
             ]);
@@ -263,6 +312,14 @@ export function App() {
             }
           } else if (msg.type === "console.cleared") {
             setLogs([]);
+          } else if (msg.type === "studio.op.status") {
+            const snap = msg.payload as unknown as StudioOpSnapshot;
+            if (snap && snap.op) {
+              setStudioOps((prev) => ({
+                ...prev,
+                [snap.op]: snap,
+              }));
+            }
           } else if (msg.type === "killswitch.status") {
             const report = msg.payload as unknown as KillSwitchReport;
             setLastKillReport(report);
@@ -620,24 +677,55 @@ export function App() {
 
   const handleRedeployModal = async () => {
     try {
-      const res = await apiRequest<{
-        deployed: boolean;
-        app_name: string;
-        drain?: { canceled_batches_count?: number; modal_calls_canceled?: number };
-      }>("/api/cloud/redeploy", { method: "POST" });
-      const canceledBatches = res.drain?.canceled_batches_count ?? 0;
-      const canceledCalls = res.drain?.modal_calls_canceled ?? 0;
+      const snap = await apiRequest<StudioOpSnapshot>("/api/studio/redeploy-modal", {
+        method: "POST",
+      });
+      setStudioOps((prev) => ({ ...prev, redeploy: snap }));
       pushToast(
-        "Modal redesplegado",
-        `${res.app_name} activo (${canceledBatches} lotes cortados, ${canceledCalls} calls canceladas).`
+        "Redespliegue Modal iniciado",
+        "Progreso en vivo transmitido a la Consola de Telemetria."
       );
     } catch (error) {
       pushToast(
         "Error redesplegando Modal",
         error instanceof ApiError ? error.message : "No se pudo redesplegar Modal."
       );
-    } finally {
-      await refreshAll();
+    }
+  };
+
+  const handleSyncWeights = async () => {
+    try {
+      const snap = await apiRequest<StudioOpSnapshot>("/api/studio/sync-weights", {
+        method: "POST",
+      });
+      setStudioOps((prev) => ({ ...prev, sync_weights: snap }));
+      pushToast(
+        "Sincronizacion de pesos iniciada ($0.00)",
+        "Verificando SeedVR2, SPAN 2x, 3D y RIFE v4.25 en /cache."
+      );
+    } catch (error) {
+      pushToast(
+        "Error sincronizando pesos",
+        error instanceof ApiError ? error.message : "No se pudo iniciar stage0_sync_weights."
+      );
+    }
+  };
+
+  const handleRunGpuSmokeTest = async () => {
+    try {
+      const snap = await apiRequest<StudioOpSnapshot>("/api/studio/gpu-smoke-test", {
+        method: "POST",
+      });
+      setStudioOps((prev) => ({ ...prev, gpu_smoke_test: snap }));
+      pushToast(
+        "Test GPU Real iniciado (~$0.01)",
+        "Certificando 5 motores en RTX-PRO-6000 (8f 320x240)..."
+      );
+    } catch (error) {
+      pushToast(
+        "Error iniciando Test GPU Real",
+        error instanceof ApiError ? error.message : "No se pudo lanzar gpu_preflight_smoke_test."
+      );
     }
   };
 
@@ -786,6 +874,7 @@ export function App() {
     }
   };
 
+  const isElectron = Boolean(window.crsDesktop?.isElectron);
   const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
   const hasActiveBatch = batches.some((b) => b.status === "running" || b.status === "queued");
   const qaReadyCount = batches.reduce(
@@ -794,7 +883,7 @@ export function App() {
   );
 
   return (
-    <div className="relative min-h-screen">
+    <div className="relative h-screen w-screen overflow-hidden">
       {/* 4 Blurred Ambient Cool Orbs */}
       <div className="ambient-backdrop" aria-hidden="true">
         <div className="ambient-orb ambient-orb-1" />
@@ -810,34 +899,45 @@ export function App() {
         aria-hidden="true"
       />
 
-      {/* Studio Cabin Shell: Fixed Viewport Height + Contained Scroll Below TopBar */}
-      <div className="relative z-10 mx-auto flex h-screen max-w-[1680px] gap-4 overflow-hidden p-3">
-        <Sidebar
-          activeSection={activeSection}
-          assetCount={assets.length}
-          selectedCount={selectedAssetIds.length}
-          hasActiveBatch={hasActiveBatch}
-          qaReadyCount={qaReadyCount}
-          mobileOpen={mobileNavOpen}
-          onSelectSection={setActiveSection}
-          onCloseMobile={() => setMobileNavOpen(false)}
+      {/* Native Post-Production Cabin Shell: Integrated Full-Bleed TitleBar + Docked Rail + Workspace */}
+      <div className="relative z-10 flex h-screen w-screen flex-col overflow-hidden">
+        <TopBar
+          health={health}
+          cloud={cloud}
+          wsConnected={wsConnected}
+          killBusy={killBusy}
+          theme={theme}
+          isElectron={isElectron}
+          lastKillReport={lastKillReport}
+          studioOps={studioOps}
+          onToggleTheme={handleToggleTheme}
+          onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
+          onOpenVault={() => setVaultOpen(true)}
+          onRefreshStatus={async () => {
+            await handleRefreshCloudStatus();
+            await refreshAll();
+          }}
+          onRedeployModal={handleRedeployModal}
+          onSyncWeights={handleSyncWeights}
+          onRunGpuSmokeTest={handleRunGpuSmokeTest}
+          onOpenMonitor={() => setActiveSection("monitor")}
+          onTriggerKillSwitch={handleTriggerKillSwitch}
         />
 
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-hidden">
-          <TopBar
-            health={health}
-            cloud={cloud}
-            wsConnected={wsConnected}
-            killBusy={killBusy}
-            theme={theme}
-            lastKillReport={lastKillReport}
-            onToggleTheme={handleToggleTheme}
-            onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
-            onOpenVault={() => setVaultOpen(true)}
-            onTriggerKillSwitch={handleTriggerKillSwitch}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <Sidebar
+            activeSection={activeSection}
+            assetCount={assets.length}
+            selectedCount={selectedAssetIds.length}
+            hasActiveBatch={hasActiveBatch}
+            qaReadyCount={qaReadyCount}
+            mobileOpen={mobileNavOpen}
+            onSelectSection={setActiveSection}
+            onCloseMobile={() => setMobileNavOpen(false)}
           />
 
-          <main className="min-h-0 flex-1 overflow-y-auto px-0.5 pt-1 pr-1 pb-6">
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-5 pt-4 pb-8">
+            <div className="mx-auto w-full max-w-[1840px]">
             {activeSection === "library" && (
               <LibraryPanel
                 key="section-library"
@@ -870,6 +970,7 @@ export function App() {
                 key="section-mastering"
                 presets={presets}
                 customFinishPresets={customFinishPresets}
+                masteringConfigs={masteringConfigs}
                 assets={assets}
                 batches={batches}
                 selectedAssetIds={selectedAssetIds}
@@ -880,6 +981,9 @@ export function App() {
                 onDeleteBatch={handleDeleteBatch}
                 onClearBatchHistory={handleClearBatchHistory}
                 onDeleteCustomFinishPreset={handleDeleteCustomFinishPreset}
+                onSaveCustomFinishPreset={handleSaveCustomFinishPreset}
+                onSaveMasteringConfig={handleSaveMasteringConfig}
+                onDeleteMasteringConfig={handleDeleteMasteringConfig}
                 onGoToLibrary={() => setActiveSection("library")}
               />
             )}
@@ -892,6 +996,7 @@ export function App() {
                 logs={logs}
                 liveContainers={cloud?.live_containers ?? null}
                 killSwitchFrozen={isFrozen}
+                studioOps={studioOps}
                 onResumeBatch={handleResumeBatch}
                 onRetryBatch={handleRetryBatch}
                 onDeleteBatch={handleDeleteBatch}
@@ -900,6 +1005,8 @@ export function App() {
                 onClearViewerCache={() => handleClearViewerCache()}
                 onRefreshCloudStatus={handleRefreshCloudStatus}
                 onRedeployModal={handleRedeployModal}
+                onSyncWeights={handleSyncWeights}
+                onRunGpuSmokeTest={handleRunGpuSmokeTest}
                 onRevealPath={handleRevealPath}
                 onOpenQA={(songId) => {
                   setQaSongId(songId);
@@ -922,6 +1029,7 @@ export function App() {
                 onGoToMonitor={() => setActiveSection("monitor")}
               />
             )}
+            </div>
           </main>
         </div>
       </div>

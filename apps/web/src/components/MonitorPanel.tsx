@@ -2,8 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   BatchDetail,
   GpuSlotSnapshot,
+  GpuSmokeTestResult,
   LogEntry,
   LogTag,
+  SiliconTelemetry,
+  StudioOpsMap,
+  StudioOpSnapshot,
 } from "../types/studio";
 
 interface MonitorPanelProps {
@@ -12,6 +16,7 @@ interface MonitorPanelProps {
   logs: LogEntry[];
   liveContainers: number | null;
   killSwitchFrozen: boolean;
+  studioOps: StudioOpsMap;
   onResumeBatch: (batchId: string) => Promise<void>;
   onRetryBatch: (batchId: string) => Promise<void>;
   onDeleteBatch: (batchId: string, force?: boolean) => Promise<void>;
@@ -20,11 +25,76 @@ interface MonitorPanelProps {
   onClearViewerCache: () => Promise<void>;
   onRefreshCloudStatus: () => Promise<void>;
   onRedeployModal: () => Promise<void>;
+  onSyncWeights: () => Promise<void>;
+  onRunGpuSmokeTest: () => Promise<void>;
   onRevealPath: (localPath: string) => Promise<void>;
   onOpenQA?: (songId: string) => void;
 }
 
-const LOG_TAGS: LogTag[] = ["TODOS", "STAGE-1", "GPU", "STAGE-3", "QA", "KILLSWITCH"];
+const LOG_TAGS: LogTag[] = ["TODOS", "STAGE-1", "GPU", "STAGE-3", "QA", "KILLSWITCH", "SYSTEM"];
+
+function logTagColor(tag: string): string {
+  switch (tag.toUpperCase()) {
+    case "STAGE-1":
+      return "var(--log-stage1)";
+    case "GPU":
+      return "var(--log-gpu)";
+    case "STAGE-3":
+      return "var(--log-stage3)";
+    case "QA":
+      return "var(--log-qa)";
+    case "KILLSWITCH":
+      return "var(--log-killswitch)";
+    default:
+      return "var(--log-system)";
+  }
+}
+
+function logMessageColor(level: string, tag: string): string {
+  const lv = level.toUpperCase();
+  if (lv === "ERROR") return "var(--log-error)";
+  if (lv === "WARN" || lv === "WARNING") return "var(--log-warn)";
+  if (tag.toUpperCase() === "KILLSWITCH") return "var(--log-killswitch)";
+  return "var(--text-primary)";
+}
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const NOISE_ONLY_LOG_RE = /^[\s^~`|\\/_=*.-]+$/;
+
+function resolveTelemetryLogMessage(
+  entry: LogEntry,
+  activeBatch: BatchDetail | null
+): string | null {
+  const raw = typeof entry.message === "string" ? entry.message : String(entry.message ?? "");
+  const cleaned = raw
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !NOISE_ONLY_LOG_RE.test(line))
+    .join(" · ");
+
+  if (cleaned.length > 0) {
+    return cleaned;
+  }
+
+  if (entry.level.toUpperCase() === "ERROR") {
+    if (activeBatch?.error_message) {
+      return `[ERROR] ${activeBatch.error_message}`;
+    }
+    return `[${entry.tag}] Error en ejecucion remota del segmento.`;
+  }
+
+  // Drop empty or caret/separator-only stdout noise (e.g. traceback pointers like "^")
+  return null;
+}
+
+function opStatusBadge(op?: StudioOpSnapshot): { text: string; tone: "ok" | "error" | "running" } | null {
+  if (!op || op.status === "idle") return null;
+  if (op.status === "running") return { text: "ACTIVO", tone: "running" };
+  if (op.status === "ok") return { text: "OK", tone: "ok" };
+  return { text: "ERROR", tone: "error" };
+}
 
 function formatChrono(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -38,12 +108,163 @@ function phaseDisplay(phase?: string | null): string {
   return phase.replace(/_/g, " ");
 }
 
+function formatDecoderBackendLabel(
+  telemetry?: SiliconTelemetry,
+  batchRequested?: string | null
+): string {
+  if (telemetry?.vae_decoder_backend_display) {
+    return String(telemetry.vae_decoder_backend_display);
+  }
+  const requested = String(
+    telemetry?.vae_decoder_backend_requested ?? batchRequested ?? "compiled_graph"
+  );
+  const rawExecuted = telemetry?.vae_decoder_backend ?? telemetry?.vae_accel_mode ?? requested;
+  let executed = String(rawExecuted);
+  const hasGraphs =
+    Array.isArray(telemetry?.graphs_captured) && telemetry.graphs_captured.length > 0;
+  if (
+    executed === "compiled_graph" &&
+    (telemetry?.vae_accel_mode === "compiled" || telemetry?.vae_accel_mode === "eager") &&
+    !hasGraphs &&
+    !telemetry?.trt_psnr_db
+  ) {
+    executed = String(telemetry.vae_accel_mode);
+  }
+  if (requested && executed && requested !== executed) {
+    return `${requested} -> ${executed}`;
+  }
+  return executed || requested;
+}
+
+const PIPELINE_PHASES = [
+  { id: "stage1", label: "Stage 1" },
+  { id: "encode", label: "Encode" },
+  { id: "dit", label: "DiT" },
+  { id: "decode", label: "Decode" },
+  { id: "post3d", label: "3D/SPAN" },
+  { id: "audio_qa", label: "Audio/QA" },
+] as const;
+
+type PipelinePhaseStatus = "pending" | "active" | "done" | "failed";
+
+function resolveBatchPhaseSteps(
+  batch: BatchDetail,
+  logs: LogEntry[],
+  isLatestActive: boolean
+): Array<{ id: string; label: string; status: PipelinePhaseStatus; detail?: string }> {
+  const st = batch.status.toLowerCase();
+  const primaryTel = batch.songs.find((s) => s.telemetry)?.telemetry;
+  const timings: Record<string, string | undefined> = {
+    encode:
+      typeof primaryTel?.vae_encode_s === "number"
+        ? `${primaryTel.vae_encode_s.toFixed(1)}s`
+        : undefined,
+    dit: typeof primaryTel?.dit_s === "number" ? `${primaryTel.dit_s.toFixed(1)}s` : undefined,
+    decode:
+      typeof primaryTel?.vae_decode_s === "number"
+        ? `${primaryTel.vae_decode_s.toFixed(1)}s`
+        : undefined,
+    post3d:
+      typeof primaryTel?.nvenc_s === "number"
+        ? `${primaryTel.nvenc_s.toFixed(1)}s`
+        : typeof primaryTel?.lane3_nvenc_s === "number"
+        ? `${primaryTel.lane3_nvenc_s.toFixed(1)}s`
+        : undefined,
+  };
+
+  if (st === "done") {
+    return PIPELINE_PHASES.map((p) => ({
+      id: p.id,
+      label: p.label,
+      status: "done" as const,
+      detail: timings[p.id],
+    }));
+  }
+
+  let activeIdx = 0;
+  const phase = (batch.live_phase || "").toUpperCase();
+  if (phase.includes("AUDIO") || phase.includes("DESCARGANDO") || phase.includes("SELLANDO")) {
+    activeIdx = 5;
+  } else if (phase.includes("CARRIL3") || phase.includes("3D") || phase.includes("NVENC")) {
+    activeIdx = 4;
+  } else if (phase.includes("DECODE")) {
+    activeIdx = 3;
+  } else if (phase.includes("DIT")) {
+    activeIdx = 2;
+  } else if (phase.includes("ENCODE")) {
+    activeIdx = 1;
+  } else if (phase.includes("INFERENCIA")) {
+    activeIdx = 1;
+    // Refine from recent telemetry console lines for the active batch
+    if (isLatestActive) {
+      const recent = logs.slice(-80);
+      for (let i = recent.length - 1; i >= 0; i -= 1) {
+        const msg = recent[i].message;
+        if (msg.includes("[AUDIO-MASTER]") || msg.includes("Auditoria QA") || msg.includes("[DESCARGANDO_MASTER]")) {
+          activeIdx = 5;
+          break;
+        }
+        if (msg.includes("[Oklab+NVENC]") || msg.includes("[Carril 3]") || msg.includes("[SPAN]") || msg.includes("[ADR-09")) {
+          activeIdx = 4;
+          break;
+        }
+        if (msg.includes("[VAEDecode]")) {
+          activeIdx = 3;
+          break;
+        }
+        if (msg.includes("[DiT]")) {
+          activeIdx = 2;
+          break;
+        }
+        if (msg.includes("[VAEEncode]")) {
+          activeIdx = 1;
+          break;
+        }
+      }
+    }
+  } else if (phase.includes("SUBIENDO") || phase.includes("DESPACHADO") || phase.includes("ARRANCANDO")) {
+    activeIdx = 0;
+  }
+
+  // Advance based on telemetry timings if already populated on a song
+  if (typeof primaryTel?.nvenc_s === "number") activeIdx = Math.max(activeIdx, 5);
+  else if (typeof primaryTel?.vae_decode_s === "number") activeIdx = Math.max(activeIdx, 4);
+  else if (typeof primaryTel?.dit_s === "number") activeIdx = Math.max(activeIdx, 3);
+  else if (typeof primaryTel?.vae_encode_s === "number") activeIdx = Math.max(activeIdx, 2);
+
+  if (st === "failed") {
+    return PIPELINE_PHASES.map((p, idx) => ({
+      id: p.id,
+      label: p.label,
+      status: idx < activeIdx ? "done" : idx === activeIdx ? "failed" : "pending",
+      detail: timings[p.id],
+    }));
+  }
+
+  if (st === "queued") {
+    return PIPELINE_PHASES.map((p, idx) => ({
+      id: p.id,
+      label: p.label,
+      status: idx === 0 ? "active" : "pending",
+      detail: timings[p.id],
+    }));
+  }
+
+  return PIPELINE_PHASES.map((p, idx) => ({
+    id: p.id,
+    label: p.label,
+    status: idx < activeIdx ? "done" : idx === activeIdx ? "active" : "pending",
+    detail: timings[p.id],
+  }));
+}
+
 export function MonitorPanel({
   slots,
   batches,
   logs,
   liveContainers,
   killSwitchFrozen,
+  studioOps,
   onResumeBatch,
   onRetryBatch,
   onDeleteBatch,
@@ -52,6 +273,8 @@ export function MonitorPanel({
   onClearViewerCache,
   onRefreshCloudStatus,
   onRedeployModal,
+  onSyncWeights,
+  onRunGpuSmokeTest,
   onRevealPath,
   onOpenQA,
 }: MonitorPanelProps) {
@@ -91,8 +314,15 @@ export function MonitorPanel({
       activeTag === "TODOS"
         ? logs
         : logs.filter((l) => l.tag.toUpperCase() === activeTag);
-    return base.slice(-250);
-  }, [logs, activeTag]);
+    const normalized: Array<LogEntry & { displayMessage: string }> = [];
+    for (const entry of base) {
+      const displayMessage = resolveTelemetryLogMessage(entry, activeBatch);
+      if (displayMessage !== null) {
+        normalized.push({ ...entry, displayMessage });
+      }
+    }
+    return normalized.slice(-250);
+  }, [logs, activeTag, activeBatch]);
 
   // Smooth auto-scroll on telemetry console when new WebSocket lines arrive
   useEffect(() => {
@@ -313,7 +543,7 @@ export function MonitorPanel({
 
           <button
             type="button"
-            disabled={opBusy !== null}
+            disabled={opBusy !== null || studioOps.redeploy.status === "running"}
             onClick={async () => {
               setOpBusy("redeploy");
               try {
@@ -322,10 +552,111 @@ export function MonitorPanel({
                 setOpBusy(null);
               }
             }}
-            className="btn-expressive h-8 px-3 text-xs"
-            title="Corta colas activas limpiamente y redespliega core/vsr_cloud/modal_app.py en Modal"
+            className="btn-expressive h-8 gap-1.5 px-3 text-xs"
+            title="Corta colas activas limpiamente y redespliega core/vsr_cloud/modal_app.py con progreso en vivo"
           >
-            {opBusy === "redeploy" ? "Redesplegando..." : "Redesplegar Modal"}
+            <span>
+              {studioOps.redeploy.status === "running" || opBusy === "redeploy"
+                ? "Redesplegando..."
+                : "Redesplegar Modal"}
+            </span>
+            {opStatusBadge(studioOps.redeploy) && (
+              <span
+                className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold"
+                style={{
+                  background:
+                    studioOps.redeploy.status === "ok"
+                      ? "var(--accent-cyan-soft-bg)"
+                      : studioOps.redeploy.status === "error"
+                      ? "var(--accent-indigo-soft-bg)"
+                      : "var(--accent-soft-bg)",
+                  color:
+                    studioOps.redeploy.status === "ok"
+                      ? "var(--accent-cyan)"
+                      : studioOps.redeploy.status === "error"
+                      ? "var(--accent-indigo)"
+                      : "var(--accent-blue)",
+                }}
+              >
+                {opStatusBadge(studioOps.redeploy)!.text}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={killSwitchFrozen || opBusy !== null || studioOps.sync_weights.status === "running"}
+            onClick={async () => {
+              setOpBusy("sync_weights");
+              try {
+                await onSyncWeights();
+              } finally {
+                setOpBusy(null);
+              }
+            }}
+            className="btn-expressive h-8 gap-1.5 px-3 text-xs"
+            title="Ejecuta stage0_sync_weights en contenedor CPU ($0.00) y verifica hashes SHA-256 en /cache"
+          >
+            <span>
+              {studioOps.sync_weights.status === "running" || opBusy === "sync_weights"
+                ? "Sincronizando..."
+                : "Sincronizar Pesos Cloud"}
+            </span>
+            <span className="font-mono-tabular text-[10px] opacity-75">$0.00</span>
+            {opStatusBadge(studioOps.sync_weights) && (
+              <span
+                className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold"
+                style={{
+                  background:
+                    studioOps.sync_weights.status === "ok"
+                      ? "var(--accent-cyan-soft-bg)"
+                      : studioOps.sync_weights.status === "error"
+                      ? "var(--accent-indigo-soft-bg)"
+                      : "var(--accent-soft-bg)",
+                  color:
+                    studioOps.sync_weights.status === "ok"
+                      ? "var(--accent-cyan)"
+                      : studioOps.sync_weights.status === "error"
+                      ? "var(--accent-indigo)"
+                      : "var(--accent-blue)",
+                }}
+              >
+                {opStatusBadge(studioOps.sync_weights)!.text}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={killSwitchFrozen || opBusy !== null || studioOps.gpu_smoke_test.status === "running"}
+            onClick={async () => {
+              setOpBusy("gpu_smoke_test");
+              try {
+                await onRunGpuSmokeTest();
+              } finally {
+                setOpBusy(null);
+              }
+            }}
+            className="btn-gemini-shimmer h-8 gap-1.5 px-3 text-xs"
+            title="Ejecuta gpu_preflight_smoke_test (8f 320x240) en RTX-PRO-6000 verificando los 5 motores reales (~10s / ~$0.01)"
+          >
+            <span>
+              {studioOps.gpu_smoke_test.status === "running" || opBusy === "gpu_smoke_test"
+                ? "Probando GPU..."
+                : "Test GPU Real (10s)"}
+            </span>
+            <span className="font-mono-tabular text-[10px] opacity-85">~$0.01</span>
+            {opStatusBadge(studioOps.gpu_smoke_test) && (
+              <span
+                className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold"
+                style={{
+                  background: "rgba(255,255,255,0.18)",
+                  color: "#ffffff",
+                }}
+              >
+                {opStatusBadge(studioOps.gpu_smoke_test)!.text}
+              </span>
+            )}
           </button>
 
           <button
@@ -408,6 +739,111 @@ export function MonitorPanel({
           )}
         </div>
       </div>
+
+      {/* GPU Preflight 5-Engine Traffic Light (appears when running or completed) */}
+      {(studioOps.gpu_smoke_test.status !== "idle" || studioOps.sync_weights.status === "error" || studioOps.redeploy.status === "error") && (
+        <div className="glass-panel exec-stagger-2 rounded-3xl p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span
+                className={
+                  studioOps.gpu_smoke_test.status === "running"
+                    ? "pulse-dot"
+                    : "pulse-dot-idle"
+                }
+              />
+              <h2
+                className="font-display text-xs font-semibold uppercase tracking-wider"
+                style={{ color: "var(--text-strong)" }}
+              >
+                Auto-Diagnostico Silicio GPU Real (5 Motores Blackwell)
+              </h2>
+            </div>
+            <span
+              className="font-mono-tabular text-[11px]"
+              style={{
+                color:
+                  studioOps.gpu_smoke_test.status === "ok"
+                    ? "var(--accent-cyan)"
+                    : studioOps.gpu_smoke_test.status === "error"
+                    ? "var(--accent-indigo)"
+                    : "var(--text-secondary)",
+              }}
+            >
+              {studioOps.gpu_smoke_test.message ||
+                studioOps.sync_weights.error ||
+                studioOps.redeploy.error ||
+                ""}
+            </span>
+          </div>
+
+          {studioOps.gpu_smoke_test.result &&
+            typeof (studioOps.gpu_smoke_test.result as GpuSmokeTestResult).engines === "object" && (
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5">
+                {Object.entries((studioOps.gpu_smoke_test.result as GpuSmokeTestResult).engines).map(
+                  ([key, eng]) => {
+                    const ok = eng.status === "PASS";
+                    return (
+                      <div
+                        key={key}
+                        className={`rounded-2xl p-3 font-mono-tabular ${
+                          ok ? "glass-card" : "glass-card-active"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="truncate text-[11px] font-semibold"
+                            style={{ color: "var(--text-strong)" }}
+                            title={eng.label || key}
+                          >
+                            {eng.label || key}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[9px] font-bold"
+                            style={{
+                              background: ok
+                                ? "var(--accent-cyan-soft-bg)"
+                                : "var(--accent-indigo-soft-bg)",
+                              color: ok ? "var(--accent-cyan)" : "var(--accent-indigo)",
+                            }}
+                          >
+                            {eng.status}
+                          </span>
+                        </div>
+                        <div className="mt-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          {eng.elapsed_ms.toFixed(1)} ms · {eng.backend}
+                        </div>
+                        {eng.error && (
+                          <div
+                            className="mt-1.5 break-words text-[10px]"
+                            style={{ color: "var(--accent-indigo)" }}
+                          >
+                            {eng.error}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+                )}
+              </div>
+            )}
+
+          {studioOps.gpu_smoke_test.status === "error" &&
+            studioOps.gpu_smoke_test.error &&
+            !studioOps.gpu_smoke_test.result && (
+              <div
+                className="mt-2 rounded-xl p-2.5 font-mono-tabular text-[11px]"
+                style={{
+                  background: "var(--accent-indigo-soft-bg)",
+                  border: "1px solid var(--border-accent)",
+                  color: "var(--text-strong)",
+                }}
+              >
+                {studioOps.gpu_smoke_test.error}
+              </div>
+            )}
+        </div>
+      )}
 
       {/* 10 GPU Slots Compact Grid (S01-S09 VSR + S10 Hot Seal) */}
       <div className="glass-panel exec-stagger-2 rounded-3xl p-5">
@@ -636,7 +1072,7 @@ export function MonitorPanel({
 
                     {batchFailed && batch.error_message && (
                       <div
-                        className="mt-2.5 rounded-xl p-2.5 font-mono-tabular text-[11px]"
+                        className="selectable-text mt-2.5 rounded-xl p-2.5 font-mono-tabular text-[11px]"
                         style={{
                           background: "var(--accent-indigo-soft-bg)",
                           border: "1px solid var(--border-accent)",
@@ -646,6 +1082,103 @@ export function MonitorPanel({
                         {batch.error_message}
                       </div>
                     )}
+
+                    {/* Clear 6-Phase Visual Pipeline Stepper */}
+                    <div
+                      className="mt-3 grid grid-cols-3 gap-1.5 sm:grid-cols-6"
+                      aria-label="Fases de procesamiento del lote"
+                    >
+                      {resolveBatchPhaseSteps(
+                        batch,
+                        logs,
+                        activeBatch?.id === batch.id
+                      ).map((step, idx) => {
+                        const isDone = step.status === "done";
+                        const isActive = step.status === "active";
+                        const isErr = step.status === "failed";
+                        return (
+                          <div
+                            key={step.id}
+                            className="flex flex-col items-center justify-center rounded-xl px-1.5 py-2 text-center font-mono-tabular transition-all"
+                            style={{
+                              background: isDone
+                                ? "var(--accent-cyan-soft-bg)"
+                                : isActive
+                                ? "var(--accent-soft-bg)"
+                                : isErr
+                                ? "rgba(248, 113, 113, 0.14)"
+                                : "var(--glass-track-bg)",
+                              border: isActive
+                                ? "1px solid var(--accent-blue)"
+                                : isDone
+                                ? "1px solid var(--glass-card-active-border)"
+                                : isErr
+                                ? "1px solid var(--log-error)"
+                                : "1px solid var(--border-subtle)",
+                            }}
+                            title={
+                              step.detail
+                                ? `${step.label}: ${step.detail}`
+                                : `${step.label} (${step.status})`
+                            }
+                          >
+                            <div className="flex items-center gap-1">
+                              {isActive ? (
+                                <span className="pulse-dot h-1.5 w-1.5" />
+                              ) : (
+                                <span
+                                  className="text-[8px] font-bold opacity-75"
+                                  style={{
+                                    color: isDone
+                                      ? "var(--accent-cyan)"
+                                      : isErr
+                                      ? "var(--log-error)"
+                                      : "var(--text-muted)",
+                                  }}
+                                >
+                                  0{idx + 1}
+                                </span>
+                              )}
+                              <span
+                                className="text-[10px] font-semibold tracking-tight"
+                                style={{
+                                  color: isDone
+                                    ? "var(--accent-cyan)"
+                                    : isActive
+                                    ? "var(--text-strong)"
+                                    : isErr
+                                    ? "var(--log-error)"
+                                    : "var(--text-muted)",
+                                }}
+                              >
+                                {step.label}
+                              </span>
+                            </div>
+                            <span
+                              className="mt-0.5 text-[9px]"
+                              style={{
+                                color: isDone
+                                  ? "var(--accent-cyan)"
+                                  : isActive
+                                  ? "var(--accent-blue)"
+                                  : isErr
+                                  ? "var(--log-error)"
+                                  : "var(--text-muted)",
+                              }}
+                            >
+                              {step.detail ??
+                                (isDone
+                                  ? "OK"
+                                  : isActive
+                                  ? "ACTIVO"
+                                  : isErr
+                                  ? "ERROR"
+                                  : "PEND")}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
 
                     <div className="mt-3 space-y-2">
                       {batch.songs.map((song) => {
@@ -715,10 +1248,19 @@ export function MonitorPanel({
                                       {String(song.telemetry.vae_accel_mode ?? "N/A")}
                                     </span>
                                   </div>
-                                  <div>
+                                  <div
+                                    title={
+                                      song.telemetry.trt_fallback_reason ||
+                                      song.telemetry.vae_accel_fallback_reason ||
+                                      undefined
+                                    }
+                                  >
                                     <span style={{ color: "var(--text-muted)" }}>Decoder: </span>
                                     <span style={{ color: "var(--accent-blue)" }}>
-                                      {String(song.telemetry.vae_decoder_backend ?? batch.vae_decoder_backend ?? "compiled_graph")}
+                                      {formatDecoderBackendLabel(
+                                        song.telemetry,
+                                        batch.vae_decoder_backend
+                                      )}
                                     </span>
                                   </div>
                                   <div>
@@ -754,7 +1296,7 @@ export function MonitorPanel({
                             {song.status === "done" && song.output_mp4_path && (
                               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                                 <span
-                                  className="min-w-0 flex-1 truncate font-mono-tabular text-[10px]"
+                                  className="selectable-text min-w-0 flex-1 truncate font-mono-tabular text-[10px]"
                                   style={{ color: "var(--accent-cyan)" }}
                                   title={song.output_mp4_path}
                                 >
@@ -824,40 +1366,48 @@ export function MonitorPanel({
             </div>
           </div>
 
-          <div className="console-surface h-[380px] overflow-y-auto rounded-2xl p-3 font-mono-tabular text-[11px] leading-relaxed">
+          <div className="console-surface selectable-text h-[420px] overflow-y-auto rounded-2xl p-3 font-mono-tabular text-[11px] leading-relaxed">
             {filteredLogs.length === 0 ? (
               <div className="py-12 text-center" style={{ color: "var(--text-muted)" }}>
                 Sin eventos registrados para el filtro {activeTag}.
               </div>
             ) : (
               <>
-                {filteredLogs.map((entry) => (
-                  <div
-                    key={entry.seq}
-                    className="flex gap-2 border-b py-1"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                  >
-                    <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
-                      #{String(entry.seq).padStart(4, "0")}
-                    </span>
-                    <span
-                      className="shrink-0 font-semibold"
+                {filteredLogs.map((entry) => {
+                  const tagColor = logTagColor(entry.tag);
+                  const msgColor = logMessageColor(entry.level, entry.tag);
+                  const isError = entry.level.toUpperCase() === "ERROR";
+                  return (
+                    <div
+                      key={entry.seq}
+                      className="flex items-start gap-2 border-b px-1.5 py-1.5"
                       style={{
-                        color:
-                          entry.tag === "GPU"
-                            ? "var(--accent-cyan)"
-                            : entry.tag === "KILLSWITCH"
-                            ? "var(--accent-indigo)"
-                            : "var(--accent-blue)",
+                        borderColor: "var(--border-subtle)",
+                        background: isError ? "rgba(251, 113, 133, 0.07)" : "transparent",
                       }}
                     >
-                      [{entry.tag}]
-                    </span>
-                    <span className="break-all" style={{ color: "var(--text-primary)" }}>
-                      {entry.message}
-                    </span>
-                  </div>
-                ))}
+                      <span className="shrink-0 opacity-75" style={{ color: "var(--text-muted)" }}>
+                        #{String(entry.seq).padStart(4, "0")}
+                      </span>
+                      <span
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold tracking-tight"
+                        style={{
+                          color: tagColor,
+                          background: "var(--glass-track-bg)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        {entry.tag}
+                      </span>
+                      <span
+                        className="min-w-0 flex-1 whitespace-pre-wrap break-words font-medium"
+                        style={{ color: msgColor }}
+                      >
+                        {entry.displayMessage}
+                      </span>
+                    </div>
+                  );
+                })}
                 <div ref={consoleEndRef} />
               </>
             )}

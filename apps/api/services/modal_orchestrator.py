@@ -10,6 +10,7 @@ Handles:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import hashlib
 import inspect
@@ -43,15 +44,21 @@ from core.audio_master import (
     run_audio_mastering_pipeline,
     verify_av_sync,
 )
-from core.audio_master.analyzer import measure_ebur128
+from core.audio_master.analyzer import (
+    NoAudioStreamError,
+    measure_ebur128,
+    probe_audio_stream,
+)
 from core.color_and_vfi.cinema_finish import (
     DEFAULT_CINEMA_FINISH_PRESET,
     STUDIO_PRESETS,
 )
 from core.color_and_vfi.smart_cinema import resolve_smart_cinema_config
+from core.process_utils import hidden_subprocess_kwargs
 from core.vsr_cloud.adaptive_router import (
     DEFAULT_VSR_ROUTING_MODE,
     normalize_vsr_routing_mode,
+    resolve_vsr_target_resolution,
 )
 from core.vsr_cloud.budget_guard import (
     DEFAULT_CLOUD_PROVIDER,
@@ -79,6 +86,7 @@ from core.vsr_cloud.modal_app import (
     WORK_VOL_NAME,
     atomic_write_bytes,
     count_video_packets,
+    format_cinema_finish_log_label,
     plan_stage1_chunks,
 )
 from core.vsr_cloud.providers.nebius_backend import NebiusBackend
@@ -95,8 +103,11 @@ from core.vsr_cloud.vae_accelerator import (
 _SILICON_TELEMETRY_KEYS: tuple[str, ...] = (
     "vae_accel_mode",
     "vae_accel_requested",
+    "vae_accel_fallback_reason",
+    "graphs_captured",
     "vae_decoder_backend",
     "vae_decoder_backend_requested",
+    "vae_decoder_backend_display",
     "trt_version",
     "trt_psnr_db",
     "trt_fallback_reason",
@@ -126,17 +137,68 @@ _SILICON_TELEMETRY_KEYS: tuple[str, ...] = (
     "enable_rife",
     "rife_backend",
     "rife_fallback_reason",
+    "finishing_fallback_reason",
     "vfi_decisions_relpath",
     "vfi_summary",
+    "cinema_finish_preset",
+    "cinema_finish_profile_name",
     "cloud_provider",
 )
 
 
-def _extract_silicon_telemetry(result: dict[str, Any] | None) -> dict[str, Any]:
+def resolve_decoder_backend_telemetry(
+    telemetry: dict[str, Any],
+    *,
+    batch_requested_backend: str | None = None,
+) -> dict[str, Any]:
+    """Normalize requested vs. actually executed VAE Decoder backend for Monitor telemetry.
+
+    Ensures the Monitor never reports a static ``compiled_graph`` label when ``tensorrt_fp16``
+    was requested or when execution degraded to ``compiled`` / ``eager``.
+    """
+    out = dict(telemetry)
+    raw_req = out.get("vae_decoder_backend_requested") or batch_requested_backend
+    raw_exec = out.get("vae_decoder_backend")
+    accel_mode = out.get("vae_accel_mode")
+    if raw_req is None and raw_exec is None and accel_mode is None:
+        return out
+
+    requested = str(raw_req or raw_exec or DEFAULT_VAE_DECODER_BACKEND).strip()
+    executed = str(raw_exec or accel_mode or requested).strip()
+    graphs = out.get("graphs_captured")
+    has_graphs = isinstance(graphs, list) and len(graphs) > 0
+    if (
+        executed == "compiled_graph"
+        and accel_mode in ("compiled", "eager")
+        and not has_graphs
+        and not out.get("trt_psnr_db")
+    ):
+        executed = str(accel_mode)
+
+    out["vae_decoder_backend_requested"] = requested
+    out["vae_decoder_backend"] = executed
+    out["vae_decoder_backend_display"] = (
+        f"{requested} -> {executed}" if requested != executed else executed
+    )
+    return out
+
+
+def _extract_silicon_telemetry(
+    result: dict[str, Any] | None,
+    *,
+    batch_requested_backend: str | None = None,
+) -> dict[str, Any]:
     """Extract ADR-10 silicon acceleration & 3-lane telemetry fields present in a worker result."""
     if not isinstance(result, dict):
         return {}
-    return {k: result[k] for k in _SILICON_TELEMETRY_KEYS if k in result and result[k] is not None}
+    extracted = {
+        k: result[k] for k in _SILICON_TELEMETRY_KEYS if k in result and result[k] is not None
+    }
+    if not extracted:
+        return {}
+    return resolve_decoder_backend_telemetry(
+        extracted, batch_requested_backend=batch_requested_backend
+    )
 
 
 class GpuSlotSnapshot(BaseModel):
@@ -156,8 +218,54 @@ class GpuSlotSnapshot(BaseModel):
 
 CANARY_LOCAL_TRIM_THRESHOLD_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 CANARY_UPLOAD_TIMEOUT_S: float = 120.0
-FULL_UPLOAD_TIMEOUT_S: float = 600.0
-CANARY_ESTIMATED_GPU_SEC: float = 78.0  # Cold-start + SeedVR2 3B load + 129f VAE/DiT/NVENC (~$0.09-$0.11)
+STAGE1_PER_SONG_TIMEOUT_S: float = 900.0
+FULL_UPLOAD_TIMEOUT_S: float = 1800.0
+CANARY_ESTIMATED_GPU_SEC: float = 132.9  # Calibrated Blackwell 129f (157f padded, 2.5x, eager, Nivel 3 Ultra ~= $0.1375)
+BATCH_CIRCUIT_BREAKER_MAX_FAILURES: int = 2
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_NOISE_ONLY_LOG_RE = re.compile(r"^[\s^~`|\\/_=*.-]+$")
+
+
+def sanitize_remote_log_lines(raw_text: str) -> list[str]:
+    """Strip ANSI codes, split chunks into lines, and drop caret/punctuation-only noise."""
+    cleaned_lines: list[str] = []
+    if not raw_text:
+        return cleaned_lines
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    for part in normalized.split("\n"):
+        no_ansi = _ANSI_ESCAPE_RE.sub("", part)
+        line = redact_secrets(no_ansi.strip())
+        if not line or _NOISE_ONLY_LOG_RE.match(line):
+            continue
+        cleaned_lines.append(line)
+    return cleaned_lines
+
+
+def compute_stage1_dispatch_timeout_s(
+    num_songs: int,
+    *,
+    is_canary: bool = False,
+    canary_timeout_s: float = CANARY_UPLOAD_TIMEOUT_S,
+    full_timeout_override_s: float | None = None,
+) -> tuple[float, float]:
+    """Compute ``(per_song_timeout_s, total_dispatch_timeout_s)`` for Upload + Stage 1.
+
+    - Canary: uses ``canary_timeout_s`` (default 120s).
+    - Production multi-song batches: >= 900s per track and ``max(1800, 600 * num_songs)`` total,
+      preventing false timeouts on 3-5 song batches while respecting explicit tiny test timeouts.
+    """
+    if is_canary:
+        ct = max(0.05, float(canary_timeout_s))
+        return ct, ct
+    n = max(1, int(num_songs))
+    per_song = STAGE1_PER_SONG_TIMEOUT_S
+    dynamic_total = max(1800.0, 600.0 * float(n))
+    if full_timeout_override_s is not None and float(full_timeout_override_s) < 600.0:
+        eff_total = max(0.05, float(full_timeout_override_s))
+        return min(per_song, eff_total), eff_total
+    eff_total = max(dynamic_total, float(full_timeout_override_s or 0.0))
+    return per_song, eff_total
 
 
 class CloudStatusSnapshot(BaseModel):
@@ -200,10 +308,16 @@ class ModalOrchestrator:
         watch_poll_interval_s: float = 3.0,
         startup_fail_grace_s: float = 20.0,
         auto_watch: bool = True,
+        async_dispatch: bool | None = None,
         canary_trim_threshold_bytes: int = CANARY_LOCAL_TRIM_THRESHOLD_BYTES,
         canary_upload_timeout_s: float = CANARY_UPLOAD_TIMEOUT_S,
         full_upload_timeout_s: float = FULL_UPLOAD_TIMEOUT_S,
         nebius_backend: Any | None = None,
+        sync_weights_cb: Callable[[Callable[[str], None]], dict[str, Any]] | None = None,
+        gpu_smoke_test_cb: Callable[[Callable[[str], None]], dict[str, Any]] | None = None,
+        seal_song_cb: Callable[..., dict[str, Any]] | None = None,
+        run_qa_cb: Callable[..., dict[str, Any]] | None = None,
+        circuit_breaker_max_failures: int = BATCH_CIRCUIT_BREAKER_MAX_FAILURES,
     ) -> None:
         self.db = db
         self.vault = vault
@@ -227,6 +341,14 @@ class ModalOrchestrator:
         self._watch_poll_interval_s = max(0.01, float(watch_poll_interval_s))
         self._startup_fail_grace_s = max(0.0, float(startup_fail_grace_s))
         self._auto_watch = auto_watch
+        has_injected_dispatch_cbs = any(
+            cb is not None
+            for cb in (spawn_segment_cb, spawn_canary_cb, upload_file_cb, prepare_stage1_cb)
+        )
+        # In real production (no mock callbacks), POST /api/batches is ALWAYS non-blocking async.
+        self._async_dispatch = (
+            (not has_injected_dispatch_cbs) if async_dispatch is None else bool(async_dispatch)
+        )
         self._canary_trim_threshold_bytes = max(1024, int(canary_trim_threshold_bytes))
         self._canary_upload_timeout_s = max(0.05, float(canary_upload_timeout_s))
         self._full_upload_timeout_s = max(0.05, float(full_upload_timeout_s))
@@ -236,6 +358,41 @@ class ModalOrchestrator:
         self._batch_started_mono: dict[str, float] = {}
         self._batch_errors: dict[str, str] = {}
         self._call_last_error: dict[str, str] = {}
+        self._sync_weights_cb = sync_weights_cb
+        self._gpu_smoke_test_cb = gpu_smoke_test_cb
+        self._seal_song_cb = seal_song_cb
+        self._run_qa_cb = run_qa_cb
+        self._circuit_breaker_max_failures = max(1, int(circuit_breaker_max_failures))
+        self._studio_op_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._studio_ops_status: dict[str, dict[str, Any]] = {
+            "redeploy": {
+                "op": "redeploy",
+                "status": "idle",
+                "job_id": None,
+                "message": "",
+                "result": None,
+                "error": None,
+                "updated_at": None,
+            },
+            "sync_weights": {
+                "op": "sync_weights",
+                "status": "idle",
+                "job_id": None,
+                "message": "",
+                "result": None,
+                "error": None,
+                "updated_at": None,
+            },
+            "gpu_smoke_test": {
+                "op": "gpu_smoke_test",
+                "status": "idle",
+                "job_id": None,
+                "message": "",
+                "result": None,
+                "error": None,
+                "updated_at": None,
+            },
+        }
         bundled_cli = Path(sys.executable).with_name("modal.exe" if os.name == "nt" else "modal")
         self._modal_cli = str(bundled_cli) if cmd_runner is None and bundled_cli.is_file() else "modal"
 
@@ -250,7 +407,9 @@ class ModalOrchestrator:
         enable_rife_vfi: bool,
         preset_mode: str = "production",
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
-        intelligence_level: str = "off",
+        intelligence_level: str = "analytic_v1",
+        vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> tuple[list[SongEstimateInput], list[dict[str, Any]]]:
         routing_policy = VsrRoutingPolicy(normalize_vsr_routing_mode(vsr_routing_mode))
         intel_policy = IntelligenceLevelPolicy(intelligence_level)
@@ -283,6 +442,8 @@ class ModalOrchestrator:
                         estimated_temp_gib=0.25,
                         vsr_routing_mode=routing_policy,
                         intelligence_level=intel_policy,
+                        vae_accel_mode=vae_accel_mode,
+                        vae_decoder_backend=vae_decoder_backend,
                     )
                 ],
                 canary_assets,
@@ -323,6 +484,8 @@ class ModalOrchestrator:
                     estimated_temp_gib=round(est_gib, 3),
                     vsr_routing_mode=routing_policy,
                     intelligence_level=intel_policy,
+                    vae_accel_mode=vae_accel_mode,
+                    vae_decoder_backend=vae_decoder_backend,
                 )
             )
         return inputs, ordered_assets
@@ -394,6 +557,8 @@ class ModalOrchestrator:
             preset_mode=preset_mode,
             vsr_routing_mode=norm_routing,
             intelligence_level=resolved_intel,
+            vae_accel_mode=norm_vae_accel,
+            vae_decoder_backend=norm_decoder_backend,
         )
         spent_today = self.db.get_spent_today_usd()
         daily_cap = (
@@ -424,26 +589,40 @@ class ModalOrchestrator:
             0.73 if norm_routing == "adaptive_2x_2_5x" else (0.65 if norm_routing == "fixed_2_0x" else 1.0)
         )
 
-        # Realistic Blackwell fixed overhead for 129f Canary (~78s RTX-PRO-6000 -> ~$0.09-$0.11,
-        # fixing the naive 4.304s linear scaling that produced ~$0.0033).
+        # Calibrated Blackwell RTX-PRO-6000 129f Canary (157f padded):
+        # Real measured (2.5x, eager, Nivel 3 Ultra): 96.30s compute + 36.6s boot = 132.9s (~$0.1375 USD).
         canary_modal_override_usd: float | None = None
+        canary_compute_s = 0.0
+        canary_boot_s = 0.0
         if preset_mode == "canary_129f":
             worker_rate = rate_card.worker_usd_per_sec()
             gpu_rate = rate_card.gpu_rate("RTX-PRO-6000")
             cpu_ram_rate = max(0.0, worker_rate - gpu_rate)
-            # Fixed cold-start (~30s) + scalable inference (~48s * routing_factor)
-            canary_gpu_sec = 30.0 + (CANARY_ESTIMATED_GPU_SEC - 30.0) * routing_factor
+            canary_compute_s, canary_boot_s = rate_card.compute_canary_129f_gpu_sec(
+                routing_multiplier=routing_factor,
+                vae_accel_mode=norm_vae_accel,
+                vae_decoder_backend=norm_decoder_backend,
+                intelligence_level=resolved_intel,
+            )
+            canary_gpu_sec = round(canary_compute_s + canary_boot_s, 3)
             stage1_usd = 0.0012
-            stage2_gpu_usd = round(canary_gpu_sec * gpu_rate, 6)
-            stage2_cpu_ram_usd = round(canary_gpu_sec * cpu_ram_rate, 6)
+            stage2_gpu_usd = round(canary_compute_s * gpu_rate, 6)
+            stage2_cpu_ram_usd = round(canary_compute_s * cpu_ram_rate, 6)
+            boot_overhead_usd = round(canary_boot_s * worker_rate, 6)
             canary_vfi_usd = (
                 round((4.304 / 60.0) * rate_card.vfi_rife_addon_usd_per_video_min, 6)
                 if enable_rife_vfi
                 else 0.0
             )
-            seal_usd = round(4.0 * worker_rate, 6)
+            seal_usd = round(1.5 * worker_rate, 6)
             canary_est_usd = round(
-                stage1_usd + stage2_gpu_usd + stage2_cpu_ram_usd + canary_vfi_usd + seal_usd, 6
+                stage1_usd
+                + stage2_gpu_usd
+                + stage2_cpu_ram_usd
+                + boot_overhead_usd
+                + canary_vfi_usd
+                + seal_usd,
+                6,
             )
             canary_modal_override_usd = canary_est_usd
             if norm_provider == "modal":
@@ -453,6 +632,8 @@ class ModalOrchestrator:
                         "stage1_usd": stage1_usd,
                         "stage2_gpu_usd": stage2_gpu_usd,
                         "stage2_cpu_ram_usd": stage2_cpu_ram_usd,
+                        "boot_overhead_usd": boot_overhead_usd,
+                        "boot_amortization_savings_usd": 0.0,
                         "gpu_seconds_billable": canary_gpu_sec,
                         "eta_wall_s": canary_gpu_sec,
                         "vfi_usd": canary_vfi_usd,
@@ -494,9 +675,9 @@ class ModalOrchestrator:
         # Conservative ETA estimate in seconds across up to 9 RTX-PRO-6000 slots
         if preset_mode == "canary_129f":
             eta_s = round(
-                (30.0 + (CANARY_ESTIMATED_GPU_SEC - 30.0) * routing_factor)
+                (canary_compute_s + canary_boot_s)
                 + (6.0 if enable_rife_vfi else 0.0)
-                + 12.0,
+                + 10.0,
                 1,
             )
         else:
@@ -761,6 +942,9 @@ class ModalOrchestrator:
                             now,
                         ),
                     )
+                    target_w, target_h = resolve_vsr_target_resolution(
+                        asset.get("width"), asset.get("height")
+                    )
                     for ch in chunks:
                         seg_id = f"seg_{uuid.uuid4().hex[:10]}"
                         slot_idx = (slot_cursor % 9) + 1
@@ -778,8 +962,8 @@ class ModalOrchestrator:
                             (
                                 seg_id,
                                 ch.segment_index,
-                                int(asset["width"] or 1808),
-                                int(asset["height"] or 1200),
+                                target_w,
+                                target_h,
                             )
                         )
 
@@ -800,13 +984,21 @@ class ModalOrchestrator:
                 },
                 tag="STAGE-1",
             )
-            upload_timeout_s = (
-                self._canary_upload_timeout_s
-                if preset_mode == "canary_129f"
-                else self._full_upload_timeout_s
+            per_song_timeout_s, upload_timeout_s = compute_stage1_dispatch_timeout_s(
+                len(assets),
+                is_canary=(preset_mode == "canary_129f"),
+                canary_timeout_s=self._canary_upload_timeout_s,
+                full_timeout_override_s=self._full_upload_timeout_s,
             )
-            dispatch_task = asyncio.create_task(
-                self._dispatch_segments(
+
+            finish_dispatch_label = format_cinema_finish_log_label(
+                modal_base_preset,
+                clean_overrides or None,
+                selected_finish_name,
+            )
+
+            async def _run_dispatch_coro() -> list[str]:
+                return await self._dispatch_segments(
                     batch_id=batch_id,
                     preset_mode=preset_mode,
                     segments=created_segments,
@@ -814,13 +1006,95 @@ class ModalOrchestrator:
                     canary_start_sec=canary_start_sec,
                     cinema_finish_preset=modal_base_preset,
                     cinema_finish_overrides=clean_overrides or None,
+                    cinema_finish_profile_name=selected_finish_name,
                     vsr_routing_mode=norm_routing,
                     vae_accel_mode=norm_vae_accel,
                     vae_decoder_backend=norm_decoder_backend,
                     enable_rife=enable_rife_vfi,
-                ),
-                name=f"dispatch-{batch_id}",
-            )
+                    stage1_per_song_timeout_s=per_song_timeout_s,
+                )
+
+            if self._async_dispatch:
+                # Non-blocking production dispatch: return HTTP 201 immediately so UI switches to Monitor en Vivo
+                async def _background_dispatch() -> None:
+                    inner = asyncio.create_task(_run_dispatch_coro(), name=f"dispatch-inner-{batch_id}")
+                    try:
+                        bg_spawned = await asyncio.wait_for(inner, timeout=upload_timeout_s)
+                        if len(bg_spawned) != len(created_segments):
+                            return
+                        self._batch_phases[batch_id] = "DESPACHADO_MODAL"
+                        await self.ws_hub.emit_log(
+                            "GPU",
+                            f"[DESPACHADO_MODAL] Lote '{batch_id}' enviado ({len(bg_spawned)} calls Modal, {finish_dispatch_label}).",
+                        )
+                        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="GPU")
+                        await self.ws_hub.emit(
+                            "gpu.slots",
+                            {
+                                "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                                "live_containers": self.active_gpu_count(),
+                            },
+                            tag="GPU",
+                        )
+                        if self._auto_watch:
+                            self.start_batch_watcher(batch_id)
+                    except TimeoutError:
+                        inner.cancel()
+                        safe_err = (
+                            f"[STAGE-1] [ERROR] Timeout ({upload_timeout_s:.0f}s) subiendo o despachando "
+                            f"lote '{batch_id}' a Modal Volume v2."
+                        )
+                        await self._fail_batch(batch_id, safe_err)
+                        await self.ws_hub.emit_log("STAGE-1", safe_err, level="ERROR")
+                        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="STAGE-1")
+                        await self.ws_hub.emit(
+                            "gpu.slots",
+                            {
+                                "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                                "live_containers": self.active_gpu_count(),
+                            },
+                            tag="STAGE-1",
+                        )
+                    except asyncio.CancelledError:
+                        inner.cancel()
+                        await self.ws_hub.emit_log(
+                            "STAGE-1",
+                            f"[CANCELED] Subida/despacho del lote '{batch_id}' cancelado por el operador.",
+                        )
+                        raise
+                    except Exception as exc:
+                        safe_err = redact_secrets(
+                            f"[STAGE-1] [ERROR] El despacho Modal no pudo completarse: {exc}"
+                        )
+                        await self._fail_batch(batch_id, safe_err)
+                        await self.ws_hub.emit_log("STAGE-1", safe_err, level="ERROR")
+                        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="GPU")
+                        await self.ws_hub.emit(
+                            "gpu.slots",
+                            {
+                                "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                                "live_containers": self.active_gpu_count(),
+                            },
+                            tag="GPU",
+                        )
+                    finally:
+                        if self._batch_dispatch_tasks.get(batch_id) is bg_task:
+                            self._batch_dispatch_tasks.pop(batch_id, None)
+
+                bg_task = asyncio.create_task(_background_dispatch(), name=f"dispatch-{batch_id}")
+                self._batch_dispatch_tasks[batch_id] = bg_task
+                await self.ws_hub.emit_log(
+                    "STAGE-1",
+                    (
+                        f"Lote '{batch_id}' creado en segundo plano ({len(created_segments)} segmentos, "
+                        f"estimado ${est['estimated_usd']:.4f} USD, timeout Stage 1={upload_timeout_s:.0f}s)."
+                    ),
+                )
+                batch_view = self.get_batch_detail(batch_id)
+                await self.ws_hub.emit("batch.progress", batch_view, tag="STAGE-1")
+                return 201, batch_view
+
+            dispatch_task = asyncio.create_task(_run_dispatch_coro(), name=f"dispatch-{batch_id}")
             self._batch_dispatch_tasks[batch_id] = dispatch_task
             try:
                 spawned_ids = await asyncio.wait_for(dispatch_task, timeout=upload_timeout_s)
@@ -883,7 +1157,7 @@ class ModalOrchestrator:
             self._batch_phases[batch_id] = "DESPACHADO_MODAL"
             await self.ws_hub.emit_log(
                 "GPU",
-                f"[DESPACHADO_MODAL] Lote '{batch_id}' enviado ({len(spawned_ids)} calls Modal).",
+                f"[DESPACHADO_MODAL] Lote '{batch_id}' enviado ({len(spawned_ids)} calls Modal, {finish_dispatch_label}).",
             )
 
         await self.ws_hub.emit_log(
@@ -977,7 +1251,10 @@ class ModalOrchestrator:
             # Use a file for stderr so waiting after kill cannot block on a full pipe.
             with tempfile.TemporaryFile() as errors:
                 launch = asyncio.create_task(asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=errors,
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=errors,
+                    **hidden_subprocess_kwargs(),
                 ))
                 proc = None
                 try:
@@ -1044,6 +1321,46 @@ class ModalOrchestrator:
         except Exception:
             return False
         return False
+
+    def _stage1_ready_on_volume(
+        self,
+        song_job_id: str,
+        pending_seg_indices: list[int],
+        *,
+        client: modal.Client | None = None,
+    ) -> bool:
+        """Return True when ``stage1_manifest.json`` and all pending ``seg_XXXX.mkv`` exist on Volume v2."""
+        if not pending_seg_indices:
+            return True
+        if not self._volume_path_exists(f"{song_job_id}/stage1_manifest.json", client=client):
+            return False
+        return all(
+            self._volume_path_exists(f"{song_job_id}/segments/seg_{idx:04d}.mkv", client=client)
+            for idx in pending_seg_indices
+        )
+
+    def _upload_bytes_to_volume(
+        self,
+        data: bytes,
+        remote_relpath: str,
+        *,
+        client: modal.Client | None = None,
+    ) -> str:
+        """Upload an in-memory payload (e.g. ``stage3_concat.txt``) to Modal Volume v2."""
+        with self._volume_upload_lock:
+            with tempfile.NamedTemporaryFile(prefix="crs_vol_", suffix=".tmp", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(data)
+            try:
+                if self._upload_file_cb is not None:
+                    self._upload_file_cb(tmp_path, remote_relpath)
+                else:
+                    vol = modal.Volume.from_name(WORK_VOL_NAME, client=client, version=2)
+                    with vol.batch_upload(force=True) as batch:
+                        batch.put_file(str(tmp_path), remote_relpath)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        return remote_relpath
 
     def _persist_song_input_relpath(
         self,
@@ -1226,11 +1543,15 @@ class ModalOrchestrator:
         canary_start_sec: float,
         cinema_finish_preset: str,
         cinema_finish_overrides: dict[str, Any] | None,
+        cinema_finish_profile_name: str | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
         enable_rife: bool = False,
         saved_input_relpath: str | None = None,
+        stage1_per_song_timeout_s: float = STAGE1_PER_SONG_TIMEOUT_S,
+        skip_stage1_if_ready: bool = False,
+        multi_song_override: bool | None = None,
     ) -> list[str]:
         cancelled = threading.Event()
         trimmed_clip = None
@@ -1276,6 +1597,7 @@ class ModalOrchestrator:
                         canary_start_sec=canary_start_sec,
                         cinema_finish_preset=cinema_finish_preset,
                         cinema_finish_overrides=cinema_finish_overrides,
+                        cinema_finish_profile_name=cinema_finish_profile_name,
                         vsr_routing_mode=vsr_routing_mode,
                         vae_accel_mode=vae_accel_mode,
                         vae_decoder_backend=vae_decoder_backend,
@@ -1283,6 +1605,9 @@ class ModalOrchestrator:
                         trimmed_clip=trimmed_clip,
                         reusable_input_relpath=reusable_input_relpath,
                         cancelled=cancelled,
+                        stage1_per_song_timeout_s=stage1_per_song_timeout_s,
+                        skip_stage1_if_ready=skip_stage1_if_ready,
+                        multi_song_override=multi_song_override,
                     )
                 )
                 try:
@@ -1327,6 +1652,7 @@ class ModalOrchestrator:
         canary_start_sec: float = 0.0,
         cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET,
         cinema_finish_overrides: dict[str, Any] | None = None,
+        cinema_finish_profile_name: str | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
@@ -1334,6 +1660,9 @@ class ModalOrchestrator:
         trimmed_clip: Path | None = None,
         reusable_input_relpath: str | None = None,
         cancelled: threading.Event | None = None,
+        stage1_per_song_timeout_s: float = STAGE1_PER_SONG_TIMEOUT_S,
+        skip_stage1_if_ready: bool = False,
+        multi_song_override: bool | None = None,
     ) -> list[str]:
         """Upload source videos to Volume v2, spawn durable Modal calls, and save ``modal_call_id``."""
         spawned: list[str] = []
@@ -1406,6 +1735,7 @@ class ModalOrchestrator:
                     "start_sec": effective_start_sec,
                     "cinema_finish_preset": cinema_finish_preset,
                     "cinema_finish_overrides": cinema_finish_overrides,
+                    "cinema_finish_profile_name": cinema_finish_profile_name or cinema_finish_preset,
                     "vae_accel_mode": vae_accel_mode,
                     "vae_decoder_backend": vae_decoder_backend,
                     "vsr_routing_mode": vsr_routing_mode,
@@ -1418,14 +1748,54 @@ class ModalOrchestrator:
                     "start_sec": float(canary_start_sec),
                     "cinema_finish_preset": cinema_finish_preset,
                     "cinema_finish_overrides": cinema_finish_overrides,
+                    "cinema_finish_profile_name": cinema_finish_profile_name or cinema_finish_preset,
                     "vae_accel_mode": vae_accel_mode,
                     "vae_decoder_backend": vae_decoder_backend,
                     "vsr_routing_mode": vsr_routing_mode,
                     "enable_rife": bool(enable_rife),
                 }
-            elif (not canary) and assets:
-                # Deduplicate full-song uploads by stable fingerprint in Modal Volume v2.
+            # Map segment_id -> stage1 job_id (isolated per song for multi-song batches)
+            seg_job_ids: dict[str, str] = {}
+            multi_song = (
+                bool(multi_song_override)
+                if multi_song_override is not None
+                else ((not canary) and bool(assets) and len(assets) > 1)
+            )
+            if multi_song:
+                with self.db.read_conn() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT seg.id AS seg_id, s.asset_id AS asset_id
+                        FROM segments seg JOIN songs s ON s.id = seg.song_id
+                        WHERE seg.batch_id = ?
+                        """,
+                        (batch_id,),
+                    ).fetchall()
+                    for r in rows:
+                        seg_job_ids[str(r["seg_id"])] = f"{batch_id}/{r['asset_id']}"
+
+            pending_indices_by_job: dict[str, list[int]] = {}
+            for seg_id, seg_idx, _w, _h in segments:
+                s_job = seg_job_ids.get(seg_id, batch_id)
+                pending_indices_by_job.setdefault(s_job, []).append(int(seg_idx))
+
+            if (not canary) and assets:
+                # Upload deduplicated origins and dispatch stage1_prepare_chunks IN PARALLEL across all songs.
+                stage1_specs: list[tuple[str, str, int, int, int]] = []
                 for src in assets:
+                    song_job_id = f"{batch_id}/{src['id']}" if multi_song else batch_id
+                    pending_for_song = pending_indices_by_job.get(song_job_id, [])
+                    if skip_stage1_if_ready and not pending_for_song:
+                        continue
+                    if skip_stage1_if_ready and self._stage1_ready_on_volume(
+                        song_job_id, pending_for_song, client=client
+                    ):
+                        self._log_stage1_sync(
+                            f"[STAGE-1] Rescate incremental: manifiesto y {len(pending_for_song)} "
+                            f"segmento(s) MKV ya existen en /work/{song_job_id}; "
+                            "omitiendo subida y Stage 1."
+                        )
+                        continue
                     src_path = self._resolve_asset_local_path(src)
                     if not src_path.is_file():
                         if injected is None:
@@ -1439,6 +1809,10 @@ class ModalOrchestrator:
                     total_frames = max(1, int(src.get("total_frames") or 600))
                     fps_num = int(src.get("fps_num") or 30000)
                     fps_den = int(src.get("fps_den") or 1001)
+                    stage1_specs.append((song_job_id, remote_input, total_frames, fps_num, fps_den))
+
+                if stage1_specs:
+                    self._batch_phases[batch_id] = "STAGE1_PARALELO"
                     if self._prepare_stage1_cb is not None:
                         s1_sig = inspect.signature(self._prepare_stage1_cb)
                         s1_has_var_kw = any(
@@ -1447,23 +1821,53 @@ class ModalOrchestrator:
                         s1_extra: dict[str, Any] = {}
                         if s1_has_var_kw or "vsr_routing_mode" in s1_sig.parameters:
                             s1_extra["vsr_routing_mode"] = vsr_routing_mode
-                        self._prepare_stage1_cb(
-                            batch_id, remote_input, total_frames, fps_num, fps_den, **s1_extra
-                        )
+
+                        def _run_cb(spec: tuple[str, str, int, int, int]) -> Any:
+                            s_job, r_in, t_f, f_n, f_d = spec
+                            return self._prepare_stage1_cb(  # type: ignore[misc]
+                                s_job, r_in, t_f, f_n, f_d, **s1_extra
+                            )
+
+                        if len(stage1_specs) == 1:
+                            _run_cb(stage1_specs[0])
+                        else:
+                            with concurrent.futures.ThreadPoolExecutor(
+                                max_workers=min(4, len(stage1_specs))
+                            ) as pool:
+                                futs = [pool.submit(_run_cb, sp) for sp in stage1_specs]
+                                for fut in futs:
+                                    fut.result(timeout=stage1_per_song_timeout_s)
                     elif injected is None:
                         s1_fn = modal.Function.from_name(
                             self.app_name, "stage1_prepare_chunks", client=client
                         )
-                        s1_fn.remote(
-                            job_id=batch_id,
-                            input_relpath=remote_input,
-                            total_frames=total_frames,
-                            fps_num=fps_num,
-                            fps_den=fps_den,
-                            vsr_routing_mode=vsr_routing_mode,
-                        )
+                        # Spawn all Stage 1 containers in parallel, then wait concurrently with >= 900s/song
+                        spawned_s1 = [
+                            (
+                                s_job,
+                                s1_fn.spawn(
+                                    job_id=s_job,
+                                    input_relpath=r_in,
+                                    total_frames=t_f,
+                                    fps_num=f_n,
+                                    fps_den=f_d,
+                                    vsr_routing_mode=vsr_routing_mode,
+                                ),
+                            )
+                            for s_job, r_in, t_f, f_n, f_d in stage1_specs
+                        ]
+                        with concurrent.futures.ThreadPoolExecutor(
+                            max_workers=min(8, len(spawned_s1))
+                        ) as pool:
+                            s1_futs = [
+                                (s_job, pool.submit(fc.get, timeout=stage1_per_song_timeout_s))
+                                for s_job, fc in spawned_s1
+                            ]
+                            for _s_job, fut in s1_futs:
+                                fut.result()
 
             for seg_id, seg_idx, width, height in segments:
+                seg_job_id = seg_job_ids.get(seg_id, batch_id)
                 # Commit each ID before a subsequent spawn can fail or the queue can freeze.
                 with self.db.write_tx() as conn:
                     if (
@@ -1494,6 +1898,10 @@ class ModalOrchestrator:
                             extra_kw["cinema_finish_preset"] = cinema_finish_preset
                         if has_var_kw or "cinema_finish_overrides" in sig.parameters:
                             extra_kw["cinema_finish_overrides"] = cinema_finish_overrides
+                        if has_var_kw or "cinema_finish_profile_name" in sig.parameters:
+                            extra_kw["cinema_finish_profile_name"] = (
+                                cinema_finish_profile_name or cinema_finish_preset
+                            )
                         if has_var_kw or "vae_accel_mode" in sig.parameters:
                             extra_kw["vae_accel_mode"] = vae_accel_mode
                         if has_var_kw or "vae_decoder_backend" in sig.parameters:
@@ -1502,18 +1910,19 @@ class ModalOrchestrator:
                             extra_kw["vsr_routing_mode"] = vsr_routing_mode
                         if has_var_kw or "enable_rife" in sig.parameters:
                             extra_kw["enable_rife"] = bool(enable_rife)
-                        call_id = self._spawn_segment_cb(batch_id, seg_idx, width, height, **extra_kw)
+                        call_id = self._spawn_segment_cb(seg_job_id, seg_idx, width, height, **extra_kw)
                     else:
                         worker_cls = modal.Cls.from_name(
                             self.app_name, "SeedVR2Worker", client=client
                         )
                         fc = worker_cls().process_segment.spawn(
-                            job_id=batch_id,
+                            job_id=seg_job_id,
                             segment_index=seg_idx,
                             width=width,
                             height=height,
                             cinema_finish_preset=cinema_finish_preset,
                             cinema_finish_overrides=cinema_finish_overrides,
+                            cinema_finish_profile_name=cinema_finish_profile_name or cinema_finish_preset,
                             vae_accel_mode=vae_accel_mode,
                             vae_decoder_backend=vae_decoder_backend,
                             vsr_routing_mode=vsr_routing_mode,
@@ -1666,21 +2075,37 @@ class ModalOrchestrator:
             )
         )
 
+    @staticmethod
+    def _detect_live_phase_from_log_line(line: str) -> str | None:
+        if "[VAEEncode]" in line:
+            return "VAE_ENCODE"
+        if "[DiT]" in line:
+            return "DIT_INFERENCIA"
+        if "[VAEDecode]" in line:
+            return "VAE_DECODE"
+        if any(tok in line for tok in ("[Oklab+NVENC]", "[Carril 3]", "[ADR-09", "[SPAN]", "[RIFE]")):
+            return "CARRIL3_3D_NVENC"
+        return None
+
     async def _forward_remote_logs(self, batch_id: str, call_id: str) -> None:
         """Best-effort remote log forwarder streaming container lines into WS tag ``GPU``."""
+        async def _emit_sanitized_chunk(raw_chunk: str) -> None:
+            for clean in sanitize_remote_log_lines(raw_chunk):
+                if self._looks_like_container_error_line(clean):
+                    self._call_last_error[call_id] = clean
+                detected = self._detect_live_phase_from_log_line(clean)
+                if detected and self._batch_phases.get(batch_id) != detected:
+                    self._batch_phases[batch_id] = detected
+                    with contextlib.suppress(Exception):
+                        await self.ws_hub.emit(
+                            "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
+                        )
+                await self.ws_hub.emit_log("GPU", clean)
+
         try:
             if self._log_stream_cb is not None:
                 async for line in self._log_stream_cb(call_id):
-                    clean = redact_secrets(line.strip())
-                    if not clean:
-                        continue
-                    if self._looks_like_container_error_line(clean):
-                        self._call_last_error[call_id] = clean
-                    for marker in ("[VAEEncode]", "[DiT]", "[VAEDecode]", "[Oklab+NVENC]"):
-                        if marker in clean:
-                            self._batch_phases[batch_id] = "INFERENCIA_VSR"
-                            break
-                    await self.ws_hub.emit_log("GPU", clean)
+                    await _emit_sanitized_chunk(str(line))
                 return
 
             # Best-effort Modal SDK log streaming with silent fallback if unavailable on Starter
@@ -1693,20 +2118,11 @@ class ModalOrchestrator:
                     if not callable(stream_fn):
                         return lines
                     for entry in stream_fn():
-                        text = str(entry).strip()
-                        if text:
-                            lines.append(text)
+                        lines.extend(sanitize_remote_log_lines(str(entry)))
                 return lines
 
             for line in await asyncio.to_thread(_iter_sdk_logs):
-                clean = redact_secrets(line)
-                if self._looks_like_container_error_line(clean):
-                    self._call_last_error[call_id] = clean
-                for marker in ("[VAEEncode]", "[DiT]", "[VAEDecode]", "[Oklab+NVENC]"):
-                    if marker in clean:
-                        self._batch_phases[batch_id] = "INFERENCIA_VSR"
-                        break
-                await self.ws_hub.emit_log("GPU", clean)
+                await _emit_sanitized_chunk(line)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1751,6 +2167,15 @@ class ModalOrchestrator:
                 task = registry.pop(bid, None)
                 if task is not None:
                     tasks.append(task)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop_studio_op_tasks(self) -> None:
+        """Cancel and await background Cockpit op tasks on server shutdown."""
+        tasks = [self._studio_op_tasks.pop(k) for k in list(self._studio_op_tasks.keys())]
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -1846,6 +2271,7 @@ class ModalOrchestrator:
             errors="replace",
             bufsize=1,
             env=proc_env,
+            **hidden_subprocess_kwargs(),
         )
         timed_out = threading.Event()
 
@@ -1881,6 +2307,36 @@ class ModalOrchestrator:
             return 124, output, f"Timeout ({timeout:.0f}s) ejecutando modal deploy."
         return rc, output, ""
 
+    def get_studio_ops_status(self) -> dict[str, dict[str, Any]]:
+        """Return latest status snapshots for Cockpit ops (redeploy, sync_weights, gpu_smoke_test)."""
+        return {k: dict(v) for k, v in self._studio_ops_status.items()}
+
+    async def _publish_op_status(self, op: str, **updates: Any) -> dict[str, Any]:
+        state = self._studio_ops_status.setdefault(op, {"op": op, "status": "idle"})
+        state.update(updates)
+        state["updated_at"] = utc_now_iso()
+        snap = dict(state)
+        tag = "GPU" if op == "gpu_smoke_test" else ("STAGE-1" if op == "sync_weights" else "SYSTEM")
+        await self.ws_hub.emit("studio.op.status", snap, tag=tag)
+        return snap
+
+    def _make_live_ws_line_emitter(self, tag: str, prefix: str) -> Callable[[str], None]:
+        loop = asyncio.get_running_loop()
+
+        def _emit(raw_line: str) -> None:
+            clean = redact_secrets(str(raw_line or "").strip())
+            if not clean:
+                return
+
+            def _schedule() -> None:
+                if not loop.is_closed():
+                    loop.create_task(self.ws_hub.emit_log(tag, f"{prefix} {clean}"))
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_schedule)
+
+        return _emit
+
     async def redeploy_modal_app(
         self,
         *,
@@ -1890,78 +2346,343 @@ class ModalOrchestrator:
         poll_interval_s: float = 1.0,
         on_deploy_line: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
-        """Pause dispatch, drain queues, verify zero containers, then deploy."""
-        with self.db.modal_deployment():
-            drain = await self.stop_and_drain_all_queues(reason, exclude_batch_id=exclude_batch_id)
-            if drain["modal_calls_found"] != drain["modal_calls_canceled"]:
-                raise RuntimeError("No se pudieron cancelar todas las llamadas Modal. Despliegue abortado.")
+        """Pause dispatch, drain queues, verify zero containers, then deploy with live WS streaming."""
+        ws_line_emitter = self._make_live_ws_line_emitter("SYSTEM", "[DEPLOY]")
+        live_line_cb = on_deploy_line or ws_line_emitter
+        use_streaming_popen = on_deploy_line is not None and self._cmd_runner is None
+        job_id = f"dep_{uuid.uuid4().hex[:8]}"
+        await self._publish_op_status(
+            "redeploy",
+            status="running",
+            job_id=job_id,
+            message=f"Redesplegando '{self.app_name}' en Modal...",
+            error=None,
+        )
+        await self.ws_hub.emit_log(
+            "SYSTEM",
+            f"[DEPLOY] Iniciando redespliegue seguro de '{self.app_name}' ({reason}).",
+        )
+        try:
+            with self.db.modal_deployment():
+                drain = await self.stop_and_drain_all_queues(reason, exclude_batch_id=exclude_batch_id)
+                if drain["modal_calls_found"] != drain["modal_calls_canceled"]:
+                    raise RuntimeError("No se pudieron cancelar todas las llamadas Modal. Despliegue abortado.")
 
-            def run_deploy() -> str:
-                env = self.vault.get_modal_subprocess_env()
+                def run_deploy() -> str:
+                    env = self.vault.get_modal_subprocess_env()
 
-                def run_cli(args: list[str], timeout: float) -> tuple[int, str, str]:
-                    return self._run_modal_cli(args, timeout, env)
+                    def run_cli(args: list[str], timeout: float) -> tuple[int, str, str]:
+                        return self._run_modal_cli(args, timeout, env)
 
-                def sanitized(output: str) -> str:
-                    return redact_modal_cli_output(output, env)
+                    def sanitized(output: str) -> str:
+                        return redact_modal_cli_output(output, env)
 
-                try:
-                    attempts = max(1, max_poll_attempts)
-                    for attempt in range(attempts + 1):
-                        rc, stdout, _ = run_cli(["container", "list", "--json"], 15.0)
-                        if rc != 0:
-                            raise RuntimeError(f"No se pudo verificar contenedores Modal (rc={rc}).")
-                        rows = json.loads(stdout)
-                        rows = rows.get("containers") if isinstance(rows, dict) else rows
-                        if isinstance(rows, list) and any(
-                            isinstance(row, dict) and not any(
-                                row.get(key) for key in ("App Name", "app_name", "App", "app")
+                    try:
+                        attempts = max(1, max_poll_attempts)
+                        for attempt in range(attempts + 1):
+                            rc, stdout, _ = run_cli(["container", "list", "--json"], 15.0)
+                            if rc != 0:
+                                raise RuntimeError(f"No se pudo verificar contenedores Modal (rc={rc}).")
+                            rows = json.loads(stdout)
+                            rows = rows.get("containers") if isinstance(rows, dict) else rows
+                            if isinstance(rows, list) and any(
+                                isinstance(row, dict) and not any(
+                                    row.get(key) for key in ("App Name", "app_name", "App", "app")
+                                )
+                                for row in rows
+                            ):
+                                raise RuntimeError("Modal devolvio contenedores sin nombre de aplicacion.")
+                            containers = _parse_modal_containers(stdout, app_name=self.app_name)
+                            if not containers:
+                                break
+                            if attempt == attempts:
+                                raise RuntimeError("Persisten contenedores activos. Despliegue abortado.")
+                            for cid in containers:
+                                live_line_cb(f"Deteniendo contenedor activo {cid}...")
+                                run_cli(["container", "stop", "-y", cid], 15.0)
+                            if poll_interval_s > 0:
+                                time.sleep(poll_interval_s)
+
+                        args = ["deploy", str(self._resolve_modal_app_script())]
+                        if self.app_name != APP_NAME:
+                            args.extend(["--name", self.app_name])
+                        if use_streaming_popen:
+                            rc, stdout, stderr = self._run_modal_cli_streaming(
+                                args, 600.0, env, live_line_cb
                             )
-                            for row in rows
-                        ):
-                            raise RuntimeError("Modal devolvio contenedores sin nombre de aplicacion.")
-                        containers = _parse_modal_containers(stdout, app_name=self.app_name)
-                        if not containers:
-                            break
-                        if attempt == attempts:
-                            raise RuntimeError("Persisten contenedores activos. Despliegue abortado.")
-                        for cid in containers:
-                            run_cli(["container", "stop", "-y", cid], 15.0)
-                        if poll_interval_s > 0:
-                            time.sleep(poll_interval_s)
-
-                    args = ["deploy", str(self._resolve_modal_app_script())]
-                    if self.app_name != APP_NAME:
-                        args.extend(["--name", self.app_name])
-                    if on_deploy_line is not None and self._cmd_runner is None:
-                        rc, stdout, stderr = self._run_modal_cli_streaming(
-                            args, 600.0, env, on_deploy_line
-                        )
-                    else:
-                        rc, stdout, stderr = run_cli(args, 600.0)
-                        if on_deploy_line is not None:
+                        else:
+                            rc, stdout, stderr = run_cli(args, 600.0)
                             for raw_line in (stdout or stderr or "").splitlines():
-                                on_deploy_line(sanitized(raw_line))
-                    if rc != 0:
-                        detail = sanitized((stderr or stdout or "Fallo ejecutando modal deploy.").strip())
-                        raise RuntimeError(f"Redespliegue Modal fallido (rc={rc}): {detail}")
-                    return sanitized(stdout.strip())[-1000:]
-                except Exception as exc:
-                    raise RuntimeError(sanitized(str(exc))) from None
+                                live_line_cb(sanitized(raw_line))
+                        if rc != 0:
+                            detail = sanitized((stderr or stdout or "Fallo ejecutando modal deploy.").strip())
+                            raise RuntimeError(f"Redespliegue Modal fallido (rc={rc}): {detail}")
+                        return sanitized(stdout.strip())[-1000:]
+                    except Exception as exc:
+                        raise RuntimeError(sanitized(str(exc))) from None
 
-            deploy = asyncio.create_task(asyncio.to_thread(run_deploy))
-            try:
-                output = await asyncio.shield(deploy)
-            except asyncio.CancelledError:
-                # Keep the SQLite lease until the subprocess has actually exited.
-                await asyncio.gather(deploy, return_exceptions=True)
-                raise
+                deploy = asyncio.create_task(asyncio.to_thread(run_deploy))
+                try:
+                    output = await asyncio.shield(deploy)
+                except asyncio.CancelledError:
+                    # Keep the SQLite lease until the subprocess has actually exited.
+                    await asyncio.gather(deploy, return_exceptions=True)
+                    raise
+        except Exception as exc:
+            err_msg = redact_secrets(str(exc))
+            await self._publish_op_status(
+                "redeploy",
+                status="error",
+                job_id=job_id,
+                message="Error redesplegando Modal.",
+                error=err_msg,
+            )
+            await self.ws_hub.emit_log("SYSTEM", f"[DEPLOY] Error: {err_msg}", level="ERROR")
+            raise
 
-        await self.ws_hub.emit_log("SYSTEM", f"Aplicacion Modal '{self.app_name}' redesplegada correctamente.")
-        return {
-            "deployed": True, "app_name": self.app_name, "drain": drain,
-            "live_containers_before_deploy": 0, "output": output,
+        result = {
+            "deployed": True,
+            "app_name": self.app_name,
+            "drain": drain,
+            "live_containers_before_deploy": 0,
+            "output": output,
         }
+        await self._publish_op_status(
+            "redeploy",
+            status="ok",
+            job_id=job_id,
+            message=f"Aplicacion Modal '{self.app_name}' redesplegada correctamente.",
+            result=result,
+            error=None,
+        )
+        await self.ws_hub.emit_log("SYSTEM", f"Aplicacion Modal '{self.app_name}' redesplegada correctamente.")
+        return result
+
+    async def start_redeploy_modal_background(
+        self,
+        *,
+        reason: str = "actualizacion/redespliegue",
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Launch ``redeploy_modal_app`` in background so UI never freezes while WS streams lines."""
+        existing = self._studio_op_tasks.get("redeploy")
+        if existing is not None and not existing.done():
+            raise PermissionError("Ya hay un redespliegue Modal en curso.")
+
+        async def _runner() -> None:
+            try:
+                await self.redeploy_modal_app(
+                    reason=reason,
+                    on_deploy_line=self._make_live_ws_line_emitter("SYSTEM", "[DEPLOY]"),
+                )
+            except Exception:
+                # Error status and WS telemetry already published by redeploy_modal_app
+                pass
+            finally:
+                self._studio_op_tasks.pop("redeploy", None)
+
+        task = asyncio.create_task(_runner(), name="studio-op-redeploy")
+        self._studio_op_tasks["redeploy"] = task
+        if wait:
+            await task
+            return dict(self._studio_ops_status["redeploy"])
+        await asyncio.sleep(0)
+        return dict(self._studio_ops_status["redeploy"])
+
+    async def start_sync_weights(self, *, wait: bool = False) -> dict[str, Any]:
+        """Trigger ``stage0_sync_weights`` in background streaming live progress to Telemetry WS."""
+        if self.db.is_kill_switch_frozen():
+            raise PermissionError("Cola local congelada por Kill-Switch activo.")
+        existing = self._studio_op_tasks.get("sync_weights")
+        if existing is not None and not existing.done():
+            raise PermissionError("Ya hay una sincronizacion de pesos en curso.")
+
+        job_id = f"sync_{uuid.uuid4().hex[:8]}"
+        await self._publish_op_status(
+            "sync_weights",
+            status="running",
+            job_id=job_id,
+            message="Sincronizando pesos en Modal (/cache, CPU $0.00)...",
+            result=None,
+            error=None,
+        )
+        await self.ws_hub.emit_log(
+            "STAGE-1",
+            "[STAGE-0] Iniciando sincronizacion de pesos Cloud (SeedVR2, SPAN 2x, 3D, RIFE v4.25 · $0.00)...",
+        )
+        line_cb = self._make_live_ws_line_emitter("STAGE-1", "[STAGE-0]")
+
+        async def _runner() -> None:
+            t0 = time.monotonic()
+            try:
+                if self._sync_weights_cb is not None:
+                    res = await asyncio.to_thread(self._sync_weights_cb, line_cb)
+                else:
+                    def _call_deployed() -> dict[str, Any]:
+                        line_cb(f"Conectando con {self.app_name}::stage0_sync_weights...")
+                        with self.vault.modal_client() as client:
+                            fn = modal.Function.from_name(
+                                self.app_name, "stage0_sync_weights", client=client
+                            )
+                            fc = fn.spawn()
+                            call_id = str(getattr(fc, "object_id", ""))
+                            line_cb(f"Contenedor CPU asignado (call={call_id}). Verificando /cache...")
+                            result = fc.get(timeout=360.0)
+                            if not isinstance(result, dict):
+                                return {"status": "ok", "raw": str(result)}
+                            return result
+
+                    res = await asyncio.to_thread(_call_deployed)
+
+                elapsed_s = round(time.monotonic() - t0, 2)
+                downloaded = list(res.get("downloaded") or [])
+                skipped = list(res.get("skipped") or [])
+                summary = (
+                    f"Pesos sincronizados ({len(downloaded)} descargados, "
+                    f"{len(skipped)} verificados en cache, {elapsed_s:.1f}s)."
+                )
+                await self._publish_op_status(
+                    "sync_weights",
+                    status="ok",
+                    job_id=job_id,
+                    message=summary,
+                    result={**res, "elapsed_s": elapsed_s},
+                    error=None,
+                )
+                await self.ws_hub.emit_log("STAGE-1", f"[STAGE-0] [DONE] {summary}")
+            except Exception as exc:
+                err_msg = redact_secrets(str(exc))
+                if "not found" in err_msg.lower():
+                    err_msg = (
+                        f"Funcion stage0_sync_weights no encontrada en '{self.app_name}'. "
+                        "Ejecuta 'Redesplegar Modal' primero."
+                    )
+                await self._publish_op_status(
+                    "sync_weights",
+                    status="error",
+                    job_id=job_id,
+                    message="Error sincronizando pesos Cloud.",
+                    error=err_msg,
+                )
+                await self.ws_hub.emit_log("STAGE-1", f"[STAGE-0] Error: {err_msg}", level="ERROR")
+            finally:
+                self._studio_op_tasks.pop("sync_weights", None)
+
+        task = asyncio.create_task(_runner(), name=f"studio-op-{job_id}")
+        self._studio_op_tasks["sync_weights"] = task
+        if wait:
+            await task
+        return dict(self._studio_ops_status["sync_weights"])
+
+    async def start_gpu_smoke_test(
+        self,
+        *,
+        frames: int = 8,
+        height: int = 240,
+        width: int = 320,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Trigger ``gpu_preflight_smoke_test`` (~10s / ~$0.01) in background and stream 5-engine results."""
+        if self.db.is_kill_switch_frozen():
+            raise PermissionError("Cola local congelada por Kill-Switch activo.")
+        existing = self._studio_op_tasks.get("gpu_smoke_test")
+        if existing is not None and not existing.done():
+            raise PermissionError("Ya hay un Auto-Diagnostico GPU en curso.")
+
+        job_id = f"smoke_{uuid.uuid4().hex[:8]}"
+        await self._publish_op_status(
+            "gpu_smoke_test",
+            status="running",
+            job_id=job_id,
+            message=f"Ejecutando Test GPU Real ({frames}f {width}x{height} en RTX-PRO-6000, ~$0.01)...",
+            result=None,
+            error=None,
+        )
+        await self.ws_hub.emit_log(
+            "GPU",
+            f"[PREFLIGHT] Lanzando gpu_preflight_smoke_test ({frames}f {width}x{height}) en RTX-PRO-6000 (~$0.01)...",
+        )
+        line_cb = self._make_live_ws_line_emitter("GPU", "[PREFLIGHT]")
+
+        async def _runner() -> None:
+            t0 = time.monotonic()
+            try:
+                if self._gpu_smoke_test_cb is not None:
+                    res = await asyncio.to_thread(self._gpu_smoke_test_cb, line_cb)
+                else:
+                    def _call_deployed() -> dict[str, Any]:
+                        line_cb(f"Conectando con {self.app_name}::gpu_preflight_smoke_test...")
+                        with self.vault.modal_client() as client:
+                            fn = modal.Function.from_name(
+                                self.app_name, "gpu_preflight_smoke_test", client=client
+                            )
+                            fc = fn.spawn(frames=frames, height=height, width=width)
+                            call_id = str(getattr(fc, "object_id", ""))
+                            line_cb(f"GPU RTX-PRO-6000 asignada (call={call_id}). Probando 5 motores...")
+                            result = fc.get(timeout=150.0)
+                            if not isinstance(result, dict):
+                                raise RuntimeError(f"Respuesta inesperada de gpu_preflight_smoke_test: {result!r}")
+                            return result
+
+                    res = await asyncio.to_thread(_call_deployed)
+
+                elapsed_s = round(time.monotonic() - t0, 2)
+                engines = res.get("engines") if isinstance(res.get("engines"), dict) else {}
+                for eng_key, info in engines.items():
+                    if isinstance(info, dict):
+                        st = str(info.get("status") or "UNKNOWN")
+                        ms = info.get("elapsed_ms")
+                        err = info.get("error")
+                        suffix = f" · {err}" if err else ""
+                        await self.ws_hub.emit_log(
+                            "GPU",
+                            f"[PREFLIGHT] {eng_key}: {st} ({ms} ms){suffix}",
+                            level="INFO" if st == "PASS" else "ERROR",
+                        )
+
+                passed = bool(res.get("passed")) or str(res.get("status", "")).upper() == "PASS"
+                pass_cnt = sum(1 for v in engines.values() if isinstance(v, dict) and v.get("status") == "PASS")
+                total_cnt = len(engines)
+                summary = (
+                    f"Test GPU Real {'APROBADO' if passed else 'CON FALLOS'}: "
+                    f"{pass_cnt}/{total_cnt} motores OK ({elapsed_s:.1f}s)."
+                )
+                await self._publish_op_status(
+                    "gpu_smoke_test",
+                    status="ok" if passed else "error",
+                    job_id=job_id,
+                    message=summary,
+                    result={**res, "wall_elapsed_s": elapsed_s},
+                    error=None if passed else summary,
+                )
+                await self.ws_hub.emit_log(
+                    "GPU",
+                    f"[PREFLIGHT] {summary}",
+                    level="INFO" if passed else "ERROR",
+                )
+            except Exception as exc:
+                err_msg = redact_secrets(str(exc))
+                if "not found" in err_msg.lower():
+                    err_msg = (
+                        f"Funcion gpu_preflight_smoke_test no encontrada en '{self.app_name}'. "
+                        "Ejecuta 'Redesplegar Modal' primero."
+                    )
+                await self._publish_op_status(
+                    "gpu_smoke_test",
+                    status="error",
+                    job_id=job_id,
+                    message="Error ejecutando Test GPU Real.",
+                    error=err_msg,
+                )
+                await self.ws_hub.emit_log("GPU", f"[PREFLIGHT] Error: {err_msg}", level="ERROR")
+            finally:
+                self._studio_op_tasks.pop("gpu_smoke_test", None)
+
+        task = asyncio.create_task(_runner(), name=f"studio-op-{job_id}")
+        self._studio_op_tasks["gpu_smoke_test"] = task
+        if wait:
+            await task
+        return dict(self._studio_ops_status["gpu_smoke_test"])
 
     async def cancel_batch(self, batch_id: str) -> dict[str, Any]:
         """Immediately cancel local upload/watcher tasks, terminate live Modal calls, and mark canceled."""
@@ -2079,13 +2800,99 @@ class ModalOrchestrator:
         }
 
     async def _watch_batch_loop(self, batch_id: str) -> None:
-        """Poll active ``modal_call_id``s every 3s, stream telemetry, and finalize DONE/FAILED."""
+        """Poll active ``modal_call_id``s every 3s, stream telemetry, enforce circuit breaker, and finalize DONE/FAILED."""
         log_tasks: dict[str, asyncio.Task[None]] = {}
         started_mono = self._batch_started_mono.setdefault(batch_id, time.monotonic())
         self._batch_phases[batch_id] = "ARRANCANDO_GPU"
         await self.ws_hub.emit_log("GPU", f"[ARRANCANDO_GPU] Iniciando vigilancia de lote '{batch_id}'.")
 
         worker_rate_per_s = self.get_rate_card().worker_usd_per_sec()
+        consecutive_failures = 0
+        total_failures = 0
+        total_successes = 0
+        last_error_reason = ""
+        cb_limit = self._circuit_breaker_max_failures
+
+        async def _abort_batch_and_emit(error_msg: str, *, terminal_call_id: str | None = None) -> None:
+            safe = redact_secrets(error_msg)
+            await self._fail_batch(batch_id, safe, terminal_call_id=terminal_call_id)
+            await self.ws_hub.emit_log("GPU", f"[FAILED] {safe}", level="ERROR")
+            await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="GPU")
+            await self.ws_hub.emit(
+                "gpu.slots",
+                {
+                    "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                    "live_containers": self.active_gpu_count(),
+                },
+                tag="GPU",
+            )
+
+        async def _record_segment_failure_and_check_breaker(
+            *,
+            seg_id: str,
+            seg_index: int,
+            cid: str,
+            preset_id: str,
+            raw_error: str,
+            cancel_failed_call: bool,
+        ) -> bool:
+            """Record a segment failure and abort the batch if circuit breaker trips or no segments remain."""
+            nonlocal consecutive_failures, total_failures, last_error_reason
+            safe_err = redact_secrets(raw_error)
+            consecutive_failures += 1
+            total_failures += 1
+            last_error_reason = safe_err
+
+            with self.db.read_conn() as conn:
+                rem_row = conn.execute(
+                    "SELECT COUNT(*) AS r FROM segments WHERE batch_id = ? AND status IN ('queued', 'running') AND id != ?",
+                    (batch_id, seg_id),
+                ).fetchone()
+                remaining_active = int(rem_row["r"] or 0)
+
+            circuit_breaker_tripped = (
+                consecutive_failures >= cb_limit
+                or (total_failures >= cb_limit and total_successes == 0)
+            )
+            if circuit_breaker_tripped:
+                cb_err = (
+                    f"[CIRCUIT_BREAKER] Lote '{batch_id}' abortado automaticamente tras "
+                    f"{consecutive_failures} fallos consecutivos ({total_failures} fallos, "
+                    f"{total_successes} exitos; {remaining_active} calls pendientes canceladas). "
+                    f"Causa: {safe_err}"
+                )
+                await self.ws_hub.emit_log(
+                    "GPU",
+                    f"[SEGMENT_FAILED] seg_{seg_index:04d} ({cid}) fallo ({consecutive_failures}/{cb_limit}): {safe_err}",
+                    level="ERROR",
+                )
+                await _abort_batch_and_emit(cb_err, terminal_call_id=None)
+                return True
+
+            if preset_id == "canary-129f" or remaining_active == 0:
+                await _abort_batch_and_emit(safe_err, terminal_call_id=None)
+                return True
+
+            now_fail = utc_now_iso()
+            with self.db.write_tx() as conn:
+                conn.execute(
+                    """
+                    UPDATE segments
+                    SET status = 'failed', finished_at = ?, error_message = ?
+                    WHERE id = ? AND status IN ('queued', 'running')
+                    """,
+                    (now_fail, safe_err, seg_id),
+                )
+            if cancel_failed_call and (self._cancel_call_cb is not None or self._call_result_cb is None):
+                await asyncio.to_thread(self._cancel_call_ids_best_effort, [cid])
+
+            await self.ws_hub.emit_log(
+                "GPU",
+                f"[SEGMENT_FAILED] seg_{seg_index:04d} ({cid}) fallo ({consecutive_failures}/{cb_limit}): {safe_err}",
+                level="ERROR",
+            )
+            await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="GPU")
+            return False
 
         try:
             while True:
@@ -2111,6 +2918,36 @@ class ModalOrchestrator:
                     ).fetchall()
 
                 if not active_segs:
+                    if total_failures > 0:
+                        await _abort_batch_and_emit(
+                            last_error_reason
+                            or f"Lote '{batch_id}' finalizado con {total_failures} segmento(s) fallido(s)."
+                        )
+                        break
+                    if preset_id != "canary-129f" and self._should_run_production_stage3():
+                        with self.db.read_conn() as conn:
+                            ready_songs = conn.execute(
+                                """
+                                SELECT s.id
+                                FROM songs s
+                                WHERE s.batch_id = ? AND s.status != 'done'
+                                  AND s.total_segments > 0
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM segments seg
+                                      WHERE seg.song_id = s.id AND seg.status != 'done'
+                                  )
+                                ORDER BY s.created_at ASC
+                                """,
+                                (batch_id,),
+                            ).fetchall()
+                        for rs in ready_songs:
+                            try:
+                                await self._finalize_production_song(batch_id, str(rs["id"]))
+                            except Exception as exc:
+                                await _abort_batch_and_emit(
+                                    f"Error en Stage 3 / Audio ADR-05 / QA para {rs['id']}: {exc}"
+                                )
+                                return
                     break
 
                 # Launch best-effort remote log forwarder per call_id
@@ -2126,6 +2963,7 @@ class ModalOrchestrator:
                 for seg in active_segs:
                     seg_id = str(seg["id"])
                     song_id = str(seg["song_id"])
+                    seg_index = int(seg["segment_index"])
                     cid = str(seg["modal_call_id"])
                     try:
                         result = await asyncio.to_thread(self._poll_call_result_nonblocking, cid)
@@ -2144,46 +2982,38 @@ class ModalOrchestrator:
                                     f"({cid}): {captured_err}"
                                 )
                         if startup_err is not None:
-                            safe_err = redact_secrets(startup_err)
-                            await self._fail_batch(batch_id, safe_err, terminal_call_id=None)
-                            await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
-                            await self.ws_hub.emit(
-                                "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
+                            aborted = await _record_segment_failure_and_check_breaker(
+                                seg_id=seg_id,
+                                seg_index=seg_index,
+                                cid=cid,
+                                preset_id=preset_id,
+                                raw_error=startup_err,
+                                cancel_failed_call=True,
                             )
-                            await self.ws_hub.emit(
-                                "gpu.slots",
-                                {
-                                    "slots": [s.model_dump() for s in self.get_gpu_slots()],
-                                    "live_containers": self.active_gpu_count(),
-                                },
-                                tag="GPU",
-                            )
-                            return
+                            if aborted:
+                                return
+                            continue
                         any_running = True
                         continue
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        safe_err = redact_secrets(f"Fallo remoto en Modal ({cid}): {exc}")
-                        # An SDK/transport error may leave the polled call live on Modal.
-                        # Modal can raise the deserialized initialization exception directly.
-                        # A cancellation request is safe even when the call is already terminal.
-                        await self._fail_batch(batch_id, safe_err)
-                        await self.ws_hub.emit_log("GPU", f"[FAILED] {safe_err}", level="ERROR")
-                        await self.ws_hub.emit(
-                            "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
+                        aborted = await _record_segment_failure_and_check_breaker(
+                            seg_id=seg_id,
+                            seg_index=seg_index,
+                            cid=cid,
+                            preset_id=preset_id,
+                            raw_error=f"Fallo remoto en Modal ({cid}): {exc}",
+                            cancel_failed_call=True,
                         )
-                        await self.ws_hub.emit(
-                            "gpu.slots",
-                            {
-                                "slots": [s.model_dump() for s in self.get_gpu_slots()],
-                                "live_containers": self.active_gpu_count(),
-                            },
-                            tag="GPU",
-                        )
-                        return
+                        if aborted:
+                            return
+                        continue
 
-                    # Call completed successfully
+                    # Call completed successfully -> reset consecutive failure streak
+                    consecutive_failures = 0
+                    total_successes += 1
+
                     if preset_id == "canary-129f":
                         self._batch_phases[batch_id] = "DESCARGANDO_MASTER"
                         await self.ws_hub.emit_log(
@@ -2229,8 +3059,21 @@ class ModalOrchestrator:
                     # Production Stage 2 segment completion
                     now = utc_now_iso()
                     seg_elapsed = self._resolve_segment_elapsed_sec(batch_id, result)
-                    silicon_update = _extract_silicon_telemetry(result)
+                    run_stage3_pipeline = self._should_run_production_stage3()
+                    song_ready_for_stage3 = False
                     with self.db.write_tx() as conn:
+                        batch_dec_row = conn.execute(
+                            "SELECT vae_decoder_backend FROM batches WHERE id = ?",
+                            (batch_id,),
+                        ).fetchone()
+                        batch_req_dec = (
+                            str(batch_dec_row["vae_decoder_backend"])
+                            if batch_dec_row and batch_dec_row["vae_decoder_backend"]
+                            else None
+                        )
+                        silicon_update = _extract_silicon_telemetry(
+                            result, batch_requested_backend=batch_req_dec
+                        )
                         conn.execute(
                             "UPDATE segments SET status = 'done', finished_at = ?, elapsed_s = ? WHERE id = ?",
                             (now, round(seg_elapsed, 3), seg_id),
@@ -2245,7 +3088,13 @@ class ModalOrchestrator:
                         ).fetchone()
                         done_cnt = int(counts["done_cnt"] or 0)
                         total_cnt = int(counts["total"] or 0)
-                        song_st = "done" if (total_cnt > 0 and done_cnt == total_cnt) else "running"
+                        all_song_segs_done = total_cnt > 0 and done_cnt == total_cnt
+                        song_ready_for_stage3 = all_song_segs_done and run_stage3_pipeline
+                        song_st = (
+                            "done"
+                            if (all_song_segs_done and not run_stage3_pipeline)
+                            else "running"
+                        )
                         merged_tel_json: str | None = None
                         if silicon_update:
                             cur_tel_row = conn.execute(
@@ -2275,7 +3124,7 @@ class ModalOrchestrator:
                             (batch_id,),
                         ).fetchone()
                         remaining_segs = int(rem["r"] or 0)
-                        if remaining_segs == 0:
+                        if remaining_segs == 0 and not run_stage3_pipeline:
                             conn.execute(
                                 "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
                                 (now, batch_id),
@@ -2291,9 +3140,22 @@ class ModalOrchestrator:
                         live_containers=remaining_segs,
                         meta={"modal_call_id": cid, "gpu": "RTX-PRO-6000"},
                     )
+                    await self.ws_hub.emit_log(
+                        "GPU",
+                        f"[SEGMENT_DONE] seg_{seg_index:04d} ({cid}) completado en {seg_elapsed:.1f}s "
+                        f"({done_cnt}/{total_cnt}).",
+                    )
                     await self.ws_hub.emit(
                         "batch.progress", self.get_batch_detail(batch_id), tag="GPU"
                     )
+                    if song_ready_for_stage3:
+                        try:
+                            await self._finalize_production_song(batch_id, song_id)
+                        except Exception as exc:
+                            await _abort_batch_and_emit(
+                                f"Error en Stage 3 / Audio ADR-05 / QA para {song_id}: {exc}"
+                            )
+                            return
 
                 if any_running:
                     elapsed_sec = round(time.monotonic() - started_mono, 1)
@@ -2338,6 +3200,492 @@ class ModalOrchestrator:
             if self._batch_watchers.get(batch_id) is asyncio.current_task():
                 self._batch_watchers.pop(batch_id, None)
 
+    def _should_run_production_stage3(self) -> bool:
+        """Return True when production Stage 3 Hot RTX Seal + Audio ADR-05 + QA should auto-run."""
+        return self._seal_song_cb is not None or (
+            self._spawn_segment_cb is None and self._call_result_cb is None
+        )
+
+    def _download_and_merge_vfi_decisions(
+        self,
+        *,
+        song_job_id: str,
+        segment_indices: list[int],
+        dest_path: Path,
+        client: modal.Client | None = None,
+    ) -> Path | None:
+        """Best-effort download and merge of per-segment ``seg_XXXX_vfi_decisions.json`` manifests."""
+        merged_decisions: list[dict[str, Any]] = []
+        counts: dict[str, int] = {"INTERPOLATE": 0, "WHIP_PAN": 0, "FLASH": 0, "CUT": 0}
+        total_src = 0
+        total_out = 0
+        backend = "rife_v4.25"
+        fps_str = "60000/1001"
+        found_any = False
+
+        with tempfile.TemporaryDirectory(prefix="crs_vfi_merge_") as scratch:
+            scratch_dir = Path(scratch)
+            for idx in sorted(segment_indices):
+                rel = f"{song_job_id}/segments/seg_{idx:04d}_vfi_decisions.json"
+                local_seg_json = scratch_dir / f"seg_{idx:04d}_vfi_decisions.json"
+                try:
+                    self.download_remote_file_atomic(rel, local_seg_json, client=client)
+                    data = json.loads(local_seg_json.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                found_any = True
+                backend = str(data.get("rife_backend") or data.get("backend") or backend)
+                fps_str = str(data.get("fps") or fps_str)
+                total_src += int(data.get("source_frames") or 0)
+                total_out += int(data.get("output_frames") or 0)
+                for k, v in (data.get("counts") or {}).items():
+                    counts[str(k)] = counts.get(str(k), 0) + int(v or 0)
+                decs = data.get("decisions")
+                if isinstance(decs, list):
+                    merged_decisions.extend(decs)
+
+        if not found_any:
+            return None
+
+        merged_payload = {
+            "schema_version": "2.0",
+            "fps": fps_str,
+            "model_version": "rife_v4.25",
+            "backend": backend,
+            "rife_backend": backend,
+            "source_frames": total_src,
+            "output_frames": total_out,
+            "counts": counts,
+            "decisions": sorted(merged_decisions, key=lambda d: int(d.get("frame_idx", 0))),
+        }
+        atomic_write_bytes(
+            dest_path,
+            json.dumps(merged_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+        )
+        return dest_path
+
+    async def _finalize_production_song(self, batch_id: str, song_id: str) -> dict[str, Any]:
+        """Execute Stage 3 (Hot RTX Seal + fallback) -> Audio ADR-05 -> QA Forense for a completed song."""
+        with self.db.read_conn() as conn:
+            song_row = conn.execute(
+                """
+                SELECT s.id, s.batch_id, s.asset_id, s.status, s.temporal_policy,
+                       s.enable_rife_vfi, s.telemetry_json, s.total_segments,
+                       b.audio_profile, b.deliverables_json, b.name AS batch_name, b.preset_id,
+                       a.filename, a.file_path, a.staged_local_path, a.source_type,
+                       a.width, a.height, a.fps_num, a.fps_den, a.sar, a.dar,
+                       a.total_frames, a.post_seedvr2_unpad_json
+                FROM songs s
+                JOIN batches b ON b.id = s.batch_id
+                LEFT JOIN media_assets a ON a.id = s.asset_id
+                WHERE s.id = ? AND s.batch_id = ?
+                """,
+                (song_id, batch_id),
+            ).fetchone()
+            if not song_row:
+                raise KeyError(f"Cancion no encontrada para Stage 3: {song_id}")
+            batch_song_cnt_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM songs WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            batch_song_cnt = int(batch_song_cnt_row["c"] or 1) if batch_song_cnt_row else 1
+            seg_rows = conn.execute(
+                "SELECT segment_index FROM segments WHERE song_id = ? ORDER BY segment_index ASC",
+                (song_id,),
+            ).fetchall()
+
+        rec = dict(song_row)
+        seg_indices = [int(r["segment_index"]) for r in seg_rows]
+        if not seg_indices:
+            raise RuntimeError(f"Sin segmentos Stage 2 para sellar en Stage 3 ({song_id}).")
+
+        asset_id = str(rec.get("asset_id") or "")
+        song_job_id = f"{batch_id}/{asset_id}" if (batch_song_cnt > 1 and asset_id) else batch_id
+
+        raw_name = str(rec.get("filename") or song_id)
+        base_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).stem).strip("_") or song_id
+        master_stem = f"{base_stem}_MASTER_10bit"
+        dest_dir = self.output_dir / "masters" / batch_id / song_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        fps_num = int(rec.get("fps_num") or 30000)
+        fps_den = int(rec.get("fps_den") or 1001)
+        enable_rife = int(rec.get("enable_rife_vfi") or 0) == 1
+        eff_fps_num = fps_num * 2 if enable_rife else fps_num
+        raw_sar = str(rec.get("sar") or "").strip()
+        clean_sar = "1:1" if raw_sar in ("", "N/A", "0:1", "0/1") else raw_sar
+        raw_dar = str(rec.get("dar") or "").strip()
+        clean_dar: str | None = None if raw_dar in ("", "N/A", "0:1", "0/1") else raw_dar
+
+        post_unpad: dict[str, int] | None = None
+        if rec.get("post_seedvr2_unpad_json"):
+            with contextlib.suppress(Exception):
+                parsed_unpad = json.loads(str(rec["post_seedvr2_unpad_json"]))
+                if isinstance(parsed_unpad, dict) and any(
+                    int(parsed_unpad.get(k, 0) or 0) > 0 for k in ("left", "right", "top", "bottom")
+                ):
+                    post_unpad = {
+                        k: int(parsed_unpad.get(k, 0) or 0)
+                        for k in ("left", "right", "top", "bottom")
+                    }
+
+        audio_profile: AudioProfile = str(rec.get("audio_profile") or "purista")  # type: ignore[assignment]
+        deliverables = ["mkv_flac", "mp4_aac"]
+        if rec.get("deliverables_json"):
+            with contextlib.suppress(Exception):
+                parsed_deliv = json.loads(str(rec["deliverables_json"]))
+                if isinstance(parsed_deliv, list) and parsed_deliv:
+                    deliverables = [str(x) for x in parsed_deliv]
+
+        concat_lines = [
+            f"file '/work/{song_job_id}/segments/seg_{idx:04d}.mp4'\n"
+            for idx in seg_indices
+        ]
+        concat_relpath = f"{song_job_id}/stage3_concat.txt"
+        audio_relpath = f"{song_job_id}/audio_48k_f32.wav"
+
+        # 1. Stage 3 Dedicated CPU Seal (< $0.01, local /tmp -c copy -> single master_video.mp4)
+        #    Falls back to GPU hot_rtx_seal / stage3_fallback_seal only when post_unpad requires NVENC
+        #    or if stage3_cpu_seal is unavailable.
+        self._batch_phases[batch_id] = "SELLADO_STAGE3"
+        primary_lane_label = "stage3_cpu_seal (CPU -c copy)" if post_unpad is None else "hot_rtx_seal (GPU unpad)"
+        await self.ws_hub.emit_log(
+            "STAGE-3",
+            f"[STAGE-3] Iniciando {primary_lane_label} para '{raw_name}' ({len(seg_indices)} segmentos, "
+            f"fps={eff_fps_num}/{fps_den})...",
+        )
+        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="STAGE-3")
+
+        seal_kwargs: dict[str, Any] = {
+            "job_id": song_job_id,
+            "concat_list_relpath": concat_relpath,
+            "audio_relpath": audio_relpath,
+            "fps_num": eff_fps_num,
+            "fps_den": fps_den,
+            "sar": clean_sar,
+            "dar": clean_dar,
+            "post_seedvr2_unpad": post_unpad,
+        }
+        staged_video_mp4 = dest_dir / f".{master_stem}_stage3_video.mp4"
+        merged_vfi_path: Path | None = None
+
+        def _run_stage3_and_download() -> tuple[dict[str, Any], Path | None]:
+            need_client = self._seal_song_cb is None or self._download_stream_cb is None
+            client_ctx = self.vault.modal_client() if need_client else contextlib.nullcontext()
+            with client_ctx as client:
+                self._upload_bytes_to_volume(
+                    "".join(concat_lines).encode("utf-8"),
+                    concat_relpath,
+                    client=client,
+                )
+                if self._seal_song_cb is not None:
+                    seal_res = self._seal_song_cb(**seal_kwargs)
+                else:
+                    seal_res = None
+                    if post_unpad is None:
+                        try:
+                            cpu_fn = modal.Function.from_name(
+                                self.app_name, "stage3_cpu_seal", client=client
+                            )
+                            seal_res = cpu_fn.remote(**seal_kwargs)
+                        except Exception as cpu_exc:
+                            self._log_stage1_sync(
+                                f"[STAGE-3] stage3_cpu_seal no disponible ({cpu_exc}); "
+                                "cambiando a hot_rtx_seal / fallback...",
+                                level="WARN",
+                            )
+                    if seal_res is None:
+                        try:
+                            worker_cls = modal.Cls.from_name(
+                                self.app_name, "SeedVR2Worker", client=client
+                            )
+                            seal_res = worker_cls().hot_rtx_seal.remote(**seal_kwargs)
+                        except Exception as hot_exc:
+                            self._log_stage1_sync(
+                                f"[STAGE-3] Hot RTX Seal no disponible ({hot_exc}); "
+                                "cambiando a stage3_fallback_seal (L4/A10/T4/L40S)...",
+                                level="WARN",
+                            )
+                            fb_fn = modal.Function.from_name(
+                                self.app_name, "stage3_fallback_seal", client=client
+                            )
+                            seal_res = fb_fn.remote(**seal_kwargs)
+
+                res_dict = seal_res if isinstance(seal_res, dict) else {"result": seal_res}
+                remote_video = str(
+                    res_dict.get("master_video_relpath")
+                    or res_dict.get("master_mp4_relpath")
+                    or f"{song_job_id}/master_video.mp4"
+                )
+                self.download_remote_file_atomic(remote_video, staged_video_mp4, client=client)
+
+                vfi_dest: Path | None = None
+                if enable_rife:
+                    vfi_dest = self._download_and_merge_vfi_decisions(
+                        song_job_id=song_job_id,
+                        segment_indices=seg_indices,
+                        dest_path=dest_dir / f"{master_stem}_vfi_decisions.json",
+                        client=client,
+                    )
+                return res_dict, vfi_dest
+
+        seal_result, merged_vfi_path = await asyncio.to_thread(_run_stage3_and_download)
+        seal_elapsed = float(seal_result.get("elapsed_s") or 1.5)
+        seal_lane = str(seal_result.get("seal_lane") or "stage3_cpu_seal")
+        await self._record_segment_ledger_and_emit(
+            batch_id=batch_id,
+            song_id=song_id,
+            segment_id=f"stage3_{song_id}",
+            stage="stage3_seal",
+            elapsed_sec=seal_elapsed,
+            live_containers=0,
+            meta={"seal_lane": seal_lane},
+            tag="STAGE-3",
+        )
+        await self.ws_hub.emit_log(
+            "STAGE-3",
+            f"[STAGE-3] Sellado completado via {seal_lane} en {seal_elapsed:.1f}s.",
+        )
+
+        # 2. Local Audio Mastering ADR-05 + Dual Deliverables (.mkv FLAC + .mp4 AAC) + GCC-PHAT Sync
+        self._batch_phases[batch_id] = "AUDIO_REMUX_LOCAL"
+        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="STAGE-3")
+
+        source_media_path = self._resolve_song_source_path(asset_id) if asset_id else None
+        final_mkv_path: Path | None = None
+        final_mp4_path: Path | None = None
+        audio_sync_block: dict[str, Any] | None = None
+
+        if source_media_path is not None and source_media_path.is_file():
+            try:
+                audio_bundle = await self.finalize_local_audio_and_remux(
+                    batch_id=batch_id,
+                    song_id=song_id,
+                    source_media_path=source_media_path,
+                    video_master_path=staged_video_mp4,
+                    audio_profile=audio_profile,
+                    deliverables=deliverables,
+                    output_dir=dest_dir,
+                    stem_override=master_stem,
+                )
+                audio_sync_block = audio_bundle.get("audio_sync")
+                if audio_sync_block:
+                    if audio_sync_block.get("mkv_flac_path"):
+                        final_mkv_path = Path(str(audio_sync_block["mkv_flac_path"]))
+                    if audio_sync_block.get("mp4_aac_path"):
+                        final_mp4_path = Path(str(audio_sync_block["mp4_aac_path"]))
+                staged_video_mp4.unlink(missing_ok=True)
+            except NoAudioStreamError:
+                await self.ws_hub.emit_log(
+                    "STAGE-3",
+                    f"[AUDIO-MASTER] '{raw_name}' no tiene pista de audio; conservando video 10-bit sellado.",
+                    level="WARN",
+                )
+        if final_mp4_path is None and final_mkv_path is None:
+            fallback_mp4 = dest_dir / f"{master_stem}.mp4"
+            os.replace(staged_video_mp4, fallback_mp4)
+            final_mp4_path = fallback_mp4
+            now_fb = utc_now_iso()
+            with self.db.write_tx() as conn:
+                conn.execute(
+                    "UPDATE songs SET output_mp4_path = ?, updated_at = ? WHERE id = ?",
+                    (str(final_mp4_path), now_fb, song_id),
+                )
+
+        # 3. Automated Forensic QA Lab (Level 1 Fast Gate)
+        self._batch_phases[batch_id] = "QA_FORENSE"
+        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="QA")
+
+        qa_target = final_mp4_path if (final_mp4_path and final_mp4_path.is_file()) else final_mkv_path
+        qa_report_dict: dict[str, Any] | None = None
+        if qa_target is not None and qa_target.is_file():
+            tgt_w, tgt_h = resolve_vsr_target_resolution(
+                int(rec.get("width") or 720), int(rec.get("height") or 480)
+            )
+            exp_w = tgt_w - int((post_unpad or {}).get("left", 0)) - int((post_unpad or {}).get("right", 0))
+            exp_h = tgt_h - int((post_unpad or {}).get("top", 0)) - int((post_unpad or {}).get("bottom", 0))
+            raw_total = int(rec.get("total_frames") or 0)
+            exp_frames = (raw_total * 2 if enable_rife else raw_total) if raw_total > 0 else None
+            default_report_path = qa_target.with_name(f"{qa_target.stem}_qa_report.json")
+            with self.db.read_conn() as conn:
+                tel_row = conn.execute(
+                    """
+                    SELECT s.telemetry_json, s.actual_usd, s.estimated_usd,
+                           b.actual_usd AS batch_actual_usd, b.name AS batch_name, b.preset_id,
+                           b.cinema_finish_preset, b.cinema_finish_base_preset
+                    FROM songs s
+                    JOIN batches b ON b.id = s.batch_id
+                    WHERE s.id = ?
+                    """,
+                    (song_id,),
+                ).fetchone()
+            song_tel: dict[str, Any] = {}
+            if tel_row and tel_row["telemetry_json"]:
+                with contextlib.suppress(Exception):
+                    loaded = json.loads(str(tel_row["telemetry_json"]))
+                    if isinstance(loaded, dict):
+                        song_tel = loaded
+            if tel_row:
+                song_actual_usd = float(tel_row["actual_usd"] or 0.0)
+                batch_actual_usd = float(tel_row["batch_actual_usd"] or 0.0)
+                effective_actual_usd = (
+                    song_actual_usd
+                    if song_actual_usd > 0.0
+                    else (batch_actual_usd if batch_song_cnt == 1 else song_actual_usd)
+                )
+                song_tel["actual_usd"] = round(effective_actual_usd, 6)
+                song_tel["batch_actual_usd"] = round(batch_actual_usd, 6)
+                song_tel["estimated_usd"] = round(float(tel_row["estimated_usd"] or 0.0), 6)
+                song_tel.setdefault("batch_name", str(tel_row["batch_name"] or ""))
+                song_tel.setdefault("preset_id", str(tel_row["preset_id"] or ""))
+                song_tel.setdefault("filename", raw_name)
+                finish_profile = str(tel_row["cinema_finish_preset"] or "").strip()
+                if finish_profile:
+                    song_tel["cinema_finish_preset"] = finish_profile
+                    song_tel["cinema_finish_profile_name"] = finish_profile
+                finish_base = str(tel_row["cinema_finish_base_preset"] or "").strip()
+                if finish_base:
+                    song_tel["cinema_finish_base_preset"] = finish_base
+            if audio_sync_block is not None:
+                song_tel["audio_sync"] = audio_sync_block
+
+            try:
+                if self._run_qa_cb is not None:
+                    qa_cb_kwargs: dict[str, Any] = {
+                        "song_id": song_id,
+                        "batch_id": batch_id,
+                        "premaster_path": source_media_path,
+                        "expected_width": exp_w,
+                        "expected_height": exp_h,
+                        "expected_frames": exp_frames,
+                        "vfi_decisions_path": merged_vfi_path,
+                        "report_path": default_report_path,
+                    }
+                    qa_sig = inspect.signature(self._run_qa_cb)
+                    if "telemetry" in qa_sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in qa_sig.parameters.values()
+                    ):
+                        qa_cb_kwargs["telemetry"] = song_tel
+                    qa_report_dict = await asyncio.to_thread(
+                        self._run_qa_cb,
+                        qa_target,
+                        **qa_cb_kwargs,
+                    )
+                    if isinstance(qa_report_dict, dict):
+                        qa_tel = qa_report_dict.setdefault("telemetry", {})
+                        if isinstance(qa_tel, dict):
+                            for k, v in song_tel.items():
+                                qa_tel.setdefault(k, v)
+                    report_path_str = str(
+                        (qa_report_dict or {}).get("report_path") or default_report_path
+                    )
+                    verdict = str((qa_report_dict or {}).get("verdict") or "PASS")
+                    exit_code = int((qa_report_dict or {}).get("exit_code") or 0)
+                else:
+                    from core.qa_lab.runner import QALabRunner
+
+                    qa_runner = QALabRunner()
+                    report = await asyncio.to_thread(
+                        qa_runner.run,
+                        qa_target,
+                        song_id=song_id,
+                        batch_id=batch_id,
+                        premaster_path=source_media_path,
+                        expected_width=exp_w,
+                        expected_height=exp_h,
+                        expected_frames=exp_frames,
+                        expected_sar=None if post_unpad else clean_sar,
+                        expected_dar=None if post_unpad else clean_dar,
+                        telemetry=song_tel,
+                        report_path=default_report_path,
+                        also_write_folder_report=True,
+                        vfi_decisions_path=merged_vfi_path,
+                    )
+                    qa_report_dict = report.model_dump()
+                    if audio_sync_block is not None:
+                        qa_report_dict["audio_sync"] = audio_sync_block
+                        atomic_write_bytes(
+                            default_report_path,
+                            json.dumps(qa_report_dict, indent=2, ensure_ascii=False).encode("utf-8"),
+                        )
+                    report_path_str = str(default_report_path)
+                    verdict = report.verdict
+                    exit_code = report.exit_code
+
+                qa_now = utc_now_iso()
+                with self.db.write_tx() as conn:
+                    conn.execute(
+                        "UPDATE songs SET qa_report_path = ?, telemetry_json = ?, updated_at = ? WHERE id = ?",
+                        (report_path_str, json.dumps(song_tel, ensure_ascii=False), qa_now, song_id),
+                    )
+                await self.ws_hub.emit(
+                    "qa.ready",
+                    {
+                        "song_id": song_id,
+                        "batch_id": batch_id,
+                        "verdict": verdict,
+                        "exit_code": exit_code,
+                        "report_path": report_path_str,
+                    },
+                    tag="QA",
+                )
+                await self.ws_hub.emit_log(
+                    "QA",
+                    f"[QA-FORENSE] Auditoria [{verdict}] completada para {qa_target.name}.",
+                )
+            except Exception as qa_exc:
+                await self.ws_hub.emit_log(
+                    "QA",
+                    f"[QA-FORENSE] Advertencia: auditoria automatica omitida ({qa_exc}); masters entregados.",
+                    level="WARN",
+                )
+
+        # 4. Mark song done; if all songs in batch are done, mark batch done (COMPLETADO)
+        done_now = utc_now_iso()
+        batch_completed = False
+        with self.db.write_tx() as conn:
+            conn.execute(
+                "UPDATE songs SET status = 'done', updated_at = ? WHERE id = ?",
+                (done_now, song_id),
+            )
+            rem_songs = conn.execute(
+                "SELECT COUNT(*) AS r FROM songs WHERE batch_id = ? AND status != 'done'",
+                (batch_id,),
+            ).fetchone()
+            if int(rem_songs["r"] or 0) == 0:
+                conn.execute(
+                    "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
+                    (done_now, batch_id),
+                )
+                self._batch_phases[batch_id] = "COMPLETADO"
+                batch_completed = True
+
+        await self.ws_hub.emit_log(
+            "STAGE-3",
+            f"[COMPLETADO] Entregables finales listos para '{raw_name}': "
+            f"MKV={final_mkv_path or 'N/A'}, MP4={final_mp4_path or 'N/A'}.",
+        )
+        await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="STAGE-3")
+        if batch_completed:
+            await self.ws_hub.emit(
+                "gpu.slots",
+                {
+                    "slots": [s.model_dump() for s in self.get_gpu_slots()],
+                    "live_containers": 0,
+                },
+                tag="STAGE-3",
+            )
+        return {
+            "song_id": song_id,
+            "batch_id": batch_id,
+            "output_mkv_path": str(final_mkv_path) if final_mkv_path else None,
+            "output_mp4_path": str(final_mp4_path) if final_mp4_path else None,
+            "audio_sync": audio_sync_block,
+            "qa_report": qa_report_dict,
+        }
+
     def _resolve_segment_elapsed_sec(
         self,
         batch_id: str,
@@ -2359,7 +3707,11 @@ class ModalOrchestrator:
         self, *, batch_id: str, song_id: str, segment_id: str, stage: str,
         elapsed_sec: float, meta: dict[str, Any] | None, conn: sqlite3.Connection | None = None,
     ) -> float:
-        rate_usd_sec = self.get_rate_card().worker_usd_per_sec()
+        rate_card = self.get_rate_card()
+        if stage == "stage3_seal" and (meta or {}).get("seal_lane") == "stage3_cpu_seal":
+            rate_usd_sec = rate_card.cpu_worker_usd_per_sec()
+        else:
+            rate_usd_sec = rate_card.worker_usd_per_sec()
         usd_amount = round(max(0.0, elapsed_sec) * rate_usd_sec, 6)
         self.db.record_cost_entry_once(
             provider="modal",
@@ -2483,6 +3835,28 @@ class ModalOrchestrator:
             return None
         result, remote_relpath, local_dest = fetched
 
+        # Best-effort ADR-05 local audio mastering & GCC-PHAT sync for real canary clips
+        canary_audio_sync: dict[str, Any] | None = None
+        canary_mkv_path: str | None = None
+        final_mp4_path = local_dest
+        source_media_path = self._resolve_song_source_path(str(song.get("asset_id") or ""))
+        if source_media_path is not None and source_media_path.is_file():
+            audio_res = await self._try_apply_canary_audio_master(
+                batch_id=batch_id,
+                song_id=song_id,
+                source_media_path=source_media_path,
+                video_master_path=local_dest,
+                start_sec=float(result.get("start_sec", song.get("canary_start_sec", 0.0)) or 0.0),
+                audio_profile=detail.get("audio_profile", "purista"),
+                deliverables=list(detail.get("deliverables") or ["mkv_flac", "mp4_aac"]),
+            )
+            if audio_res is not None:
+                canary_audio_sync = audio_res["audio_sync"]
+                if canary_audio_sync.get("mkv_flac_path"):
+                    canary_mkv_path = str(canary_audio_sync["mkv_flac_path"])
+                if canary_audio_sync.get("mp4_aac_path"):
+                    final_mp4_path = Path(str(canary_audio_sync["mp4_aac_path"]))
+
         now = utc_now_iso()
         elapsed_sec = self._resolve_segment_elapsed_sec(batch_id, result)
         telemetry_payload = {
@@ -2493,8 +3867,16 @@ class ModalOrchestrator:
             "verified_frames": result.get("verified_frames"),
             "start_sec": result.get("start_sec", song.get("canary_start_sec", 0.0)),
             "preset_mode": "canary_129f",
-            **_extract_silicon_telemetry(result),
+            **_extract_silicon_telemetry(
+                result, batch_requested_backend=detail.get("vae_decoder_backend")
+            ),
         }
+        if canary_audio_sync is not None:
+            telemetry_payload["audio_sync"] = canary_audio_sync
+        finish_profile_canary = str(detail.get("cinema_finish_preset") or "").strip()
+        if finish_profile_canary:
+            telemetry_payload["cinema_finish_preset"] = finish_profile_canary
+            telemetry_payload["cinema_finish_profile_name"] = finish_profile_canary
         charge_meta = {
             "modal_call_id": call_id, "gpu": "RTX-PRO-6000",
             "verified_frames": result.get("verified_frames"),
@@ -2509,6 +3891,7 @@ class ModalOrchestrator:
                 batch_id=batch_id, song_id=song_id, segment_id=seg_id, stage="canary_129f",
                 elapsed_sec=elapsed_sec, meta=charge_meta, conn=conn,
             )
+            telemetry_payload["actual_usd"] = round(float(charge or 0.0), 6)
             conn.execute(
                 "UPDATE segments SET status = 'done', finished_at = ?, elapsed_s = ? WHERE id = ?",
                 (now, round(elapsed_sec, 3), seg_id),
@@ -2516,11 +3899,19 @@ class ModalOrchestrator:
             conn.execute(
                 """
                 UPDATE songs
-                SET status = 'done', completed_segments = 1, output_mp4_path = ?,
+                SET status = 'done', completed_segments = 1,
+                    output_mp4_path = ?,
+                    output_mkv_path = COALESCE(?, output_mkv_path),
                     telemetry_json = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (str(local_dest), json.dumps(telemetry_payload, ensure_ascii=False), now, song_id),
+                (
+                    str(final_mp4_path),
+                    canary_mkv_path,
+                    json.dumps(telemetry_payload, ensure_ascii=False),
+                    now,
+                    song_id,
+                ),
             )
             conn.execute(
                 "UPDATE batches SET status = 'done', updated_at = ? WHERE id = ?",
@@ -2541,7 +3932,7 @@ class ModalOrchestrator:
         await self.ws_hub.emit_log(
             "STAGE-3",
             (
-                f"[COMPLETADO] Canario 129f descargado atomicamente en {local_dest} "
+                f"[COMPLETADO] Canario 129f descargado atomicamente en {final_mp4_path} "
                 f"(verified_frames={result.get('verified_frames')}, "
                 f"peak_host_ram_gib={result.get('peak_host_ram_gib')}, "
                 f"peak_vram_gb={result.get('peak_vram_gb')}, "
@@ -2550,10 +3941,12 @@ class ModalOrchestrator:
         )
         return {
             "batch_id": batch_id,
-            "local_mp4_path": str(local_dest),
+            "local_mp4_path": str(final_mp4_path),
+            "local_mkv_path": canary_mkv_path,
             "remote_output_relpath": remote_relpath,
             "actual_usd": actual_usd,
-            "telemetry": result,
+            "telemetry": telemetry_payload,
+            "audio_sync": canary_audio_sync,
         }
 
     def _cancel_call_ids_best_effort(self, call_ids: list[str]) -> list[str]:
@@ -2682,9 +4075,15 @@ class ModalOrchestrator:
                 and canary_start_row["temporal_policy"] != TemporalPolicy.HERO_5994
             )
 
+            total_songs_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM songs WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            total_songs_in_batch = int(total_songs_row["c"] or 1) if total_songs_row else 1
+
             pending_segs = conn.execute(
                 """
-                SELECT seg.id, seg.segment_index, COALESCE(a.width, 1800) AS width,
+                SELECT seg.id, seg.segment_index, s.asset_id,
+                       COALESCE(a.width, 1800) AS width,
                        COALESCE(a.height, 1200) AS height
                 FROM segments seg
                 JOIN songs s ON s.id = seg.song_id
@@ -2695,8 +4094,34 @@ class ModalOrchestrator:
                 (batch_id,),
             ).fetchall()
 
+            unfinalized_songs = conn.execute(
+                "SELECT id FROM songs WHERE batch_id = ? AND status != 'done'",
+                (batch_id,),
+            ).fetchall()
+
         if not pending_segs:
-            return self.get_batch_detail(batch_id)
+            if not unfinalized_songs or preset_mode == "canary_129f":
+                return self.get_batch_detail(batch_id)
+            now_s3 = utc_now_iso()
+            with self.db.write_tx() as conn:
+                conn.execute(
+                    "UPDATE batches SET status = 'running', kill_switch_frozen = 0, updated_at = ? "
+                    "WHERE id = ? AND status = 'failed'",
+                    (now_s3, batch_id),
+                )
+                conn.execute(
+                    "UPDATE songs SET status = 'running', error_message = NULL, updated_at = ? "
+                    "WHERE batch_id = ? AND status != 'done'",
+                    (now_s3, batch_id),
+                )
+            self._batch_errors.pop(batch_id, None)
+            self._batch_phases[batch_id] = "SELLADO_STAGE3"
+            self._batch_started_mono[batch_id] = time.monotonic()
+            detail = self.get_batch_detail(batch_id)
+            await self.ws_hub.emit("batch.progress", detail, tag="STAGE-3")
+            if self._auto_watch:
+                self.start_batch_watcher(batch_id)
+            return detail
 
         watcher = self._batch_watchers.get(batch_id)
         if watcher is not None and not watcher.done():
@@ -2746,13 +4171,19 @@ class ModalOrchestrator:
         self._batch_started_mono[batch_id] = time.monotonic()
 
         seg_tuples = [
-            (str(r["id"]), int(r["segment_index"]), int(r["width"]), int(r["height"]))
+            (str(r["id"]), int(r["segment_index"]), *resolve_vsr_target_resolution(int(r["width"]), int(r["height"])))
             for r in pending_segs
         ]
-        upload_timeout_s = (
-            self._canary_upload_timeout_s
-            if preset_mode == "canary_129f"
-            else self._full_upload_timeout_s
+        per_song_timeout_s, upload_timeout_s = compute_stage1_dispatch_timeout_s(
+            len(assets),
+            is_canary=(preset_mode == "canary_129f"),
+            canary_timeout_s=self._canary_upload_timeout_s,
+            full_timeout_override_s=self._full_upload_timeout_s,
+        )
+        retry_finish_label = format_cinema_finish_log_label(
+            modal_retry_preset,
+            modal_retry_overrides or None,
+            saved_finish_preset,
         )
         dispatch_task = asyncio.create_task(
             self._dispatch_segments(
@@ -2763,11 +4194,15 @@ class ModalOrchestrator:
                 canary_start_sec=saved_canary_start_sec,
                 cinema_finish_preset=modal_retry_preset,
                 cinema_finish_overrides=modal_retry_overrides or None,
+                cinema_finish_profile_name=saved_finish_preset,
                 vsr_routing_mode=saved_vsr_routing_mode,
                 vae_accel_mode=saved_vae_accel_mode,
                 vae_decoder_backend=saved_vae_decoder_backend,
                 enable_rife=saved_enable_rife,
                 saved_input_relpath=saved_input_relpath,
+                stage1_per_song_timeout_s=per_song_timeout_s,
+                skip_stage1_if_ready=True,
+                multi_song_override=(total_songs_in_batch > 1),
             ),
             name=f"retry-dispatch-{batch_id}",
         )
@@ -2794,7 +4229,7 @@ class ModalOrchestrator:
         self._batch_phases[batch_id] = "DESPACHADO_MODAL"
         await self.ws_hub.emit_log(
             "GPU",
-            f"[DESPACHADO_MODAL] Reintento de lote '{batch_id}' lanzado ({len(spawned_ids)} calls).",
+            f"[DESPACHADO_MODAL] Reintento de lote '{batch_id}' lanzado ({len(spawned_ids)} calls, {retry_finish_label}).",
         )
         detail = self.get_batch_detail(batch_id)
         await self.ws_hub.emit("batch.progress", detail, tag="GPU")
@@ -3102,6 +4537,12 @@ class ModalOrchestrator:
         out["vae_accel_mode"] = normalize_vae_accel_mode(out.get("vae_accel_mode"))
         out["cloud_provider"] = normalize_cloud_provider(out.get("cloud_provider"))
         out["vae_decoder_backend"] = normalize_vae_decoder_backend(out.get("vae_decoder_backend"))
+        for sd in song_list:
+            if isinstance(sd.get("telemetry"), dict) and sd["telemetry"]:
+                sd["telemetry"] = resolve_decoder_backend_telemetry(
+                    sd["telemetry"],
+                    batch_requested_backend=out["vae_decoder_backend"],
+                )
         parsed_overrides: dict[str, Any] = {}
         with contextlib.suppress(Exception):
             loaded = json.loads(str(out.get("cinema_finish_overrides_json") or "{}"))
@@ -3142,6 +4583,142 @@ class ModalOrchestrator:
         out["error_message"] = first_err
         return out
 
+    def _resolve_song_source_path(self, asset_id: str) -> Path | None:
+        if not asset_id:
+            return None
+        with self.db.read_conn() as conn:
+            row = conn.execute(
+                "SELECT file_path, source_type, staged_local_path FROM media_assets WHERE id = ?",
+                (asset_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw = (
+            str(row["staged_local_path"])
+            if str(row["source_type"] or "") == "GDRIVE_RCLONE" and row["staged_local_path"]
+            else str(row["file_path"] or "")
+        )
+        if not raw or raw.startswith("synthetic://"):
+            return None
+        return Path(raw)
+
+    async def _try_apply_canary_audio_master(
+        self,
+        *,
+        batch_id: str,
+        song_id: str,
+        source_media_path: Path,
+        video_master_path: Path,
+        start_sec: float,
+        audio_profile: AudioProfile = "purista",
+        deliverables: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Trim matching audio slice from source and run ADR-05 mastering + GCC-PHAT sync on canary."""
+        def _extract_canary_audio_slice(tmp_dir: Path) -> Path | None:
+            try:
+                probe_audio_stream(source_media_path)
+            except (NoAudioStreamError, RuntimeError, OSError):
+                return None
+
+            # Probe exact duration of the rendered canary video so audio matches frame-accurately
+            dur_proc = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=duration:format=duration",
+                    "-of",
+                    "json",
+                    str(video_master_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if dur_proc.returncode != 0:
+                return None
+            video_dur_s = 129.0 / (30000.0 / 1001.0)
+            with contextlib.suppress(Exception):
+                meta = json.loads(dur_proc.stdout or "{}")
+                streams = meta.get("streams") or []
+                raw_d = (streams[0].get("duration") if streams else None) or (
+                    (meta.get("format") or {}).get("duration")
+                )
+                if raw_d is not None and float(raw_d) > 0.1:
+                    video_dur_s = float(raw_d)
+
+            trimmed_wav = tmp_dir / f"{video_master_path.stem}_src_slice.wav"
+            trim_cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-drc_scale",
+                "0",
+            ]
+            if start_sec > 0.0:
+                trim_cmd.extend(["-ss", f"{start_sec:.6f}"])
+            trim_cmd.extend(
+                [
+                    "-i",
+                    str(source_media_path),
+                    "-t",
+                    f"{video_dur_s:.6f}",
+                    "-vn",
+                    "-acodec",
+                    "pcm_f32le",
+                    "-ar",
+                    "48000",
+                    str(trimmed_wav),
+                ]
+            )
+            proc = subprocess.run(
+                trim_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if proc.returncode != 0 or not trimmed_wav.is_file() or trimmed_wav.stat().st_size == 0:
+                return None
+            return trimmed_wav
+
+        self._batch_phases[batch_id] = "AUDIO_REMUX_LOCAL"
+        with contextlib.suppress(Exception):
+            await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="STAGE-3")
+
+        with tempfile.TemporaryDirectory(prefix="crs-canary-audio-") as tmp_name:
+            trimmed = await asyncio.to_thread(_extract_canary_audio_slice, Path(tmp_name))
+            if trimmed is None:
+                return None
+            try:
+                return await self.finalize_local_audio_and_remux(
+                    batch_id=batch_id,
+                    song_id=song_id,
+                    source_media_path=trimmed,
+                    video_master_path=video_master_path,
+                    audio_profile=audio_profile,
+                    deliverables=deliverables,
+                    output_dir=video_master_path.parent,
+                    stem_override=video_master_path.stem,
+                )
+            except Exception as exc:
+                await self.ws_hub.emit_log(
+                    "STAGE-3",
+                    f"[AUDIO-MASTER] Canario sin audio remux ({exc}); conservando video 10-bit verificado.",
+                    level="WARN",
+                )
+                return None
+
     async def finalize_local_audio_and_remux(
         self,
         *,
@@ -3152,6 +4729,7 @@ class ModalOrchestrator:
         audio_profile: AudioProfile = "purista",
         deliverables: list[str] | None = None,
         output_dir: Path | None = None,
+        stem_override: str | None = None,
     ) -> dict[str, Any]:
         """Run ADR-05 local audio mastering, dual remux (.mkv FLAC + .mp4 AAC), and GCC-PHAT sync."""
         deliv = list(deliverables or ["mkv_flac", "mp4_aac"])
@@ -3161,7 +4739,7 @@ class ModalOrchestrator:
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
         scratch = tempfile.TemporaryDirectory(dir=dest_dir.parent, prefix=".audio-master-")
         scratch_dir = Path(scratch.name)
-        safe_stem = source_media_path.stem
+        safe_stem = stem_override or source_media_path.stem
 
         def _execute() -> dict[str, Any]:
             master_res = run_audio_mastering_pipeline(

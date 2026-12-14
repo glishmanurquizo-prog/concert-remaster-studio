@@ -117,9 +117,33 @@ class PresetCreateRequest(BaseModel):
 
 
 class CustomFinishPresetUpsertRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
+    name: str = Field(default="", max_length=80)
     base_preset: str = DEFAULT_CINEMA_FINISH_PRESET
     overrides: dict[str, Any] = Field(default_factory=dict)
+    # QA Lab keeps update-in-place semantics; the Recipe 'Nuevo perfil' form sends False -> 409 on duplicates.
+    allow_overwrite: bool = True
+
+
+class MasteringConfigValues(BaseModel):
+    preset_id: str = "archival-45m-oklab-10bit"
+    cinema_finish_preset: str = DEFAULT_CINEMA_FINISH_PRESET
+    intelligence_level: Literal["off", "analytic_v1", "neural_3d_v2", "span_ultra"] = "analytic_v1"
+    vsr_routing_mode: Literal["fixed_2_5x", "adaptive_2x_2_5x", "fixed_2_0x"] = "fixed_2_5x"
+    cloud_provider: Literal["modal", "nebius_ondemand", "nebius_spot_capped"] = "modal"
+    vae_decoder_backend: Literal["compiled_graph", "tensorrt_fp16"] = "compiled_graph"
+    audio_profile: Literal["purista", "dsp_clasico", "hibrido_ia"] = "purista"
+    temporal_policy: Literal["29.97p", "23.976p", "59.94p_hero_2x"] = "29.97p"
+    enable_rife_vfi: bool = False
+    vae_accel_mode: Literal["compiled_graph", "compiled", "eager"] = "eager"
+    max_usd_cap: float = Field(default=10.0, gt=0.0)
+    batch_name: str = "Concierto Master 10-bit"
+    dispatch_cloud: bool = False
+
+
+class MasteringConfigUpsertRequest(BaseModel):
+    name: str = Field(default="", max_length=80)
+    config: MasteringConfigValues = Field(default_factory=MasteringConfigValues)
+    allow_overwrite: bool = True
 
 
 class BatchEstimateRequest(BaseModel):
@@ -262,6 +286,7 @@ def create_app(
             if premaster_tasks:
                 await asyncio.gather(*list(premaster_tasks.values()), return_exceptions=True)
             await orchestrator.stop_all_watchers()
+            await orchestrator.stop_studio_op_tasks()
             frame_extractor.close()
             mpv_controller.close()
 
@@ -353,9 +378,15 @@ def create_app(
 
         if sys.platform == "win32":
             if target.is_file():
-                subprocess.Popen(["explorer.exe", f"/select,{target}"])
+                subprocess.Popen(
+                    ["explorer.exe", f"/select,{target}"],
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
             else:
-                subprocess.Popen(["explorer.exe", str(target)])
+                subprocess.Popen(
+                    ["explorer.exe", str(target)],
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
         return {"revealed": True, "path": str(target)}
 
     # ------------------------------------------------------------------
@@ -848,16 +879,40 @@ def create_app(
             "skin_recovery": (0.0, 0.75),
             "depth_sculpt": (0.0, 1.0),
         }
-        overrides = {}
+        if not body.allow_overwrite and db.get_custom_finish_preset(clean_name) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Ya existe un perfil personalizado llamado '{clean_name}'; elige otro nombre.",
+            )
+        valid_levels = ("off", "analytic_v1", "neural_3d_v2", "span_ultra")
+        overrides: dict[str, Any] = {}
         for key, value in body.overrides.items():
+            if value is None:
+                continue
+            if key == "intelligence_level":
+                # Sent by the QA Lab and the Recipe form on every save (ADR-09); a valid string level.
+                if value not in valid_levels:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"intelligence_level debe ser uno de: {', '.join(valid_levels)}.",
+                    )
+                overrides[key] = value
+                continue
             if key not in limits:
                 raise HTTPException(status_code=400, detail=f"Ajuste de perfil no admitido: {key}.")
             low, high = limits[key]
             if type(value) not in (int, float) or not low <= value <= high:
                 raise HTTPException(status_code=400, detail=f"{key} debe estar entre {low} y {high}.")
             overrides[key] = float(value)
+
+        # Duplicating a custom profile: base_preset may be a custom name/id -> flatten to factory base.
+        base_name = body.base_preset
+        parent = db.get_custom_finish_preset(base_name)
+        if parent is not None:
+            overrides = {**dict(parent.get("overrides") or {}), **overrides}
+            base_name = str(parent["base_preset"])
         try:
-            resolved_cfg = resolve_smart_cinema_config(body.base_preset, overrides)
+            resolved_cfg = resolve_smart_cinema_config(base_name, overrides)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -884,6 +939,46 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail="Perfil personalizado no encontrado.")
         return {"deleted": True, "preset_id": preset_id}
+
+    # ------------------------------------------------------------------
+    # Saved Mastering Configurations (RecipePanel full-state profiles)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/mastering-configs")
+    async def get_mastering_configs() -> list[dict[str, Any]]:
+        """List all saved Mastering configurations persisted in SQLite WAL."""
+        return db.list_mastering_configs()
+
+    @app.post("/api/mastering-configs")
+    async def post_mastering_config(body: MasteringConfigUpsertRequest) -> JSONResponse:
+        """Create or update a named Mastering configuration in SQLite WAL."""
+        clean_name = body.name.strip()
+        if not clean_name:
+            raise HTTPException(
+                status_code=400, detail="El nombre de la configuracion no puede estar vacio."
+            )
+        if not body.allow_overwrite and db.get_mastering_config(clean_name) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Ya existe una configuracion guardada llamada '{clean_name}'; elige otro nombre.",
+            )
+        record, created = db.upsert_mastering_config(
+            name=clean_name,
+            config=body.config.model_dump(),
+        )
+        await ws_hub.emit_log(
+            "SYSTEM",
+            f"Configuracion de Masterizacion {'guardada' if created else 'actualizada'}: '{record['name']}'.",
+        )
+        return JSONResponse(status_code=201 if created else 200, content=record)
+
+    @app.delete("/api/mastering-configs/{config_id}")
+    async def delete_mastering_config(config_id: str) -> dict[str, Any]:
+        """Delete a saved Mastering configuration from SQLite WAL."""
+        deleted = db.delete_mastering_config(config_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Configuracion de Masterizacion no encontrada.")
+        return {"deleted": True, "config_id": config_id}
 
     # ------------------------------------------------------------------
     # Batches & FinOps Pre-Calculator / Budget Guard (409 Conflict)
@@ -1089,7 +1184,56 @@ def create_app(
             "batches_count": len(batches),
             "active_batches_count": active_cnt,
             "cloud": cloud,
+            "ops": orchestrator.get_studio_ops_status(),
         }
+
+    @app.get("/api/studio/ops-status")
+    async def get_studio_ops_status() -> dict[str, Any]:
+        """Return latest background status for redeploy, weight sync, and GPU smoke test."""
+        return orchestrator.get_studio_ops_status()
+
+    @app.post("/api/studio/sync-weights")
+    async def post_studio_sync_weights(wait: bool = Query(default=False)) -> dict[str, Any]:
+        """Trigger ``stage0_sync_weights`` in background streaming live progress via WebSocket."""
+        try:
+            return await orchestrator.start_sync_weights(wait=wait)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+
+    @app.post("/api/studio/gpu-smoke-test")
+    async def post_studio_gpu_smoke_test(
+        wait: bool = Query(default=False),
+        frames: int = Query(default=8, ge=4, le=16),
+        height: int = Query(default=240, ge=64, le=512),
+        width: int = Query(default=320, ge=64, le=512),
+    ) -> dict[str, Any]:
+        """Trigger 10s (~$0.01) real-GPU preflight across all 5 Blackwell engines in background."""
+        try:
+            return await orchestrator.start_gpu_smoke_test(
+                frames=frames,
+                height=height,
+                width=width,
+                wait=wait,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+
+    @app.post("/api/studio/redeploy-modal")
+    async def post_studio_redeploy_modal(wait: bool = Query(default=False)) -> dict[str, Any]:
+        """Drain active queues and redeploy Modal app streaming live lines to Telemetry WS."""
+        try:
+            return await orchestrator.start_redeploy_modal_background(
+                reason="actualizacion/redespliegue",
+                wait=wait,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
 
     @app.post("/api/cloud/redeploy")
     async def post_cloud_redeploy() -> dict[str, Any]:
@@ -1138,6 +1282,9 @@ def create_app(
                        s.output_mkv_path, s.output_mp4_path, s.canary_start_sec,
                        s.qa_report_path, s.telemetry_json,
                        b.name AS batch_name, b.preset_id,
+                       b.actual_usd AS batch_actual_usd,
+                       b.cinema_finish_preset, b.cinema_finish_base_preset,
+                       (SELECT COUNT(*) FROM songs s2 WHERE s2.batch_id = s.batch_id) AS batch_song_count,
                        a.filename, a.file_path, a.staged_local_path, a.source_type,
                        a.sar, a.dar, a.total_frames, a.width AS src_width, a.height AS src_height
                 FROM songs s
@@ -1179,11 +1326,30 @@ def create_app(
 
         telemetry: dict[str, Any] = {}
         with contextlib.suppress(Exception):
-            telemetry = json.loads(str(rec.get("telemetry_json") or "{}"))
-        telemetry.setdefault("actual_usd", float(rec.get("actual_usd") or 0.0))
+            loaded_tel = json.loads(str(rec.get("telemetry_json") or "{}"))
+            if isinstance(loaded_tel, dict):
+                telemetry = loaded_tel
+        song_actual_usd = float(rec.get("actual_usd") or 0.0)
+        batch_actual_usd = float(rec.get("batch_actual_usd") or 0.0)
+        batch_song_cnt = int(rec.get("batch_song_count") or 1)
+        effective_actual_usd = (
+            song_actual_usd
+            if song_actual_usd > 0.0
+            else (batch_actual_usd if batch_song_cnt == 1 else song_actual_usd)
+        )
+        if effective_actual_usd > 0.0 or "actual_usd" not in telemetry:
+            telemetry["actual_usd"] = round(effective_actual_usd, 6)
+        telemetry["batch_actual_usd"] = round(batch_actual_usd, 6)
         telemetry.setdefault("estimated_usd", float(rec.get("estimated_usd") or 0.0))
         telemetry.setdefault("batch_name", str(rec.get("batch_name") or ""))
         telemetry.setdefault("preset_id", str(rec.get("preset_id") or ""))
+        finish_profile = str(rec.get("cinema_finish_preset") or "").strip()
+        if finish_profile:
+            telemetry.setdefault("cinema_finish_preset", finish_profile)
+            telemetry.setdefault("cinema_finish_profile_name", finish_profile)
+        finish_base = str(rec.get("cinema_finish_base_preset") or "").strip()
+        if finish_base:
+            telemetry.setdefault("cinema_finish_base_preset", finish_base)
         fallback_name = master_path.name if master_path else (premaster_path.name if premaster_path else song_id)
         telemetry.setdefault("filename", str(rec.get("filename") or fallback_name))
 
@@ -1224,8 +1390,22 @@ def create_app(
         ):
             with contextlib.suppress(Exception):
                 cached_report = json.loads(cached_path.read_text(encoding="utf-8"))
-                if "audio_sync" not in cached_report and isinstance(ctx["telemetry"].get("audio_sync"), dict):
+                if not cached_report.get("audio_sync") and isinstance(ctx["telemetry"].get("audio_sync"), dict):
                     cached_report["audio_sync"] = ctx["telemetry"]["audio_sync"]
+                cached_tel = cached_report.setdefault("telemetry", {})
+                if isinstance(cached_tel, dict):
+                    db_actual_usd = float(ctx["telemetry"].get("actual_usd") or 0.0)
+                    if db_actual_usd > 0.0 and float(cached_tel.get("actual_usd") or 0.0) <= 0.0:
+                        cached_tel["actual_usd"] = round(db_actual_usd, 6)
+                    for meta_key in (
+                        "batch_actual_usd",
+                        "estimated_usd",
+                        "cinema_finish_preset",
+                        "cinema_finish_profile_name",
+                        "cinema_finish_base_preset",
+                    ):
+                        if ctx["telemetry"].get(meta_key) and not cached_tel.get(meta_key):
+                            cached_tel[meta_key] = ctx["telemetry"][meta_key]
                 return cached_report
 
         try:

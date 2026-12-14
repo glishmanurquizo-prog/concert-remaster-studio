@@ -15,6 +15,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 MEDIA_FILETYPES: list[tuple[str, str]] = [
     ("Video de Concierto", "*.vob *.mpg *.mpeg *.m2v *.mp4 *.mkv *.mov *.ts *.avi"),
     ("Todos los archivos", "*.*"),
@@ -89,6 +91,7 @@ async def pick_local_paths(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **hidden_subprocess_kwargs(),
     )
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)

@@ -37,50 +37,18 @@ export function Sidebar({
       )}
 
       <aside
-        className={`glass-nav fixed inset-y-3 left-3 z-50 flex w-[240px] flex-col justify-between rounded-3xl p-4 transition-transform duration-300 lg:sticky lg:top-3 lg:z-20 lg:h-[calc(100vh-24px)] lg:translate-x-0 ${
-          mobileOpen ? "translate-x-0" : "-translate-x-[272px]"
+        className={`studio-sidebar-rail fixed inset-y-0 top-[46px] left-0 z-50 flex w-[228px] shrink-0 flex-col justify-between p-3.5 transition-transform duration-300 lg:static lg:top-auto lg:z-20 lg:h-full lg:translate-x-0 ${
+          mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className="space-y-6">
-          {/* Brand Header + Custom Optical Studio Emblem */}
-          <div className="flex items-center gap-3 px-1 pt-1">
-            <div
-              className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl"
-              style={{
-                boxShadow: "0 0 18px rgba(56, 189, 248, 0.30)",
-              }}
-            >
-              <img
-                src="/studio-logo.svg"
-                alt="Concert Remaster Studio v2.0"
-                className="h-10 w-10 select-none"
-                draggable={false}
-              />
-            </div>
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span
-                  className="font-display truncate text-sm font-bold tracking-tight"
-                  style={{ color: "var(--text-strong)" }}
-                >
-                  Concert Remaster
-                </span>
-                <span className="gemini-gradient-badge">v2.0</span>
-              </div>
-              <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Cabina de Estudio
-              </p>
-            </div>
-          </div>
-
+        <div className="space-y-4">
           {/* Primary Navigation */}
-          <nav className="space-y-1.5" aria-label="Navegacion de estudio">
+          <nav className="space-y-1" aria-label="Navegacion de estudio">
             <div
-              className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-widest"
+              className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-widest"
               style={{ color: "var(--text-muted)" }}
             >
-              Flujo de Trabajo
+              Cabina de Estudio
             </div>
 
             <button

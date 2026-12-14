@@ -118,7 +118,9 @@ class SongEstimateInput(BaseModel):
     enable_rife_vfi: bool = False
     estimated_temp_gib: float = Field(default=4.5, ge=0.0)
     vsr_routing_mode: VsrRoutingPolicy = VsrRoutingPolicy.FIXED_2_5X
-    intelligence_level: IntelligenceLevelPolicy = IntelligenceLevelPolicy.OFF
+    intelligence_level: IntelligenceLevelPolicy = IntelligenceLevelPolicy.ANALYTIC_V1
+    vae_accel_mode: str = "eager"
+    vae_decoder_backend: str = "compiled_graph"
 
 
 class BudgetPolicy(BaseModel):
@@ -141,6 +143,8 @@ class CostEstimate(BaseModel):
     stage1_usd: float
     stage2_gpu_usd: float
     stage2_cpu_ram_usd: float
+    boot_overhead_usd: float = 0.0
+    boot_amortization_savings_usd: float = 0.0
     vfi_usd: float
     seal_usd: float
     estimated_usd: float
@@ -148,7 +152,7 @@ class CostEstimate(BaseModel):
     safety_margin: float
     projected_volume_gib: float
     rate_card_source: RateCardSource
-    intelligence_level: str = "off"
+    intelligence_level: str = "analytic_v1"
     enable_rife_vfi: bool = False
     total_segments: int = 0
     max_parallel_gpus: int = 1
@@ -214,7 +218,7 @@ def estimate_batch_cost(
 
     total_minutes = 0.0
     stage1_usd = 0.0
-    stage2_gpu_usd = boot_overhead_usd
+    stage2_gpu_usd = 0.0
     stage2_cpu_ram_usd = 0.0
     vfi_usd = 0.0
     seal_usd = 0.0
@@ -222,6 +226,7 @@ def estimate_batch_cost(
     total_segments = 0
     gpu_seconds = 0.0
     segment_groups: list[tuple[float, int]] = []
+    per_song_segments: list[int] = []
 
     for song in songs:
         minutes = song.duration_s / 60.0
@@ -232,14 +237,21 @@ def estimate_batch_cost(
         s1_sec = minutes * rc.stage1_cpu_sec_per_video_min
         stage1_usd += s1_sec * stage1_cpu_rate
 
-        # Stage 2 Blackwell VSR scaled by temporal policy & ADR-10 adaptive routing
+        # Stage 2 Blackwell VSR scaled by temporal policy, ADR-10 routing, VAE accel/TRT & ADR-09 level
         # Probed frame counts already reflect the source cadence.
         mult = 1.0 if song.total_frames is not None else _TEMPORAL_FRAME_MULTIPLIER[song.temporal_policy]
         routing_mult = _VSR_ROUTING_GPU_MULTIPLIER[song.vsr_routing_mode]
         # Billable GPU time = sum over ALL segments (parallelism only lowers wall-clock ETA).
         frames = song.total_frames or max(1, round(Fraction(str(song.duration_s)) * Fraction(30000, 1001)))
         segments = math.ceil(Fraction(frames, rc.segment_useful_frames))
-        seg_sec = rc.stage2_gpu_sec_per_segment_600f_2997p * mult * routing_mult
+        per_song_segments.append(segments)
+        base_seg_sec = rc.compute_segment_600f_gpu_sec(
+            routing_multiplier=routing_mult,
+            vae_accel_mode=song.vae_accel_mode,
+            vae_decoder_backend=song.vae_decoder_backend,
+            intelligence_level=song.intelligence_level.value,
+        )
+        seg_sec = base_seg_sec * mult
         s2_sec = segments * seg_sec
         gpu_seconds += s2_sec
         segment_groups.append((seg_sec, segments))
@@ -263,7 +275,34 @@ def estimate_batch_cost(
         eta_wall_s += (new_waves - waves) * seg_sec
         waves = new_waves
 
-    estimated_usd = stage1_usd + stage2_gpu_usd + stage2_cpu_ram_usd + vfi_usd + seal_usd
+    # Boot amortization: queueing 2+ songs in a single batch reuses warm containers instead of
+    # paying container cold-start + batch init overhead once per individual song.
+    worker_rate = gpu_rate + cpu_ram_rate
+    if provider == "modal":
+        batch_boot_containers = min(total_segments, rc.max_parallel_gpus)
+        batch_boot_s = batch_boot_containers * rc.modal_boot_sec_per_container + rc.modal_batch_init_sec
+        standalone_boot_s = sum(
+            min(seg_cnt, rc.max_parallel_gpus) * rc.modal_boot_sec_per_container + rc.modal_batch_init_sec
+            for seg_cnt in per_song_segments
+        )
+        boot_saved_s = max(0.0, standalone_boot_s - batch_boot_s)
+        boot_overhead_usd = batch_boot_s * worker_rate
+        boot_amortization_savings_usd = boot_saved_s * worker_rate
+        eta_wall_s += rc.modal_boot_sec_per_container
+    else:
+        # Nebius VM boot paid once per batch rather than once per song
+        standalone_boot_usd = len(songs) * boot_overhead_usd
+        boot_amortization_savings_usd = max(0.0, standalone_boot_usd - boot_overhead_usd)
+        eta_wall_s += rc.nebius_boot_overhead_sec
+
+    estimated_usd = (
+        stage1_usd
+        + stage2_gpu_usd
+        + stage2_cpu_ram_usd
+        + boot_overhead_usd
+        + vfi_usd
+        + seal_usd
+    )
     buffered_usd = estimated_usd * safety_margin
 
     return CostEstimate(
@@ -276,6 +315,8 @@ def estimate_batch_cost(
         stage1_usd=round(stage1_usd, 6),
         stage2_gpu_usd=round(stage2_gpu_usd, 6),
         stage2_cpu_ram_usd=round(stage2_cpu_ram_usd, 6),
+        boot_overhead_usd=round(boot_overhead_usd, 6),
+        boot_amortization_savings_usd=round(boot_amortization_savings_usd, 6),
         vfi_usd=round(vfi_usd, 6),
         seal_usd=round(seal_usd, 6),
         estimated_usd=round(estimated_usd, 6),

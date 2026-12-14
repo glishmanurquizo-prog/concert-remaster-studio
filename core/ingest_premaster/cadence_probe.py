@@ -35,6 +35,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 CadenceType = Literal[
     "soft_telecine_23976",
     "hard_telecine_23976",
@@ -543,6 +545,7 @@ def _default_exec(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
         errors="replace",
         timeout=timeout_s,
         check=False,
+        **hidden_subprocess_kwargs(),
     )
     return proc.returncode, proc.stdout, proc.stderr
 

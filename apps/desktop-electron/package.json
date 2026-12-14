@@ -1,0 +1,73 @@
+{
+  "name": "concert-remaster-studio-desktop",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Concert Remaster Studio v2.0 — Carcasa Nativa de Escritorio para Windows",
+  "author": "Concert Remaster Studio",
+  "main": "main.cjs",
+  "scripts": {
+    "prepare:runtime": "node scripts/prepare-runtime.cjs",
+    "build:web": "npm --prefix ../web run build",
+    "start": "node scripts/prepare-runtime.cjs && electron .",
+    "dist": "node scripts/prepare-runtime.cjs && electron-builder --win nsis --x64",
+    "build:desktop": "npm run build:web && npm run dist"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.concertremaster.studio",
+    "productName": "Concert Remaster Studio",
+    "copyright": "Concert Remaster Studio",
+    "asar": true,
+    "compression": "normal",
+    "directories": {
+      "buildResources": "build",
+      "output": "../../dist-installer"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "splash.html",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/studio_runtime_path.json",
+        "to": "studio_runtime_path.json"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "ConcertRemasterStudio-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Concert Remaster Studio",
+      "uninstallDisplayName": "Concert Remaster Studio 2.0.0",
+      "deleteAppDataOnUninstall": false,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
+    }
+  }
+}

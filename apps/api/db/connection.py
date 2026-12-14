@@ -127,8 +127,30 @@ class StudioDatabase:
             self._ensure_batch_columns(conn)
             self._ensure_song_columns(conn)
             self._ensure_custom_finish_presets_table(conn)
+            self._ensure_mastering_configs_table(conn)
         finally:
             conn.close()
+
+    def _ensure_mastering_configs_table(self, conn: sqlite3.Connection) -> None:
+        """Idempotently ensure ``mastering_configs`` table exists on pre-existing SQLite DBs."""
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mastering_configs (
+                    config_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     def _ensure_custom_finish_presets_table(self, conn: sqlite3.Connection) -> None:
         """Idempotently ensure ``custom_finish_presets`` table exists on pre-existing SQLite DBs."""
@@ -663,6 +685,119 @@ class StudioDatabase:
             cur = conn.execute(
                 "DELETE FROM custom_finish_presets WHERE preset_id = ?",
                 (preset_id,),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Saved Mastering Configurations (RecipePanel full state persistence)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_mastering_config(row: sqlite3.Row) -> dict[str, Any]:
+        cfg: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            loaded = json.loads(str(row["config_json"] or "{}"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        return {
+            "config_id": str(row["config_id"]),
+            "name": str(row["name"]),
+            "config": cfg,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_mastering_configs(self) -> list[dict[str, Any]]:
+        """Return all saved Mastering configurations ordered by most recently updated."""
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT config_id, name, config_json, created_at, updated_at
+                FROM mastering_configs
+                ORDER BY updated_at DESC, name ASC
+                """
+            ).fetchall()
+        return [self._row_to_mastering_config(r) for r in rows]
+
+    def get_mastering_config(self, name_or_id: str) -> dict[str, Any] | None:
+        """Find a saved Mastering configuration by ``config_id`` or case-insensitive ``name``."""
+        key = (name_or_id or "").strip()
+        if not key:
+            return None
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT config_id, name, config_json, created_at, updated_at
+                FROM mastering_configs
+                WHERE config_id = ? OR casefold(name) = casefold(?)
+                LIMIT 1
+                """,
+                (key, key),
+            ).fetchone()
+        return self._row_to_mastering_config(row) if row else None
+
+    def upsert_mastering_config(
+        self,
+        *,
+        name: str,
+        config: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert or update a named Mastering configuration under ``BEGIN IMMEDIATE``."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("El nombre de la configuracion no puede estar vacio.")
+        now = utc_now_iso()
+        config_json = json.dumps(config or {}, ensure_ascii=False)
+        with self.write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT config_id, created_at FROM mastering_configs
+                WHERE casefold(name) = casefold(?)
+                LIMIT 1
+                """,
+                (clean_name,),
+            ).fetchone()
+            if existing is not None:
+                cid = str(existing["config_id"])
+                created_at = str(existing["created_at"])
+                conn.execute(
+                    """
+                    UPDATE mastering_configs
+                    SET name = ?, config_json = ?, updated_at = ?
+                    WHERE config_id = ?
+                    """,
+                    (clean_name, config_json, now, cid),
+                )
+                created = False
+            else:
+                cid = f"mcfg_{uuid.uuid4().hex[:10]}"
+                created_at = now
+                conn.execute(
+                    """
+                    INSERT INTO mastering_configs
+                        (config_id, name, config_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cid, clean_name, config_json, created_at, now),
+                )
+                created = True
+        return (
+            {
+                "config_id": cid,
+                "name": clean_name,
+                "config": dict(config or {}),
+                "created_at": created_at,
+                "updated_at": now,
+            },
+            created,
+        )
+
+    def delete_mastering_config(self, config_id: str) -> bool:
+        """Delete a saved Mastering configuration by ``config_id``; returns True if deleted."""
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM mastering_configs WHERE config_id = ?",
+                (config_id,),
             )
             return cur.rowcount > 0
 

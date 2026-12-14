@@ -1,4 +1,10 @@
-import type { CloudStatusSnapshot, HealthStatus, KillSwitchReport } from "../types/studio";
+import { useEffect, useRef, useState } from "react";
+import type {
+  CloudStatusSnapshot,
+  HealthStatus,
+  KillSwitchReport,
+  StudioOpsMap,
+} from "../types/studio";
 
 interface TopBarProps {
   health: HealthStatus | null;
@@ -6,10 +12,17 @@ interface TopBarProps {
   wsConnected: boolean;
   killBusy: boolean;
   theme: "dark" | "light";
+  isElectron?: boolean;
   lastKillReport: KillSwitchReport | null;
+  studioOps: StudioOpsMap;
   onToggleTheme: () => void;
   onToggleMobileNav: () => void;
   onOpenVault: () => void;
+  onRefreshStatus: () => Promise<void>;
+  onRedeployModal: () => Promise<void>;
+  onSyncWeights: () => Promise<void>;
+  onRunGpuSmokeTest: () => Promise<void>;
+  onOpenMonitor: () => void;
   onTriggerKillSwitch: () => void;
 }
 
@@ -19,28 +32,67 @@ export function TopBar({
   wsConnected,
   killBusy,
   theme,
+  isElectron = false,
   lastKillReport,
+  studioOps,
   onToggleTheme,
   onToggleMobileNav,
   onOpenVault,
+  onRefreshStatus,
+  onRedeployModal,
+  onSyncWeights,
+  onRunGpuSmokeTest,
+  onOpenMonitor,
   onTriggerKillSwitch,
 }: TopBarProps) {
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const statusMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!statusMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (statusMenuRef.current && !statusMenuRef.current.contains(e.target as Node)) {
+        setStatusMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setStatusMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [statusMenuOpen]);
   const liveContainers = cloud?.live_containers ?? null;
   const maxContainers = cloud?.max_containers ?? 10;
   const spentToday = cloud?.spent_today_usd ?? 0;
   const maxDaily = cloud?.max_daily_usd ?? 25;
   const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
   const apiReady = health?.status === "ok";
+  const anyOpRunning =
+    studioOps.redeploy.status === "running" ||
+    studioOps.sync_weights.status === "running" ||
+    studioOps.gpu_smoke_test.status === "running";
+  const anyOpError =
+    studioOps.redeploy.status === "error" ||
+    studioOps.sync_weights.status === "error" ||
+    studioOps.gpu_smoke_test.status === "error";
 
   return (
-    <header className="glass-nav z-30 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-3xl px-4 py-2.5">
-      {/* Left: Mobile Nav Toggle + Compact Live Telemetry Pills */}
-      <div className="flex flex-wrap items-center gap-2">
+    <header
+      className="studio-titlebar desktop-drag-region z-40 flex min-h-[46px] shrink-0 items-center justify-between gap-2 px-3 py-1.5"
+      style={isElectron ? { paddingRight: "144px" } : undefined}
+    >
+      {/* Left: Brand Identity + Mobile Nav Toggle + Live Telemetry Pills */}
+      <div className="flex min-w-0 items-center gap-2">
         <button
           type="button"
           onClick={onToggleMobileNav}
           aria-label="Abrir menu lateral"
-          className="btn-expressive h-9 w-9 p-0 lg:hidden"
+          className="btn-expressive desktop-no-drag h-8 w-8 p-0 lg:hidden"
         >
           <svg
             viewBox="0 0 24 24"
@@ -54,8 +106,25 @@ export function TopBar({
           </svg>
         </button>
 
+        {/* Integrated Window Title Brand (draggable) */}
+        <div className="flex shrink-0 items-center gap-2 pr-2 lg:w-[214px] lg:border-r" style={{ borderColor: "var(--border-subtle)" }}>
+          <img
+            src="/studio-logo.svg"
+            alt="Concert Remaster Studio v2.0"
+            className="h-6 w-6 shrink-0 select-none"
+            draggable={false}
+          />
+          <span
+            className="font-display hidden truncate text-[13px] font-bold tracking-tight sm:inline"
+            style={{ color: "var(--text-strong)" }}
+          >
+            Concert Remaster
+          </span>
+          <span className="gemini-gradient-badge hidden md:inline-flex">v2.0</span>
+        </div>
+
         {/* Live API WAL + WS Status Pill */}
-        <div className="status-pill text-xs">
+        <div className="status-pill desktop-no-drag h-7 py-0 text-[11px]">
           <span className={apiReady && wsConnected ? "pulse-dot" : "pulse-dot-idle"} />
           <span style={{ color: "var(--text-secondary)" }}>API</span>
           <span
@@ -76,7 +145,7 @@ export function TopBar({
         </div>
 
         {/* GPU Containers Counter */}
-        <div className="status-pill text-xs">
+        <div className="status-pill desktop-no-drag h-7 py-0 text-[11px]">
           <span style={{ color: "var(--text-secondary)" }}>GPUs</span>
           <span
             className="font-mono-tabular font-semibold"
@@ -103,7 +172,7 @@ export function TopBar({
         </div>
 
         {/* Daily Spend */}
-        <div className="status-pill hidden text-xs sm:inline-flex">
+        <div className="status-pill desktop-no-drag hidden h-7 py-0 text-[11px] xl:inline-flex">
           <span style={{ color: "var(--text-secondary)" }}>Gasto</span>
           <span
             className="font-mono-tabular font-semibold"
@@ -111,25 +180,131 @@ export function TopBar({
           >
             ${spentToday.toFixed(4)}
           </span>
-          <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+          <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
             / ${maxDaily.toFixed(2)}
           </span>
         </div>
       </div>
 
-      {/* Right: Theme Toggle, Vault DPAPI, Inverse-Contrast Kill-Switch */}
-      <div className="flex flex-wrap items-center gap-2">
+      {/* Right: Studio Status/Update Menu, Theme Toggle, Vault DPAPI, Kill-Switch */}
+      <div className="desktop-no-drag relative flex shrink-0 items-center gap-1.5">
+        <div className="relative" ref={statusMenuRef}>
+          <button
+            type="button"
+            onClick={() => setStatusMenuOpen((prev) => !prev)}
+            title="Estado del estudio y herramientas Cloud (sin terminal)"
+            aria-label="Estado y actualizacion del estudio"
+            className="btn-expressive h-8 gap-1.5 rounded-lg px-2.5 text-xs"
+          >
+            <span
+              className={
+                anyOpRunning || refreshing
+                  ? "pulse-dot"
+                  : apiReady && !anyOpError
+                  ? "pulse-dot"
+                  : "pulse-dot-idle"
+              }
+            />
+            <span className="hidden 2xl:inline">
+              {anyOpRunning ? "Actualizando" : anyOpError ? "Revisar Estado" : "Estado"}
+            </span>
+            <span className="font-mono-tabular text-[10px] opacity-80">
+              v{health?.version || "2.0"}
+            </span>
+          </button>
+
+          {statusMenuOpen && (
+            <div
+              className="glass-panel desktop-no-drag absolute right-0 mt-2 w-72 rounded-2xl p-3 shadow-xl"
+              style={{ zIndex: 60 }}
+            >
+              <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: "var(--border-subtle)" }}>
+                <span className="font-display text-xs font-semibold" style={{ color: "var(--text-strong)" }}>
+                  Cabina de Control
+                </span>
+                <span className="font-mono-tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  {apiReady ? "Servicio activo" : "Sin conexion"}
+                </span>
+              </div>
+
+              <div className="mt-2 space-y-1.5">
+                <button
+                  type="button"
+                  disabled={refreshing}
+                  onClick={async () => {
+                    setRefreshing(true);
+                    try {
+                      await onRefreshStatus();
+                    } finally {
+                      setRefreshing(false);
+                      setStatusMenuOpen(false);
+                    }
+                  }}
+                  className="btn-expressive h-8 w-full justify-between px-3 text-xs"
+                >
+                  <span>{refreshing ? "Refrescando..." : "Actualizar estado local y Cloud"}</span>
+                  <span className="font-mono-tabular text-[10px] opacity-70">SYNC</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={studioOps.redeploy.status === "running"}
+                  onClick={() => {
+                    setStatusMenuOpen(false);
+                    onOpenMonitor();
+                    void onRedeployModal();
+                  }}
+                  className="btn-expressive h-8 w-full justify-between px-3 text-xs"
+                >
+                  <span>Redesplegar Modal</span>
+                  <span className="font-mono-tabular text-[10px] uppercase opacity-75">
+                    {studioOps.redeploy.status === "idle" ? "LISTO" : studioOps.redeploy.status}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isFrozen || studioOps.sync_weights.status === "running"}
+                  onClick={() => {
+                    setStatusMenuOpen(false);
+                    onOpenMonitor();
+                    void onSyncWeights();
+                  }}
+                  className="btn-expressive h-8 w-full justify-between px-3 text-xs"
+                >
+                  <span>Sincronizar Pesos Cloud</span>
+                  <span className="font-mono-tabular text-[10px] opacity-75">$0.00</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isFrozen || studioOps.gpu_smoke_test.status === "running"}
+                  onClick={() => {
+                    setStatusMenuOpen(false);
+                    onOpenMonitor();
+                    void onRunGpuSmokeTest();
+                  }}
+                  className="btn-gemini-shimmer h-8 w-full justify-between px-3 text-xs"
+                >
+                  <span>Test GPU Real (10s)</span>
+                  <span className="font-mono-tabular text-[10px] opacity-85">~$0.01</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={onToggleTheme}
           title={theme === "dark" ? "Cambiar a Modo Claro Ejecutivo" : "Cambiar a Modo Oscuro"}
           aria-label="Cambiar tema visual"
-          className="btn-expressive h-9 px-3 text-xs"
+          className="btn-expressive h-8 rounded-lg px-2.5 text-xs"
         >
           {theme === "dark" ? (
             <svg
               viewBox="0 0 24 24"
-              className="h-4 w-4"
+              className="h-3.5 w-3.5"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.8"
@@ -142,7 +317,7 @@ export function TopBar({
           ) : (
             <svg
               viewBox="0 0 24 24"
-              className="h-4 w-4"
+              className="h-3.5 w-3.5"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.8"
@@ -152,13 +327,13 @@ export function TopBar({
               <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
             </svg>
           )}
-          <span className="hidden xl:inline">{theme === "dark" ? "Claro" : "Oscuro"}</span>
+          <span className="hidden 2xl:inline">{theme === "dark" ? "Claro" : "Oscuro"}</span>
         </button>
 
         <button
           type="button"
           onClick={onOpenVault}
-          className="btn-expressive h-9 px-3.5 text-xs"
+          className="btn-expressive h-8 rounded-lg px-3 text-xs"
         >
           <svg
             viewBox="0 0 24 24"
@@ -180,7 +355,7 @@ export function TopBar({
           disabled={killBusy}
           onClick={onTriggerKillSwitch}
           title="Parada de emergencia Cloud en 4 etapas (Ctrl+Shift+K)"
-          className="btn-inverse h-9 px-3.5 text-xs"
+          className="btn-inverse h-8 rounded-lg px-3 text-xs"
         >
           <svg
             viewBox="0 0 24 24"
@@ -195,7 +370,7 @@ export function TopBar({
             <rect x="9" y="9" width="6" height="6" fill="currentColor" stroke="none" />
           </svg>
           <span>{killBusy ? "Deteniendo..." : isFrozen ? "Cola Congelada" : "Parada Cloud"}</span>
-          <span className="hidden rounded-md border border-current/25 px-1.5 py-0.5 font-mono-tabular text-[10px] opacity-80 sm:inline">
+          <span className="hidden rounded border border-current/25 px-1.5 py-0.5 font-mono-tabular text-[10px] opacity-80 xl:inline">
             Ctrl+Shift+K
           </span>
         </button>

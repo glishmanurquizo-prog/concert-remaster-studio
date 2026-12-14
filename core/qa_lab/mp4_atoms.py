@@ -23,6 +23,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 QAStatus = Literal["PASS", "WARN", "FAIL"]
 
 
@@ -176,6 +178,7 @@ def _scan_video_packet_integrity(video_path: Path) -> tuple[int, int, int]:
         text=True,
         timeout=30,
         check=False,
+        **hidden_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe packet scan failed for {video_path}: {proc.stderr.strip()}")
@@ -271,6 +274,7 @@ def audit_mp4_atoms(
         text=True,
         timeout=30,
         check=False,
+        **hidden_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe fallo para {path}: {proc.stderr.strip()}")

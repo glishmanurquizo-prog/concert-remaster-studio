@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiFetchBlob, apiFetchBlobWithHeaders, apiRequest } from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
+  type AudioSyncReport,
   type BatchDetail,
   type CinemaFinishApiPreset,
   type CinemaFinishOverrides,
@@ -32,11 +33,7 @@ interface CommittedPair {
   ownedB: boolean;
 }
 
-const TRACK_SOURCE_OPTIONS: { value: TrackSource; label: string; shortLabel: string }[] = [
-  { value: "premaster", label: "Original Premaster", shortLabel: "Premaster" },
-  { value: "master", label: "Master SeedVR2 (Sin acabado extra)", shortLabel: "Master SeedVR2" },
-  { value: "cinema_finish", label: "Acabado Cine ($0.00)", shortLabel: "Acabado Cine ($0.00)" },
-];
+const ARCHIVAL_BYPASS_PRESET_NAME = "Archival Puro (Bypass 100%)";
 
 interface CompletedSongOption {
   song: SongRecord;
@@ -113,6 +110,36 @@ function formatBytes(bytes: number): string {
     u += 1;
   }
   return `${val.toFixed(u >= 2 ? 2 : 0)} ${units[u]}`;
+}
+
+const DEPTH_BACKEND_SHORT_LABELS: Record<string, string> = {
+  video_depth_anything_small_fp16: "Depth-Small FP16",
+  video_depth_anything_small_fp32: "Depth-Small FP32",
+  video_depth_anything_small_onnx: "Depth-Small ONNX",
+  birefnet_lite_matting: "BiRefNet Lite",
+  birefnet_lite_matting_onnx: "BiRefNet ONNX",
+  yunet_mit: "YuNet",
+  bisenet_mit: "BiSeNet",
+  yunet_bisenet_mit: "YuNet+BiSeNet",
+  onnx_depth_v2_small: "Depth-V2 ONNX",
+  onnx_modnet: "MODNet ONNX",
+  modnet: "MODNet",
+  analytic_v1: "Analitico v1",
+};
+
+function formatDepthBackendLabel(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return "N/A";
+  if (DEPTH_BACKEND_SHORT_LABELS[cleaned]) {
+    return DEPTH_BACKEND_SHORT_LABELS[cleaned];
+  }
+  return cleaned
+    .split("+")
+    .map((part) => {
+      const key = part.trim();
+      return DEPTH_BACKEND_SHORT_LABELS[key] ?? key;
+    })
+    .join(" + ");
 }
 
 export function QAViewerPanel({
@@ -712,6 +739,45 @@ export function QAViewerPanel({
     []
   );
 
+  const appliedFinishProfileName = useMemo<string | null>(() => {
+    const candidates = [
+      qaReport?.telemetry?.cinema_finish_profile_name,
+      qaReport?.telemetry?.cinema_finish_preset,
+      activeEntry?.song.telemetry?.cinema_finish_profile_name,
+      activeEntry?.song.telemetry?.cinema_finish_preset,
+      activeEntry?.batch.cinema_finish_preset,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const trimmed = candidate.trim();
+      if (!trimmed) continue;
+      const customMatch = customFinishPresets.find(
+        (p) => p.preset_id === trimmed || p.name === trimmed
+      );
+      const resolved = customMatch ? customMatch.name : trimmed;
+      if (resolved === ARCHIVAL_BYPASS_PRESET_NAME) {
+        return null;
+      }
+      return resolved;
+    }
+    return null;
+  }, [qaReport, activeEntry, customFinishPresets]);
+
+  const masterTrackLabel = appliedFinishProfileName
+    ? `Master 10-bit · ${appliedFinishProfileName}`
+    : "Master SeedVR2 (Sin acabado extra)";
+
+  const trackSourceOptions = useMemo<
+    { value: TrackSource; label: string; shortLabel: string }[]
+  >(
+    () => [
+      { value: "premaster", label: "Original Premaster", shortLabel: "Premaster" },
+      { value: "master", label: masterTrackLabel, shortLabel: masterTrackLabel },
+      { value: "cinema_finish", label: "Acabado Cine ($0.00)", shortLabel: "Acabado Cine ($0.00)" },
+    ],
+    [masterTrackLabel]
+  );
+
   const formatTrackBadge = useCallback(
     (side: "A" | "B", source: TrackSource): string => {
       if (source === "premaster") {
@@ -720,7 +786,7 @@ export function QAViewerPanel({
           : `${side} · Original Premaster (zscale)`;
       }
       if (source === "master") {
-        return `${side} · Master SeedVR2 (Sin acabado extra)`;
+        return `${side} · ${masterTrackLabel}`;
       }
       if (labDebugMask) {
         return `${side} · Mascara Dual C1 ($0.00)`;
@@ -729,7 +795,7 @@ export function QAViewerPanel({
       const profileTag = labDirty ? "Personalizado · Sin guardar" : labSelectedLabel;
       return `${side} · Acabado Cine ($0.00 · ${qualTag}) · ${profileTag}`;
     },
-    [premasterMissing, labDebugMask, labRenderedQuality, labDirty, labSelectedLabel]
+    [premasterMissing, masterTrackLabel, labDebugMask, labRenderedQuality, labDirty, labSelectedLabel]
   );
 
   const renderMainCanvas = useCallback(() => {
@@ -1428,7 +1494,20 @@ export function QAViewerPanel({
   const vStyle = qaReport ? verdictStyle(qaReport.verdict) : null;
   const peakRam = qaReport?.telemetry?.peak_host_ram_gib;
   const peakVram = qaReport?.telemetry?.peak_vram_gb;
-  const actualUsd = qaReport?.telemetry?.actual_usd;
+  const reportActualUsd =
+    typeof qaReport?.telemetry?.actual_usd === "number" ? qaReport.telemetry.actual_usd : null;
+  const songActualUsd =
+    typeof activeEntry?.song.actual_usd === "number" ? activeEntry.song.actual_usd : null;
+  const batchActualUsd =
+    typeof activeEntry?.batch.actual_usd === "number" ? activeEntry.batch.actual_usd : null;
+  const actualUsd =
+    reportActualUsd !== null && reportActualUsd > 0
+      ? reportActualUsd
+      : songActualUsd !== null && songActualUsd > 0
+      ? songActualUsd
+      : batchActualUsd !== null && batchActualUsd > 0
+      ? batchActualUsd
+      : reportActualUsd ?? songActualUsd ?? batchActualUsd;
   const vaeAccelMode = qaReport?.telemetry?.vae_accel_mode;
   const megaCacheHit = qaReport?.telemetry?.mega_cache_hit;
   const nvcodecZeroCopy = qaReport?.telemetry?.nvcodec_zero_copy_active;
@@ -1450,11 +1529,11 @@ export function QAViewerPanel({
     typeof vaeDecodeSec === "number";
 
   return (
-    <div className="section-enter space-y-5">
+    <div className="section-enter space-y-3.5">
       {/* Compact Single-Line QA Cockpit Header */}
-      <div className="glass-panel exec-stagger-1 rounded-3xl">
+      <div className="glass-panel exec-stagger-1 rounded-2xl">
         <div className="top-accent-bar" />
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5">
           <div className="flex items-center gap-2.5">
             <h1
               className="font-display text-lg font-bold tracking-tight"
@@ -1602,10 +1681,10 @@ export function QAViewerPanel({
           </button>
         </div>
       ) : (
-        <div className="grid items-start gap-5 xl:grid-cols-12">
-          {/* Left Column (8/12): Interactive Split-Wipe A/B Canvas + Loupe + Scrubber */}
-          <div className="exec-stagger-2 space-y-4 xl:col-span-8">
-            <div className="glass-panel rounded-3xl p-4">
+        <div className="grid items-start gap-4 xl:grid-cols-12">
+          {/* Left Column (9/12): Maximized Interactive Split-Wipe A/B Canvas + Loupe + Scrubber */}
+          <div className="exec-stagger-2 space-y-3.5 xl:col-span-9">
+            <div className="glass-panel rounded-2xl p-3.5">
               {/* Viewer Toolbar */}
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
                 {/* View Mode Segmented Tabs */}
@@ -1779,7 +1858,7 @@ export function QAViewerPanel({
                       onChange={(e) => setTrackA(e.target.value as TrackSource)}
                       className="studio-input h-8 flex-1 py-1 text-[11px] font-medium"
                     >
-                      {TRACK_SOURCE_OPTIONS.map((opt) => (
+                      {trackSourceOptions.map((opt) => (
                         <option key={opt.value} value={opt.value}>
                           {opt.label}
                         </option>
@@ -1800,7 +1879,7 @@ export function QAViewerPanel({
                       onChange={(e) => setTrackB(e.target.value as TrackSource)}
                       className="studio-input h-8 flex-1 py-1 text-[11px] font-medium"
                     >
-                      {TRACK_SOURCE_OPTIONS.map((opt) => (
+                      {trackSourceOptions.map((opt) => (
                         <option key={opt.value} value={opt.value}>
                           {opt.label}
                         </option>
@@ -1810,9 +1889,9 @@ export function QAViewerPanel({
                 </div>
               </div>
 
-              {/* Interactive Canvas Stage */}
+              {/* Interactive Canvas Stage (Maximized Viewport Fit) */}
               <div
-                className="relative aspect-[3/2] w-full select-none overflow-hidden rounded-2xl"
+                className="relative aspect-[3/2] max-h-[68vh] w-full select-none overflow-hidden rounded-xl"
                 style={{
                   background: "var(--glass-console-bg)",
                   border: "1px solid var(--border-subtle)",
@@ -2351,8 +2430,12 @@ export function QAViewerPanel({
                     </button>
                   ))}
                 </div>
-                <span className="font-mono-tabular text-[10px]" style={{ color: "var(--accent-cyan)" }}>
-                  Motor 3D: {labDepthBackend} · Nivel: {labIntelligenceLevel}
+                <span
+                  className="max-w-full break-all font-mono-tabular text-[10px]"
+                  style={{ color: "var(--accent-cyan)" }}
+                  title={labDepthBackend}
+                >
+                  Motor 3D: {formatDepthBackendLabel(labDepthBackend)} · Nivel: {labIntelligenceLevel}
                 </span>
               </div>
 
@@ -2577,10 +2660,10 @@ export function QAViewerPanel({
             </div>
           </div>
 
-          {/* Right Column (4/12): QA Traffic Light Verdict, Metadata, RAM/VRAM & Clickable Alerts */}
-          <div className="exec-stagger-3 space-y-4 xl:col-span-4">
+          {/* Right Column (3/12): Compact QA Traffic Light Verdict, Metadata, RAM/VRAM & Clickable Alerts */}
+          <div className="exec-stagger-3 space-y-3.5 xl:col-span-3">
             {/* QA Verdict Card */}
-            <div className="glass-panel rounded-3xl p-5">
+            <div className="glass-panel rounded-2xl p-4">
               <div className="flex items-center justify-between gap-2">
                 <h2
                   className="font-display text-sm font-semibold"
@@ -2804,9 +2887,15 @@ export function QAViewerPanel({
                           </div>
                         )}
                         {typeof qaDepthBackend === "string" && (
-                          <div>
+                          <div className="col-span-2 min-w-0">
                             <span style={{ color: "var(--text-muted)" }}>Depth Backend: </span>
-                            <span style={{ color: "var(--text-strong)" }}>{qaDepthBackend}</span>
+                            <span
+                              className="break-all"
+                              style={{ color: "var(--text-strong)" }}
+                              title={qaDepthBackend}
+                            >
+                              {formatDepthBackendLabel(qaDepthBackend)}
+                            </span>
                           </div>
                         )}
                       </div>
@@ -2888,7 +2977,16 @@ export function QAViewerPanel({
                     </div>
                   )}
 
-                  {qaReport.audio_sync && (
+                  {(() => {
+                    const audioSync: AudioSyncReport | null =
+                      qaReport.audio_sync ??
+                      (qaReport.telemetry &&
+                      typeof qaReport.telemetry.audio_sync === "object" &&
+                      qaReport.telemetry.audio_sync !== null
+                        ? (qaReport.telemetry.audio_sync as AudioSyncReport)
+                        : null);
+                    if (!audioSync) return null;
+                    return (
                     <div
                       className="mt-3 rounded-2xl p-3"
                       style={{
@@ -2906,46 +3004,47 @@ export function QAViewerPanel({
                         <span
                           className="font-mono-tabular text-[10px] font-bold"
                           style={{
-                            color: qaReport.audio_sync.passed
+                            color: audioSync.passed
                               ? "var(--accent-cyan)"
                               : "var(--accent-indigo)",
                           }}
                         >
-                          {qaReport.audio_sync.status} · {qaReport.audio_sync.profile_effective}
+                          {audioSync.status} · {audioSync.profile_effective}
                         </span>
                       </div>
                       <div className="grid grid-cols-2 gap-2 font-mono-tabular text-[11px]">
                         <div>
                           <span style={{ color: "var(--text-muted)" }}>LUFS FLAC / AAC: </span>
                           <span style={{ color: "var(--text-strong)" }}>
-                            {qaReport.audio_sync.mkv_flac_path ? qaReport.audio_sync.archival_lufs.toFixed(2) : "—"} /{" "}
-                            {qaReport.audio_sync.mp4_aac_path ? qaReport.audio_sync.lossy_lufs.toFixed(2) : "—"}
+                            {audioSync.mkv_flac_path ? audioSync.archival_lufs.toFixed(2) : "—"} /{" "}
+                            {audioSync.mp4_aac_path ? audioSync.lossy_lufs.toFixed(2) : "—"}
                           </span>
                         </div>
                         <div>
                           <span style={{ color: "var(--text-muted)" }}>True Peak FLAC / AAC: </span>
                           <span style={{ color: "var(--text-strong)" }}>
-                            {qaReport.audio_sync.mkv_flac_path ? qaReport.audio_sync.archival_true_peak_dbtp.toFixed(2) : "—"} /{" "}
-                            {qaReport.audio_sync.mp4_aac_path ? qaReport.audio_sync.lossy_true_peak_dbtp.toFixed(2) : "—"} dBTP
+                            {audioSync.mkv_flac_path ? audioSync.archival_true_peak_dbtp.toFixed(2) : "—"} /{" "}
+                            {audioSync.mp4_aac_path ? audioSync.lossy_true_peak_dbtp.toFixed(2) : "—"} dBTP
                           </span>
                         </div>
                         <div>
                           <span style={{ color: "var(--text-muted)" }}>GCC-PHAT: </span>
                           <span style={{ color: "var(--text-strong)" }}>
-                            {qaReport.audio_sync.offset_ms >= 0 ? "+" : ""}
-                            {qaReport.audio_sync.offset_ms.toFixed(2)} ms
+                            {audioSync.offset_ms >= 0 ? "+" : ""}
+                            {audioSync.offset_ms.toFixed(2)} ms
                           </span>
                         </div>
                         <div>
                           <span style={{ color: "var(--text-muted)" }}>Deriva: </span>
                           <span style={{ color: "var(--text-strong)" }}>
-                            {qaReport.audio_sync.drift_ms >= 0 ? "+" : ""}
-                            {qaReport.audio_sync.drift_ms.toFixed(2)} ms
+                            {audioSync.drift_ms >= 0 ? "+" : ""}
+                            {audioSync.drift_ms.toFixed(2)} ms
                           </span>
                         </div>
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               ) : null}
             </div>

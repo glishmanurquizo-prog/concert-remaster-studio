@@ -62,6 +62,7 @@ class QAReport(BaseModel):
     seams: SeamAuditReport
     visual: VisualMetricsReport
     vfi: VfiAuditReport | None = None
+    audio_sync: dict[str, Any] | None = None
     telemetry: dict[str, Any] = Field(default_factory=dict)
     alerts: list[QAClickableAlert] = Field(default_factory=list)
 
@@ -151,11 +152,15 @@ class QALabRunner:
             total_frames=atoms.nb_read_packets,
             fps=fps,
             boundary_frames=boundary_frames,
+            premaster_path=premaster_path,
+            canary_start_sec=canary_start_sec,
         )
         visual = self.visual_metrics.fast_gate(
             vpath,
             total_frames=atoms.nb_read_packets,
             fps=fps,
+            premaster_path=premaster_path,
+            canary_start_sec=canary_start_sec,
         )
 
         # ADR-02 <-> ADR-06 VFI Triplet Audit when clip is 59.94p (>=50 fps) or vfi_decisions.json exists
@@ -239,6 +244,10 @@ class QALabRunner:
         sev_rank = {"FAIL": 0, "WARN": 1, "PASS": 2}
         alerts.sort(key=lambda a: (sev_rank.get(a.status, 2), a.frame))
 
+        tel_dict = dict(telemetry or {})
+        raw_audio_sync = tel_dict.get("audio_sync")
+        audio_sync_payload = raw_audio_sync if isinstance(raw_audio_sync, dict) else None
+
         report = QAReport(
             generated_at=datetime.now(UTC).isoformat(),
             song_id=song_id,
@@ -254,7 +263,8 @@ class QALabRunner:
             seams=seams,
             visual=visual,
             vfi=vfi_report,
-            telemetry=dict(telemetry or {}),
+            audio_sync=audio_sync_payload,
+            telemetry=tel_dict,
             alerts=alerts,
         )
 

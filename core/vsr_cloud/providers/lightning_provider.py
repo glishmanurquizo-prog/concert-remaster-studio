@@ -166,7 +166,14 @@ class LightningProvider(CloudWorkerProvider):
         try:
             status = _status(job)
             if status in _TERMINAL:
-                return SegmentStatusResult(_TERMINAL[status])
+                code = getattr(job, "exit_code", None)
+                terminal = "preempted" if str(code) == "75" else _TERMINAL[status]
+                metrics = {
+                    key: value
+                    for key in ("cost_usd", "elapsed_s")
+                    if isinstance((value := getattr(job, key, None)), (int, float))
+                }
+                return SegmentStatusResult(terminal, metrics or None)
             stop = False
             return SegmentStatusResult("running" if status == "running" else "pending")
         finally:
@@ -177,6 +184,8 @@ class LightningProvider(CloudWorkerProvider):
         self._job(handle.instance_id).stop()
 
     def _jobs(self) -> list[Any]:
+        if not self.teamspace:
+            raise RuntimeError("Falta LIGHTNING_TEAMSPACE")
         return [
             job
             for job in self.sdk.Teamspace(name=self.teamspace).list_jobs()

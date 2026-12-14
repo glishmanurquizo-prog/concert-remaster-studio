@@ -27,14 +27,24 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable
 from fractions import Fraction
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal
 
 import modal
 from pydantic import BaseModel, Field
 
 from apps.api.config import get_default_app_data_dir
 from apps.api.db.connection import StudioDatabase, utc_now_iso
+from apps.api.services.multicloud_dispatcher import (
+    TAGS,
+    MultiCloudDispatcher,
+    artifact_store,
+    external_providers,
+    fingerprint,
+    storage_env,
+)
 from apps.api.services.recovery import ReconciliationReport, reconcile_batch_state
 from apps.api.services.vault import CredentialVault
 from apps.api.services.ws_hub import StudioWebSocketHub
@@ -74,6 +84,7 @@ from core.vsr_cloud.budget_guard import (
 )
 from core.vsr_cloud.kill_switch import (
     CmdRunner,
+    KillSwitchExecutor,
     KillSwitchReport,
     _default_cmd_runner,
     _parse_modal_containers,
@@ -89,6 +100,8 @@ from core.vsr_cloud.modal_app import (
     format_cinema_finish_log_label,
     plan_stage1_chunks,
 )
+from core.vsr_cloud.providers import ModalProvider
+from core.vsr_cloud.providers.base import SegmentDispatchRequest
 from core.vsr_cloud.providers.nebius_backend import NebiusBackend
 from core.vsr_cloud.rate_card import RateCard, load_rate_card
 from core.vsr_cloud.trt_vae_decoder import (
@@ -535,6 +548,7 @@ class ModalOrchestrator:
         deliverables: list[str] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        routing_mode: Literal["modal_only", "multicloud"] = "modal_only",
         cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> dict[str, Any]:
@@ -686,7 +700,28 @@ class ModalOrchestrator:
             rife_sec = estimate.total_video_minutes * 6.0 / active_gpus if enable_rife_vfi else 0.0
             eta_s = round(estimate.eta_wall_s + rife_sec + 18.0, 1)
 
+        extra = {}
+        if routing_mode == "multicloud":
+            count = est_dict["total_segments"]
+            providers = [ModalProvider(rate_card=rate_card)]
+            if preset_mode != "canary_129f":
+                providers.extend(external_providers(self.db))
+            dispatcher = MultiCloudDispatcher(self.db, providers)
+            adaptive = norm_routing == "adaptive_2x_2_5x"
+            # Project the same weighted mix as the current FinOps model until Stage 1 runs.
+            small = round(count * (1 - routing_factor) / 0.35)
+            seconds = est_dict["gpu_seconds_billable"] / max(1, count) / routing_factor
+            breakdown = dispatcher.estimate(
+                SegmentDispatchRequest("estimate", i, "", "2.0x" if i < small else "2.5x",
+                                       seconds * (0.65 if i < small else 1))
+                for i in range(count)
+            )
+            extra = {"provider_breakdown": breakdown, "projected_mix": adaptive}
+            if "unassigned" in breakdown:
+                allowed, http_status = False, 409
+                reasons.append("Hay segmentos sin proveedor elegible o saldo suficiente.")
         return {
+            **extra,
             "allowed": allowed,
             "http_status": http_status,
             "reasons": reasons,
@@ -748,6 +783,7 @@ class ModalOrchestrator:
         deliverables: list[str] | None = None,
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
+        routing_mode: Literal["modal_only", "multicloud"] = "modal_only",
         cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> tuple[int, dict[str, Any]]:
@@ -791,6 +827,7 @@ class ModalOrchestrator:
             cinema_finish_preset=modal_base_preset,
             cinema_finish_overrides=clean_overrides or None,
             intelligence_level=resolved_intel,
+            routing_mode=routing_mode,
             vsr_routing_mode=norm_routing,
             vae_accel_mode=norm_vae_accel,
             cloud_provider=norm_provider,
@@ -838,9 +875,9 @@ class ModalOrchestrator:
                     estimated_usd, buffered_usd, actual_usd, budget_override_ack,
                     kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset, cinema_finish_overrides_json,
                     audio_profile, deliverables_json, vsr_routing_mode, vae_accel_mode,
-                    cloud_provider, vae_decoder_backend,
+                    cloud_provider, vae_decoder_backend, routing_mode,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -861,6 +898,7 @@ class ModalOrchestrator:
                     norm_vae_accel,
                     norm_provider,
                     norm_decoder_backend,
+                    routing_mode,
                     now,
                     now,
                 ),
@@ -969,6 +1007,7 @@ class ModalOrchestrator:
 
         # Optional durable cloud dispatch via Function.spawn() persisting modal_call_id
         spawned_ids: list[str] = []
+        multicloud = routing_mode == "multicloud" and preset_mode != "canary_129f"
         if dispatch_cloud:
             self._batch_phases[batch_id] = "SUBIENDO_VOLUME"
             self._batch_started_mono[batch_id] = time.monotonic()
@@ -991,11 +1030,23 @@ class ModalOrchestrator:
                 full_timeout_override_s=self._full_upload_timeout_s,
             )
 
+            if multicloud:
+                upload_timeout_s += 3600 * len(created_segments)
             finish_dispatch_label = format_cinema_finish_log_label(
                 modal_base_preset,
                 clean_overrides or None,
                 selected_finish_name,
             )
+
+            async def _report_dispatch(count: int) -> None:
+                phase = "STAGE2_COMPLETADO" if multicloud else "DESPACHADO_MODAL"
+                self._batch_phases[batch_id] = phase
+                await self.ws_hub.emit_log(
+                    "GPU",
+                    f"[{phase}] Lote '{batch_id}' completó {count} segmentos ({finish_dispatch_label})."
+                    if multicloud else
+                    f"[DESPACHADO_MODAL] Lote '{batch_id}' enviado ({count} calls Modal, {finish_dispatch_label}).",
+                )
 
             async def _run_dispatch_coro() -> list[str]:
                 return await self._dispatch_segments(
@@ -1022,11 +1073,7 @@ class ModalOrchestrator:
                         bg_spawned = await asyncio.wait_for(inner, timeout=upload_timeout_s)
                         if len(bg_spawned) != len(created_segments):
                             return
-                        self._batch_phases[batch_id] = "DESPACHADO_MODAL"
-                        await self.ws_hub.emit_log(
-                            "GPU",
-                            f"[DESPACHADO_MODAL] Lote '{batch_id}' enviado ({len(bg_spawned)} calls Modal, {finish_dispatch_label}).",
-                        )
+                        await _report_dispatch(len(bg_spawned))
                         await self.ws_hub.emit("batch.progress", self.get_batch_detail(batch_id), tag="GPU")
                         await self.ws_hub.emit(
                             "gpu.slots",
@@ -1154,17 +1201,14 @@ class ModalOrchestrator:
             if len(spawned_ids) != len(created_segments):
                 return 409, frozen_response
 
-            self._batch_phases[batch_id] = "DESPACHADO_MODAL"
-            await self.ws_hub.emit_log(
-                "GPU",
-                f"[DESPACHADO_MODAL] Lote '{batch_id}' enviado ({len(spawned_ids)} calls Modal, {finish_dispatch_label}).",
-            )
+            await _report_dispatch(len(spawned_ids))
 
         await self.ws_hub.emit_log(
             "STAGE-1",
             (
                 f"Lote '{batch_id}' creado ({len(created_segments)} segmentos, "
-                f"estimado ${est['estimated_usd']:.4f} USD, llamadas Modal={len(spawned_ids)})."
+                f"estimado ${est['estimated_usd']:.4f} USD, "
+                f"{'segmentos multicloud' if multicloud else 'llamadas Modal'}={len(spawned_ids)})."
             ),
         )
         batch_view = self.get_batch_detail(batch_id)
@@ -1590,6 +1634,7 @@ class ModalOrchestrator:
                 worker = asyncio.create_task(
                     asyncio.to_thread(
                         self._spawn_segments_durable,
+                        event_loop=asyncio.get_running_loop(),
                         batch_id=batch_id,
                         preset_mode=preset_mode,
                         segments=segments,
@@ -1657,6 +1702,7 @@ class ModalOrchestrator:
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
         enable_rife: bool = False,
+        event_loop: asyncio.AbstractEventLoop | None = None,
         trimmed_clip: Path | None = None,
         reusable_input_relpath: str | None = None,
         cancelled: threading.Event | None = None,
@@ -1866,6 +1912,19 @@ class ModalOrchestrator:
                             for _s_job, fut in s1_futs:
                                 fut.result()
 
+            if not canary:
+                with self.db.read_conn() as conn:
+                    mode = conn.execute("SELECT routing_mode FROM batches WHERE id=?", (batch_id,)).fetchone()
+                if mode and mode["routing_mode"] == "multicloud":
+                    return self._dispatch_multicloud(
+                        batch_id, segments, seg_job_ids, client, dispatch_allowed, event_loop,
+                        cinema_finish_preset=cinema_finish_preset,
+                        cinema_finish_overrides=cinema_finish_overrides,
+                        cinema_finish_profile_name=cinema_finish_profile_name or cinema_finish_preset,
+                        vsr_routing_mode=vsr_routing_mode, vae_accel_mode=vae_accel_mode,
+                        vae_decoder_backend=vae_decoder_backend, enable_rife=enable_rife,
+                    )
+
             for seg_id, seg_idx, width, height in segments:
                 seg_job_id = seg_job_ids.get(seg_id, batch_id)
                 # Commit each ID before a subsequent spawn can fail or the queue can freeze.
@@ -1950,6 +2009,102 @@ class ModalOrchestrator:
                     )
                     spawned.append(call_id)
         return spawned
+
+    def _dispatch_multicloud(
+        self, batch_id: str, segments: list[tuple[str, int, int, int]],
+        jobs: dict[str, str], client: modal.Client | None,
+        allowed: Callable[[], bool], event_loop: asyncio.AbstractEventLoop | None, **options: Any,
+    ) -> list[str]:
+        env = storage_env(self.vault)
+        store = artifact_store(env)
+        # Bind the existing adapter to this batch's DPAPI-authenticated Modal client.
+        sdk = SimpleNamespace(
+            Cls=SimpleNamespace(from_name=partial(modal.Cls.from_name, client=client)),
+            FunctionCall=SimpleNamespace(from_id=partial(modal.FunctionCall.from_id, client=client)),
+        )
+        executor = KillSwitchExecutor(
+            app_name=self.app_name, modal_cli=self._modal_cli, cmd_runner=self._cmd_runner,
+            modal_env=self.vault.get_modal_subprocess_env(),
+        )
+        providers = [ModalProvider(executor=executor, sdk=sdk), *external_providers(self.db, self.vault, env)]
+        dispatcher = MultiCloudDispatcher(self.db, providers, store)
+        manifests: dict[str, dict[str, Any]] = {}
+        requests = {}
+        rate = self.get_rate_card()
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "stage1_manifest.json"
+            for seg, idx, width, height in segments:
+                job = jobs.get(seg, batch_id)
+                if job not in manifests:
+                    self.download_remote_file_atomic(f"{job}/stage1_manifest.json", path, client=client)
+                    manifests[job] = json.loads(path.read_text(encoding="utf-8"))
+                manifest = manifests[job]
+                chunk = manifest["chunks"][idx]
+                scale = chunk["work_scale"]
+                if scale not in ("2.0x", "2.5x") or chunk["segment_index"] != idx:
+                    raise ValueError("Plan de escala de Stage 1 inválido")
+                config = {k: manifest[k] for k in ("fps", "source_width", "source_height", "sar", "dar")
+                          if k in manifest}
+                config.update(options, chunk=chunk, width=width, height=height)
+                duration = rate.compute_segment_600f_gpu_sec(
+                    routing_multiplier=0.65 if scale == "2.0x" else 1.0,
+                    vae_accel_mode=options["vae_accel_mode"],
+                    vae_decoder_backend=options["vae_decoder_backend"],
+                )
+                requests[seg] = SegmentDispatchRequest(job, idx, f"{job}/segments", scale, duration, config)
+
+        def sync(req: SegmentDispatchRequest, mode: str) -> None:
+            prefix = f"{req.artifact_prefix}/seg_{req.segment_id:04d}"
+            suffixes = [".mp4"]
+            if req.config["enable_rife"]:
+                suffixes.append("_vfi_decisions.json")
+            suffixes.append(".done.json")
+            with tempfile.TemporaryDirectory() as scratch:
+                for suffix in suffixes:
+                    key = prefix + suffix
+                    path = Path(scratch) / Path(key).name
+                    if mode == "modal":
+                        self.download_remote_file_atomic(key, path, client=client)
+                        if suffix == ".done.json":
+                            marker = json.loads(path.read_text(encoding="utf-8"))
+                            marker.update(segment_id=req.segment_id, config_sha256=fingerprint(req))
+                            path.write_text(json.dumps(marker), encoding="utf-8")
+                        store.upload_file(path, key)
+                    else:
+                        store.download_file(key, path)
+                        self._upload_local_video_to_volume(path, key, client=client)
+
+        self._batch_phases[batch_id] = "INFERENCIA_MULTICLOUD"
+        with self.db.write_tx() as conn:
+            conn.execute("UPDATE batches SET status='running' WHERE id=? AND status='queued'", (batch_id,))
+            conn.execute("UPDATE songs SET status='running' WHERE batch_id=? AND status='queued'", (batch_id,))
+        for req in requests.values():
+            if not allowed():
+                raise RuntimeError("Cola detenida")
+            key = f"{req.artifact_prefix}/seg_{req.segment_id:04d}.mkv"
+            if not store.exists(key.removesuffix(".mkv") + ".done.json") and not store.exists(key):
+                with tempfile.TemporaryDirectory() as scratch:
+                    path = Path(scratch) / "input.mkv"
+                    self.download_remote_file_atomic(key, path, client=client)
+                    store.upload_file(path, key)
+
+        def notify(message: str) -> None:
+            if event_loop is None:
+                self._log_stage1_sync(message)
+            else:
+                asyncio.run_coroutine_threadsafe(self.ws_hub.emit_log("GPU", message), event_loop)
+
+        completed = dispatcher.dispatch(requests, allowed=allowed, sync=sync, notify=notify)
+        with self.db.write_tx() as conn:
+            conn.executemany(
+                "UPDATE segments SET status='done', finished_at=? WHERE id=? AND status IN ('running','queued')",
+                [(utc_now_iso(), seg) for seg in completed],
+            )
+            conn.execute(
+                """UPDATE songs SET completed_segments=(SELECT COUNT(*) FROM segments
+                   WHERE song_id=songs.id AND status='done') WHERE batch_id=?""", (batch_id,),
+            )
+        return completed
 
     async def _fail_batch(
         self, batch_id: str, error_message: str, *, terminal_call_id: str | None = None
@@ -4006,7 +4161,7 @@ class ModalOrchestrator:
         with self.db.read_conn() as conn:
             batch_row = conn.execute(
                 """
-                SELECT id, name, preset_id, status, cloud_provider, cinema_finish_preset,
+                SELECT id, name, preset_id, status, cloud_provider, routing_mode, cinema_finish_preset,
                        cinema_finish_base_preset, cinema_finish_overrides_json,
                        vsr_routing_mode, vae_accel_mode, vae_decoder_backend
                 FROM batches WHERE id = ?
@@ -4180,6 +4335,9 @@ class ModalOrchestrator:
             canary_timeout_s=self._canary_upload_timeout_s,
             full_timeout_override_s=self._full_upload_timeout_s,
         )
+        multicloud = batch_row["routing_mode"] == "multicloud" and preset_mode != "canary_129f"
+        if multicloud:
+            upload_timeout_s += 3600 * len(seg_tuples)
         retry_finish_label = format_cinema_finish_log_label(
             modal_retry_preset,
             modal_retry_overrides or None,
@@ -4226,9 +4384,11 @@ class ModalOrchestrator:
         if len(spawned_ids) != len(seg_tuples):
             raise PermissionError("La cola se detuvo antes de completar el reintento.")
 
-        self._batch_phases[batch_id] = "DESPACHADO_MODAL"
+        self._batch_phases[batch_id] = "STAGE2_COMPLETADO" if multicloud else "DESPACHADO_MODAL"
         await self.ws_hub.emit_log(
             "GPU",
+            f"[STAGE2_COMPLETADO] Lote '{batch_id}' reintentado ({len(spawned_ids)} segmentos)."
+            if multicloud else
             f"[DESPACHADO_MODAL] Reintento de lote '{batch_id}' lanzado ({len(spawned_ids)} calls, {retry_finish_label}).",
         )
         detail = self.get_batch_detail(batch_id)
@@ -4237,7 +4397,7 @@ class ModalOrchestrator:
             "gpu.slots",
             {
                 "slots": [s.model_dump() for s in self.get_gpu_slots()],
-                "live_containers": len(spawned_ids),
+                "live_containers": self.active_gpu_count() if multicloud else len(spawned_ids),
             },
             tag="GPU",
         )
@@ -4311,12 +4471,16 @@ class ModalOrchestrator:
             freeze_queue_cb=lambda: active_calls.extend(self.db.set_kill_switch_frozen(True)),
             cancel_call_cb=self._cancel_call_cb or cancel_call,
             cmd_runner=self._cmd_runner,
+            providers=external_providers(self.db, self.vault, shutdown=True),
             nebius_backend=nebius_backend,
             nebius_project_id=nebius_project_id,
             max_poll_attempts=5,
             poll_interval_s=1.0,
         )
 
+        if report.verified_zero:
+            with self.db.write_tx() as conn:
+                conn.execute("UPDATE segments SET provider_run_id=NULL WHERE status='cancelled'")
         await self.ws_hub.emit(
             "killswitch.status",
             report.model_dump(),
@@ -4334,6 +4498,16 @@ class ModalOrchestrator:
         )
         return report
 
+    def external_workers_idle(self) -> bool:
+        try:
+            for provider in external_providers(self.db, self.vault, shutdown=True):
+                verify = getattr(provider, "verify_shutdown", provider.list_active_instances)
+                if verify():
+                    return False
+        except Exception:
+            return False
+        return True
+
     def poll_live_container_count(self) -> int | None:
         """Return the verified count, or None when the CLI cannot establish it."""
         try:
@@ -4346,14 +4520,14 @@ class ModalOrchestrator:
             return None
 
     def active_gpu_count(self) -> int:
-        """Count only segments genuinely dispatched to Modal with a real ``modal_call_id``."""
+        """Count dispatched segments with a live provider handle."""
         if self.db.is_kill_switch_frozen():
             return 0
         with self.db.read_conn() as conn:
             rows = conn.execute(
                 """
                 SELECT batch_id FROM segments
-                WHERE status = 'running' AND modal_call_id IS NOT NULL AND modal_call_id != ''
+                WHERE status = 'running' AND (NULLIF(modal_call_id,'') IS NOT NULL OR provider_run_id IS NOT NULL)
                 """
             ).fetchall()
         return sum(
@@ -4361,14 +4535,14 @@ class ModalOrchestrator:
         )
 
     def get_gpu_slots(self) -> list[GpuSlotSnapshot]:
-        """Build live 9+1 GPU slot grid (only real ``modal_call_id`` counts as active GPU)."""
+        """Build live 9+1 GPU slot grid using persisted provider handles."""
         frozen = self.db.is_kill_switch_frozen()
         with self.db.read_conn() as conn:
             active_segs = conn.execute(
                 """
-                SELECT slot_index, batch_id, song_id, segment_index, modal_call_id, worker_gpu, status
+                SELECT slot_index, batch_id, song_id, segment_index, modal_call_id, worker_gpu, status, provider_id
                 FROM segments
-                WHERE status = 'running' AND modal_call_id IS NOT NULL AND modal_call_id != ''
+                WHERE status = 'running' AND (NULLIF(modal_call_id,'') IS NOT NULL OR provider_run_id IS NOT NULL)
                 ORDER BY segment_index ASC
                 """
             ).fetchall()
@@ -4417,7 +4591,7 @@ class ModalOrchestrator:
             slots.append(
                 GpuSlotSnapshot(
                     slot_index=idx,
-                    role="STAGE-2 VSR",
+                    role=f"[{TAGS[rec['provider_id']]}] STAGE-2 VSR" if rec and rec["provider_id"] in TAGS else "STAGE-2 VSR",
                     gpu=str(rec["worker_gpu"]) if rec else "RTX-PRO-6000",
                     status=slot_status,
                     batch_id=bid,

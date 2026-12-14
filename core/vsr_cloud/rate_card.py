@@ -48,6 +48,17 @@ class RateCard(BaseModel):
 
     source: RateCardSource = RateCardSource.LOCAL_VERIFIED
     effective_date: str = "2026-12-08"
+    # Cerebrium interruptible, USD per second, 4 vCPU and 32 GB.
+    cerebrium_l40s_usd_per_sec: float = Field(default=0.000542, gt=0)
+    cerebrium_vcpu_usd_per_sec: float = Field(default=0.00000655, gt=0)
+    cerebrium_memory_gb_usd_per_sec: float = Field(default=0.00000222, gt=0)
+
+    def cerebrium_worker_usd_per_sec(self, compute_tier: str = "interruptible") -> float:
+        if compute_tier != "interruptible":
+            raise ValueError("Solo se permite Cerebrium interruptible. Tier protected bloqueado")
+        return (self.cerebrium_l40s_usd_per_sec + 4 * self.cerebrium_vcpu_usd_per_sec
+                + 32 * self.cerebrium_memory_gb_usd_per_sec)
+
     lightning_ondemand_usd_per_hour: float = Field(default=4.64, gt=0)
     lightning_interruptible_discount: float = Field(default=0.0, ge=0, lt=1)
     gpu_usd_per_sec: dict[str, float] = Field(

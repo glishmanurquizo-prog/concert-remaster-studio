@@ -29,6 +29,7 @@ import modal
 from cryptography.fernet import Fernet
 from pydantic import BaseModel
 
+from core.vsr_cloud.kill_switch import register_cerebrium_secrets
 from core.vsr_cloud.modal_app import atomic_write_bytes
 
 PROVIDER_KEYS = {
@@ -37,7 +38,7 @@ PROVIDER_KEYS = {
     "r2": ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"),
     "lightning": ("LIGHTNING_API_KEY",),
     "upcloud_s3": ("UPCLOUD_S3_ACCESS_KEY_ID", "UPCLOUD_S3_SECRET_ACCESS_KEY"),
-    "cerebrium": ("CEREBRIUM_API_KEY",),
+    "cerebrium": ("CEREBRIUM_API_KEY", "CEREBRIUM_SERVICE_ACCOUNT_TOKEN"),
     "daytona": ("DAYTONA_API_KEY",),
     "deepgram": ("DEEPGRAM_API_KEY",),
 }
@@ -221,7 +222,9 @@ class CredentialVault:
         ciphertext = base64.b64decode(envelope["ciphertext_b64"])
         plaintext = Fernet(fernet_key).decrypt(ciphertext)
         data = json.loads(plaintext.decode("utf-8"))
-        return {str(k): str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
+        credentials = {str(k): str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
+        register_cerebrium_secrets(credentials)
+        return credentials
 
     def save_credentials(self, updates: dict[str, str | None]) -> VaultStatusResponse:
         """Merge ``updates`` into ``vault.enc`` encrypted with DPAPI + Fernet atomically."""

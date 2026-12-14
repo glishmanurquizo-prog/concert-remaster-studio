@@ -32,6 +32,8 @@ class ProviderRouter:
         budgets: Mapping[str, ProviderBudgetState],
         *,
         now_utc: datetime | None = None,
+        activity: Mapping[str, int] | None = None,
+        prefer_cerebrium: bool = False,
     ) -> RoutingDecision:
         now = now_utc or datetime.now(UTC)
         required = {"2.5x": 80, "2.0x": 48}[request.scale_tier]
@@ -67,7 +69,7 @@ class ProviderRouter:
                 slots = cap.max_concurrency
                 if state.max_concurrency is not None:
                     slots = min(slots, state.max_concurrency)
-                active = len(provider.list_active_instances())
+                active = len(provider.list_active_instances()) if activity is None else activity.get(key, 0)
                 if active >= slots:
                     rejected[key] = "Sin cupo de concurrencia"
                     continue
@@ -85,6 +87,10 @@ class ProviderRouter:
             )
         if not ranked:
             return RoutingDecision(None, "Sin candidatos elegibles", rejected)
+        if prefer_cerebrium and request.scale_tier == "2.0x":
+            for candidate in ranked:
+                if candidate[-1] == "cerebrium":
+                    return RoutingDecision("cerebrium", "L40S disponible para 2.0x", rejected, candidate[3])
         ranked.sort()
         winner = ranked[0]
         labels = (
@@ -111,6 +117,10 @@ class ShutdownReport:
     remaining: dict[str, list[str] | None]
     termination_errors: dict[str, str]
 
+    @property
+    def verified_zero(self) -> bool:
+        return not self.termination_errors and all(ids == [] for ids in self.remaining.values())
+
 
 class ShutdownError(RuntimeError):
     def __init__(self, report: ShutdownReport) -> None:
@@ -121,7 +131,10 @@ class ShutdownError(RuntimeError):
 def universal_kill_switch(
     providers: Iterable[CloudWorkerProvider], max_verify_rounds: int = 5, sleep_sec: float = 0.0
 ) -> ShutdownReport:
+    from .providers.cerebrium_provider import CerebriumProvider, MissingServiceToken
+
     registered: dict[str, CloudWorkerProvider] = {}
+    missing_token = False
     errors = {}
     for index, provider in enumerate(providers):
         try:
@@ -135,16 +148,24 @@ def universal_kill_switch(
         try:
             provider.terminate_all()
         except Exception as exc:
-            errors[key] = type(exc).__name__
+            if isinstance(exc, MissingServiceToken):
+                errors[key] = str(exc)
+                missing_token = True
+            else:
+                errors[key] = type(exc).__name__
     for attempt in range(1, max(1, max_verify_rounds) + 1):
         remaining: dict[str, list[str] | None] = {}
         for key, provider in registered.items():
             try:
-                remaining[key] = [item.instance_id for item in provider.list_active_instances()]
+                instances = (provider.verify_shutdown() if isinstance(provider, CerebriumProvider)
+                             else provider.list_active_instances())
+                remaining[key] = [item.instance_id for item in instances]
             except Exception:
                 remaining[key] = None
         report = ShutdownReport(attempt, remaining, errors)
-        if all(ids == [] for ids in remaining.values()):
+        if missing_token:
+            raise ShutdownError(report)
+        if report.verified_zero:
             return report
         if attempt < max_verify_rounds and sleep_sec > 0:
             time.sleep(sleep_sec)

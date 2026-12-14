@@ -127,6 +127,10 @@ class StudioDatabase:
             self._ensure_media_asset_columns(conn)
             self._ensure_batch_columns(conn)
             self._ensure_song_columns(conn)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(segments)")}
+            for col in ("provider_id", "provider_run_id"):
+                if col not in columns:
+                    conn.execute(f"ALTER TABLE segments ADD COLUMN {col} TEXT")
             self._ensure_custom_finish_presets_table(conn)
             self._ensure_mastering_configs_table(conn)
             conn.executescript("""
@@ -145,7 +149,8 @@ class StudioDatabase:
                     config_json TEXT NOT NULL DEFAULT '{}'
                 );
                 INSERT OR IGNORE INTO cloud_providers(provider_id, gpu_model, vram_gb, max_concurrency)
-                VALUES ('modal','RTX-PRO-6000',96,10), ('lightning','RTX PRO 6000',96,2);
+                VALUES ('modal','RTX-PRO-6000',96,10), ('lightning','RTX PRO 6000',96,2),
+                       ('cerebrium','L40S',48,5);
                 COMMIT;
             """)
         finally:
@@ -182,6 +187,9 @@ class StudioDatabase:
             config = json.loads(changes["config_json"])
             if (
                 not isinstance(config, dict)
+                or (provider_id == "cerebrium" and (
+                    config.get("interruptible") is False or config.get("allow_on_demand_fallback")
+                ))
                 or not config.keys() <= {"interruptible", "allow_on_demand_fallback"}
                 or not all(isinstance(v, bool) for v in config.values())
             ):
@@ -197,10 +205,12 @@ class StudioDatabase:
                     (*changes.values(), provider_id),
                 )
 
-    def record_provider_spend(self, provider_id: str, amount_usd: float) -> None:
+    def record_provider_spend(
+        self, provider_id: str, amount_usd: float, *, conn: sqlite3.Connection | None = None
+    ) -> None:
         if not math.isfinite(amount_usd) or amount_usd < 0:
             raise ValueError("Gasto no válido")
-        with self.write_tx() as conn:
+        with (self.write_tx() if conn is None else contextlib.nullcontext(conn)) as conn:
             updated = conn.execute(
                 "UPDATE cloud_providers SET credits_used_usd=ROUND(credits_used_usd+?, 12) WHERE provider_id=?",
                 (amount_usd, provider_id),
@@ -263,6 +273,7 @@ class StudioDatabase:
             ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("audio_profile", "TEXT NOT NULL DEFAULT 'purista'"),
             ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
+            ("routing_mode", "TEXT NOT NULL DEFAULT 'modal_only'"),
             ("vsr_routing_mode", "TEXT NOT NULL DEFAULT 'fixed_2_5x'"),
             ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'eager'"),
             ("cloud_provider", "TEXT NOT NULL DEFAULT 'modal'"),

@@ -150,6 +150,7 @@ class MasteringConfigUpsertRequest(BaseModel):
 
 
 class BatchEstimateRequest(BaseModel):
+    routing_mode: Literal["modal_only", "multicloud"] = "modal_only"
     asset_ids: list[str] = Field(default_factory=list)
     preset_id: str = "archival-45m-oklab-10bit"
     temporal_policy: TemporalPolicy = TemporalPolicy.STANDARD_2997
@@ -202,6 +203,7 @@ class VaultUpdateRequest(BaseModel):
     LIGHTNING_API_KEY: str | None = None
     UPCLOUD_S3_ACCESS_KEY_ID: str | None = None
     UPCLOUD_S3_SECRET_ACCESS_KEY: str | None = None
+    CEREBRIUM_SERVICE_ACCOUNT_TOKEN: str | None = None
     CEREBRIUM_API_KEY: str | None = None
     DAYTONA_API_KEY: str | None = None
     DEEPGRAM_API_KEY: str | None = None
@@ -1021,6 +1023,7 @@ def create_app(
                 intelligence_level=body.intelligence_level,
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
+                routing_mode=body.routing_mode,
                 vsr_routing_mode=body.vsr_routing_mode,
                 vae_accel_mode=body.vae_accel_mode,
                 cloud_provider=body.cloud_provider,
@@ -1050,6 +1053,7 @@ def create_app(
                 intelligence_level=body.intelligence_level,
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
+                routing_mode=body.routing_mode,
                 vsr_routing_mode=body.vsr_routing_mode,
                 vae_accel_mode=body.vae_accel_mode,
                 cloud_provider=body.cloud_provider,
@@ -1292,7 +1296,10 @@ def create_app(
 
     @app.post("/api/cloud/kill-switch/reset")
     async def post_cloud_kill_switch_reset() -> dict[str, Any]:
-        if db.is_kill_switch_frozen() and orchestrator.poll_live_container_count() != 0:
+        if db.is_kill_switch_frozen() and (
+            orchestrator.poll_live_container_count() != 0
+            or not await asyncio.to_thread(orchestrator.external_workers_idle)
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="La cola sigue congelada hasta verificar cero contenedores activos.",

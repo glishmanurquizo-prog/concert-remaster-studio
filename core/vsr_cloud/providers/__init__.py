@@ -23,11 +23,13 @@ from core.vsr_cloud.providers.r2_store import (
 )
 
 from .base import CloudWorkerProvider
+from .cerebrium_provider import CerebriumProvider
 from .lightning_provider import LightningProvider
 from .modal_provider import ModalProvider
 
 __all__ = [
     "CloudWorkerProvider",
+    "CerebriumProvider",
     "LightningProvider",
     "ModalProvider",
     "InMemoryR2S3Client",

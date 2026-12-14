@@ -1,185 +1,112 @@
-/* Concert Remaster Studio v2.0 — 60 FPS GPU-Accelerated Motion System */
+/* Concert Remaster Studio v3.0 — Compositor-Only Motion System
+ * Rules: Only transform, opacity, stroke-dashoffset. <300ms UI transitions.
+ * Zero blur/box-shadow/background-position animations. 0% CPU when idle.
+ */
 
-/* Theme Transition Blur Overlay (350ms) */
-#theme-transition-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  pointer-events: none;
-  background: var(--theme-overlay-bg);
-  opacity: 0;
-  backdrop-filter: blur(0px);
-  -webkit-backdrop-filter: blur(0px);
-  will-change: opacity, backdrop-filter;
-  backface-visibility: hidden;
-}
-
-#theme-transition-overlay.is-transitioning {
-  animation: themeBlurPulse 0.35s cubic-bezier(0.05, 0.7, 0.1, 1) forwards;
-}
-
-@keyframes themeBlurPulse {
+/* Section & Modal Entry (Compositor-only: opacity + translate3d) */
+@keyframes studioEnter {
   0% {
     opacity: 0;
-    backdrop-filter: blur(0px);
-    -webkit-backdrop-filter: blur(0px);
-  }
-  45% {
-    opacity: 1;
-    backdrop-filter: blur(28px);
-    -webkit-backdrop-filter: blur(28px);
-  }
-  100% {
-    opacity: 0;
-    backdrop-filter: blur(0px);
-    -webkit-backdrop-filter: blur(0px);
-  }
-}
-
-/* Section Entry Blur & Rise */
-@keyframes smoothBlurSectionIn {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, 12px, 0) scale(0.992);
-    filter: blur(8px);
+    transform: translate3d(0, 8px, 0) scale(0.994);
   }
   100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
-    filter: blur(0);
   }
 }
 
 .section-enter {
-  animation: smoothBlurSectionIn 0.38s cubic-bezier(0.05, 0.7, 0.1, 1) both;
-  will-change: transform, opacity;
-  backface-visibility: hidden;
+  animation: studioEnter var(--duration-normal) var(--ease-out-expo) both;
 }
 
-/* Executive Stagger Cascade */
 .exec-stagger-1 {
-  animation: smoothBlurSectionIn 0.38s cubic-bezier(0.05, 0.7, 0.1, 1) 40ms both;
+  animation: studioEnter var(--duration-normal) var(--ease-out-expo) 25ms both;
 }
 
 .exec-stagger-2 {
-  animation: smoothBlurSectionIn 0.38s cubic-bezier(0.05, 0.7, 0.1, 1) 110ms both;
+  animation: studioEnter var(--duration-normal) var(--ease-out-expo) 65ms both;
 }
 
 .exec-stagger-3 {
-  animation: smoothBlurSectionIn 0.38s cubic-bezier(0.05, 0.7, 0.1, 1) 180ms both;
+  animation: studioEnter var(--duration-normal) var(--ease-out-expo) 105ms both;
 }
 
 .exec-stagger-4 {
-  animation: smoothBlurSectionIn 0.38s cubic-bezier(0.05, 0.7, 0.1, 1) 250ms both;
+  animation: studioEnter var(--duration-normal) var(--ease-out-expo) 145ms both;
 }
 
-/* 3D Orbital Core & SVG Rings */
-@keyframes gate3DEntrance {
+/* Popover Anchored Scale-In */
+@keyframes popoverScaleIn {
   0% {
     opacity: 0;
-    transform: perspective(900px) rotateX(12deg) scale(0.92);
+    transform: scale(0.96) translate3d(0, -4px, 0);
   }
   100% {
     opacity: 1;
-    transform: perspective(900px) rotateX(0deg) scale(1);
+    transform: scale(1) translate3d(0, 0, 0);
   }
 }
 
-@keyframes coreFloat3D {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-  50% {
-    transform: translate3d(0, -6px, 0);
-  }
+.popover-enter {
+  animation: popoverScaleIn var(--duration-fast) var(--ease-out-expo) both;
 }
 
-@keyframes orbAuraSpin {
+/* Multi-Cloud Neural Topology Animations (0% CPU when idle or frozen) */
+@keyframes neuralFlowDash {
   0% {
-    transform: rotate(0deg);
-  }
-  100% {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes orbOrbitReverse {
-  0% {
-    transform: rotate(360deg);
-  }
-  100% {
-    transform: rotate(0deg);
-  }
-}
-
-@keyframes neuralPulseDash {
-  0% {
-    stroke-dashoffset: 160;
+    stroke-dashoffset: 36;
   }
   100% {
     stroke-dashoffset: 0;
   }
 }
 
-.gate-3d-enter {
-  animation: gate3DEntrance 0.52s cubic-bezier(0.05, 0.7, 0.1, 1) both;
-  will-change: transform, opacity;
-  backface-visibility: hidden;
+@keyframes brainRingRotate {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
 }
 
-.core-float-3d {
-  animation: coreFloat3D 5.2s ease-in-out infinite;
-  will-change: transform;
-  backface-visibility: hidden;
+.neural-edge-idle {
+  animation: none;
 }
 
-.orb-aura-spin {
-  animation: orbAuraSpin 5.5s linear infinite;
-  will-change: transform;
+.neural-edge-active {
+  stroke-dasharray: 8 10;
+  animation: neuralFlowDash 1.1s linear infinite;
+}
+
+.neural-edge-warn {
+  stroke-dasharray: 5 7;
+  animation: neuralFlowDash 1.9s linear infinite;
+}
+
+.neural-edge-frozen {
+  stroke-dasharray: 4 6;
+  animation: none;
+}
+
+.brain-core-ring-active {
+  transform-box: fill-box;
   transform-origin: center;
+  animation: brainRingRotate 9s linear infinite;
 }
 
-.orbital-ring-1 {
-  animation: orbAuraSpin 12s linear infinite;
+.brain-core-ring-idle,
+.brain-core-ring-frozen {
+  transform-box: fill-box;
   transform-origin: center;
-  will-change: transform;
+  animation: none;
 }
 
-.orbital-ring-2 {
-  animation: orbOrbitReverse 18s linear infinite;
-  transform-origin: center;
-  will-change: transform;
-}
-
-.orbital-ring-3 {
-  animation: orbAuraSpin 26s linear infinite;
-  transform-origin: center;
-  will-change: transform;
-}
-
-.orbital-active .orbital-ring-1 {
-  animation-duration: 5.5s;
-}
-
-.orbital-active .orbital-ring-2 {
-  animation-duration: 8.5s;
-}
-
-.orbital-active .orbital-ring-3 {
-  animation-duration: 13s;
-}
-
-.neural-pulse-stroke {
-  stroke-dasharray: 28 132;
-  animation: neuralPulseDash 3.6s linear infinite;
-}
-
-/* CSS Grid Smooth Accordion (0fr -> 1fr in 0.3s) */
+/* CSS Grid Smooth Accordion (0fr -> 1fr in 220ms) */
 .accordion-grid {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 0.3s cubic-bezier(0.05, 0.7, 0.1, 1);
+  transition: grid-template-rows var(--duration-normal) var(--ease-out-expo);
 }
 
 .accordion-grid[data-open="true"] {
@@ -190,43 +117,43 @@
   overflow: hidden;
 }
 
-/* Validation & Freeze Lock Shake */
+/* Validation & Freeze Lock Shake (Compositor-only translate3d) */
 @keyframes lockShakeAnim {
   0%,
   100% {
     transform: translate3d(0, 0, 0);
   }
   20% {
-    transform: translate3d(-6px, 0, 0);
+    transform: translate3d(-5px, 0, 0);
   }
   40% {
-    transform: translate3d(6px, 0, 0);
+    transform: translate3d(5px, 0, 0);
   }
   60% {
-    transform: translate3d(-4px, 0, 0);
+    transform: translate3d(-3px, 0, 0);
   }
   80% {
-    transform: translate3d(4px, 0, 0);
+    transform: translate3d(3px, 0, 0);
   }
 }
 
 .lock-shake {
-  animation: lockShakeAnim 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+  animation: lockShakeAnim 260ms var(--ease-out-quart) both;
 }
 
-/* Pulsing Status Dot */
-@keyframes reasoningDotPulse {
+/* Compositor-Only Status Dot Ring Pulse (transform + opacity only) */
+@keyframes dotRingPulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(125, 211, 252, 0.7);
-    opacity: 1;
+    transform: scale(0.85);
+    opacity: 0.75;
   }
   70% {
-    box-shadow: 0 0 0 7px rgba(125, 211, 252, 0);
-    opacity: 0.78;
+    transform: scale(1.9);
+    opacity: 0;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(125, 211, 252, 0);
-    opacity: 1;
+    transform: scale(1.9);
+    opacity: 0;
   }
 }
 
@@ -234,7 +161,7 @@
 @keyframes toastSlideIn {
   0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0) scale(0.97);
+    transform: translate3d(0, 10px, 0) scale(0.97);
   }
   100% {
     opacity: 1;
@@ -243,34 +170,40 @@
 }
 
 .toast-enter {
-  animation: toastSlideIn 0.28s cubic-bezier(0.05, 0.7, 0.1, 1) both;
-  will-change: transform, opacity;
+  animation: toastSlideIn var(--duration-normal) var(--ease-out-expo) both;
 }
 
-/* Cool Shimmer Progress Bar for RUNNING jobs */
-@keyframes coolProgressShimmer {
+/* Compositor-Only Progress Shimmer (transform: translate3d on ::after) */
+@keyframes shimmerSlide {
   0% {
-    background-position: 200% 0;
+    transform: translate3d(-100%, 0, 0);
   }
   100% {
-    background-position: -200% 0;
+    transform: translate3d(200%, 0, 0);
   }
 }
 
 .running-shimmer-bar {
-  background: linear-gradient(
-    90deg,
-    #2563eb 0%,
-    #6366f1 30%,
-    #7dd3fc 50%,
-    #3b82f6 70%,
-    #2563eb 100%
-  );
-  background-size: 220% 100%;
-  animation: coolProgressShimmer 2.2s linear infinite;
-  will-change: background-position;
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(90deg, #2563eb 0%, #4f46e5 55%, #38bdf8 100%);
 }
 
+.running-shimmer-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    transparent 100%
+  );
+  animation: shimmerSlide 1.5s linear infinite;
+}
+
+/* Strict Reduced Motion Support */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

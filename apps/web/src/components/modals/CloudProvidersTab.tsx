@@ -3,10 +3,13 @@ import type {
   CloudProviderState,
   CloudProviderUpdatePayload,
   MultiCloudProviderId,
-} from "../types/studio";
+} from "../../types/studio";
+import { StatusBadge } from "../ui/StatusBadge";
+import { StudioButton } from "../ui/StudioButton";
 
 interface CloudProvidersTabProps {
   providers: CloudProviderState[];
+  focusProvider?: MultiCloudProviderId | null;
   onSaveProvider: (
     providerId: MultiCloudProviderId,
     payload: CloudProviderUpdatePayload
@@ -57,7 +60,7 @@ const PROVIDER_META: Record<
   deepgram: {
     name: "Deepgram",
     tag: "DGP",
-    role: "Nova-3 · Subtitulos SRT/VTT",
+    role: "Nova-3 · Subtítulos SRT/VTT",
   },
 };
 
@@ -92,6 +95,7 @@ function buildDraft(p: CloudProviderState): ProviderDraft {
 
 export function CloudProvidersTab({
   providers,
+  focusProvider = null,
   onSaveProvider,
 }: CloudProvidersTabProps) {
   const [drafts, setDrafts] = useState<Record<string, ProviderDraft>>({});
@@ -112,20 +116,20 @@ export function CloudProvidersTab({
     providers.find((p) => p.provider_id === id)
   ).filter((p): p is CloudProviderState => Boolean(p));
 
-  const updateField = (
-    id: MultiCloudProviderId,
-    patch: Partial<ProviderDraft>
-  ) => {
+  const updateField = (id: MultiCloudProviderId, patch: Partial<ProviderDraft>) => {
     setDrafts((prev) => ({
       ...prev,
-      [id]: { ...(prev[id] ?? {
-        enabled: false,
-        credits_total_usd: "0",
-        hard_cap_usd: "0",
-        expires_date: "",
-        max_concurrency: "1",
-        priority_override: "",
-      }), ...patch },
+      [id]: {
+        ...(prev[id] ?? {
+          enabled: false,
+          credits_total_usd: "0",
+          hard_cap_usd: "0",
+          expires_date: "",
+          max_concurrency: "1",
+          priority_override: "",
+        }),
+        ...patch,
+      },
     }));
   };
 
@@ -138,20 +142,19 @@ export function CloudProvidersTab({
     const hardCap = Number(draft.hard_cap_usd);
     const concurrency = Number.parseInt(draft.max_concurrency, 10);
     const priorityRaw = draft.priority_override.trim();
-    const priority =
-      priorityRaw === "" ? null : Number.parseInt(priorityRaw, 10);
+    const priority = priorityRaw === "" ? null : Number.parseInt(priorityRaw, 10);
 
     if (!Number.isFinite(total) || total < 0) {
       setFeedbackById((prev) => ({
         ...prev,
-        [id]: { ok: false, text: "Saldo total invalido (>= 0)." },
+        [id]: { ok: false, text: "Saldo total inválido (>= 0)." },
       }));
       return;
     }
     if (!Number.isFinite(hardCap) || hardCap < 0) {
       setFeedbackById((prev) => ({
         ...prev,
-        [id]: { ok: false, text: "Tope duro invalido (>= 0)." },
+        [id]: { ok: false, text: "Tope duro inválido (>= 0)." },
       }));
       return;
     }
@@ -165,7 +168,7 @@ export function CloudProvidersTab({
     if (priority !== null && !Number.isInteger(priority)) {
       setFeedbackById((prev) => ({
         ...prev,
-        [id]: { ok: false, text: "Prioridad debe ser un entero o vacio." },
+        [id]: { ok: false, text: "Prioridad debe ser un entero o vacío." },
       }));
       return;
     }
@@ -188,7 +191,7 @@ export function CloudProvidersTab({
       });
       setFeedbackById((prev) => ({
         ...prev,
-        [id]: { ok: true, text: "Politica FinOps guardada en SQLite." },
+        [id]: { ok: true, text: "Política FinOps guardada en SQLite." },
       }));
     } catch (err) {
       setFeedbackById((prev) => ({
@@ -212,7 +215,8 @@ export function CloudProvidersTab({
         className="glass-card mt-4 rounded-2xl p-4 text-xs"
         style={{ color: "var(--text-secondary)" }}
       >
-        Sin registros de proveedores en `/api/cloud/providers`. Verifica la conexion con el backend local.
+        Sin registros de proveedores en `/api/cloud/providers`. Verifica la conexión con el backend
+        local.
       </div>
     );
   }
@@ -223,90 +227,52 @@ export function CloudProvidersTab({
         const id = provider.provider_id;
         const meta = PROVIDER_META[id];
         const draft = drafts[id] ?? buildDraft(provider);
+        const isFocused = focusProvider === id;
         const capReference =
-          provider.hard_cap_usd > 0
-            ? provider.hard_cap_usd
-            : provider.credits_total_usd;
+          provider.hard_cap_usd > 0 ? provider.hard_cap_usd : provider.credits_total_usd;
         const usedRatio =
           capReference > 0
             ? Math.min(100, Math.max(0, (provider.credits_used_usd / capReference) * 100))
             : 0;
         const expiringSoon =
           provider.expired ||
-          (provider.days_to_expiration !== null &&
-            provider.days_to_expiration <= 14);
+          (provider.days_to_expiration !== null && provider.days_to_expiration <= 14);
         const fb = feedbackById[id];
 
         return (
-          <div key={id} className="glass-card rounded-2xl p-3.5 text-xs">
+          <div
+            key={id}
+            className={`${isFocused ? "glass-card-active" : "glass-card"} rounded-2xl p-3.5 text-xs`}
+          >
             {/* Header Row */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className="rounded-md px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold"
-                  style={{
-                    background: "var(--accent-soft-bg)",
-                    color: "var(--accent-blue)",
-                    border: "1px solid var(--border-accent)",
-                  }}
-                >
-                  [{meta.tag}]
-                </span>
+                <StatusBadge tone="accent">[{meta.tag}]</StatusBadge>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       className="font-display text-xs font-bold"
                       style={{ color: "var(--text-strong)" }}
                     >
                       {meta.name}
                     </span>
-                    <span
-                      className="rounded-full px-2 py-0.5 font-mono-tabular text-[10px]"
-                      style={{
-                        background: provider.configured
-                          ? "var(--accent-cyan-soft-bg)"
-                          : "var(--glass-track-bg)",
-                        color: provider.configured
-                          ? "var(--accent-cyan)"
-                          : "var(--text-muted)",
-                      }}
-                    >
+                    <StatusBadge tone={provider.configured ? "ok" : "neutral"}>
                       {provider.configured ? "Secreto OK" : "Sin secreto"}
-                    </span>
+                    </StatusBadge>
                     {expiringSoon && (
-                      <span
-                        className="rounded-full px-2 py-0.5 font-mono-tabular text-[10px] font-semibold"
-                        style={{
-                          background: provider.expired
-                            ? "var(--inverse-bg)"
-                            : "var(--accent-indigo-soft-bg)",
-                          color: provider.expired
-                            ? "var(--inverse-fg)"
-                            : "var(--accent-indigo)",
-                          border: "1px solid var(--border-accent)",
-                        }}
-                      >
+                      <StatusBadge tone={provider.expired ? "critical" : "warn"}>
                         {provider.expired
                           ? "Vencido"
                           : `Vence en ${provider.days_to_expiration}d`}
-                      </span>
+                      </StatusBadge>
                     )}
                     {!expiringSoon && provider.days_to_expiration !== null && (
-                      <span
-                        className="rounded-full px-2 py-0.5 font-mono-tabular text-[10px]"
-                        style={{
-                          background: "var(--glass-track-bg)",
-                          color: "var(--text-secondary)",
-                        }}
-                      >
+                      <StatusBadge tone="neutral">
                         {provider.days_to_expiration}d restantes
-                      </span>
+                      </StatusBadge>
                     )}
                   </div>
-                  <div
-                    className="text-[11px]"
-                    style={{ color: "var(--text-muted)" }}
-                  >
+                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
                     {provider.gpu_model
                       ? `${provider.gpu_model}${provider.vram_gb ? ` · ${provider.vram_gb} GB` : ""}`
                       : meta.role}
@@ -318,9 +284,7 @@ export function CloudProvidersTab({
                 <span
                   className="font-mono-tabular text-[11px]"
                   style={{
-                    color: draft.enabled
-                      ? "var(--accent-cyan)"
-                      : "var(--text-muted)",
+                    color: draft.enabled ? "var(--accent-cyan)" : "var(--text-muted)",
                   }}
                 >
                   {draft.enabled ? "Activo" : "Deshabilitado"}
@@ -356,7 +320,7 @@ export function CloudProvidersTab({
                 style={{ background: "var(--glass-track-bg)" }}
               >
                 <div
-                  className="h-full rounded-full transition-all duration-200"
+                  className="h-full rounded-full transition-[width] duration-200"
                   style={{
                     width: `${usedRatio}%`,
                     background:
@@ -384,9 +348,7 @@ export function CloudProvidersTab({
                   min={0}
                   step="0.5"
                   value={draft.credits_total_usd}
-                  onChange={(e) =>
-                    updateField(id, { credits_total_usd: e.target.value })
-                  }
+                  onChange={(e) => updateField(id, { credits_total_usd: e.target.value })}
                   className="studio-input h-8 px-2 py-1 font-mono-tabular text-[11px]"
                 />
               </div>
@@ -405,9 +367,7 @@ export function CloudProvidersTab({
                   min={0}
                   step="0.5"
                   value={draft.hard_cap_usd}
-                  onChange={(e) =>
-                    updateField(id, { hard_cap_usd: e.target.value })
-                  }
+                  onChange={(e) => updateField(id, { hard_cap_usd: e.target.value })}
                   className="studio-input h-8 px-2 py-1 font-mono-tabular text-[11px]"
                 />
               </div>
@@ -424,9 +384,7 @@ export function CloudProvidersTab({
                   id={`cp-exp-${id}`}
                   type="date"
                   value={draft.expires_date}
-                  onChange={(e) =>
-                    updateField(id, { expires_date: e.target.value })
-                  }
+                  onChange={(e) => updateField(id, { expires_date: e.target.value })}
                   className="studio-input h-8 px-2 py-1 font-mono-tabular text-[11px]"
                 />
               </div>
@@ -445,9 +403,7 @@ export function CloudProvidersTab({
                   min={1}
                   step={1}
                   value={draft.max_concurrency}
-                  onChange={(e) =>
-                    updateField(id, { max_concurrency: e.target.value })
-                  }
+                  onChange={(e) => updateField(id, { max_concurrency: e.target.value })}
                   className="studio-input h-8 px-2 py-1 font-mono-tabular text-[11px]"
                 />
               </div>
@@ -466,9 +422,7 @@ export function CloudProvidersTab({
                   step={1}
                   placeholder="Auto"
                   value={draft.priority_override}
-                  onChange={(e) =>
-                    updateField(id, { priority_override: e.target.value })
-                  }
+                  onChange={(e) => updateField(id, { priority_override: e.target.value })}
                   className="studio-input h-8 px-2 py-1 font-mono-tabular text-[11px]"
                 />
               </div>
@@ -485,16 +439,18 @@ export function CloudProvidersTab({
                     : "var(--text-muted)",
                 }}
               >
-                {fb ? fb.text : "Cambios guardados por proveedor via PUT /api/cloud/providers."}
+                {fb
+                  ? fb.text
+                  : "Cambios guardados por proveedor vía PUT /api/cloud/providers."}
               </span>
-              <button
-                type="button"
+              <StudioButton
+                variant="secondary"
+                size="xs"
                 disabled={savingId === id}
                 onClick={() => void handleSave(provider)}
-                className="btn-expressive h-8 px-3 text-[11px]"
               >
                 {savingId === id ? "Guardando..." : "Guardar"}
-              </button>
+              </StudioButton>
             </div>
           </div>
         );

@@ -1,13 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { KillSwitchModal } from "./components/KillSwitchModal";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LibraryPanel } from "./components/LibraryPanel";
-import { MonitorPanel } from "./components/MonitorPanel";
 import { QAViewerPanel } from "./components/QAViewerPanel";
 import { RecipePanel } from "./components/RecipePanel";
-import { Sidebar, type StudioSection } from "./components/Sidebar";
-import { ToastStack, type ToastItem } from "./components/ToastStack";
-import { TopBar } from "./components/TopBar";
-import { VaultModal, type VaultMainTab } from "./components/VaultModal";
+import { KillSwitchModal } from "./components/modals/KillSwitchModal";
+import {
+  VaultModal,
+  type CredentialGroup,
+  type VaultMainTab,
+} from "./components/modals/VaultModal";
+import { MonitorPanel } from "./components/monitor/MonitorPanel";
+import { Sidebar, type StudioSection } from "./components/shell/Sidebar";
+import { ToastStack, type ToastItem } from "./components/shell/ToastStack";
+import { TopBar } from "./components/shell/TopBar";
+import { CommandPalette, type CommandAction } from "./components/ui/CommandPalette";
+import { useStudioShortcuts } from "./hooks/useStudioShortcuts";
 import {
   ApiError,
   apiRequest,
@@ -66,11 +72,11 @@ export function App() {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
     return saved === "light" ? "light" : "dark";
   });
-  const [themeTransitioning, setThemeTransitioning] = useState(false);
 
   const [activeSection, setActiveSection] = useState<StudioSection>("library");
   const [qaSongId, setQaSongId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [cloud, setCloud] = useState<CloudStatusSnapshot | null>(null);
@@ -93,6 +99,8 @@ export function App() {
   const [killBusy, setKillBusy] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [vaultInitialTab, setVaultInitialTab] = useState<VaultMainTab>("credentials");
+  const [vaultInitialGroup, setVaultInitialGroup] = useState<CredentialGroup>("modal");
+  const [vaultFocusProvider, setVaultFocusProvider] = useState<MultiCloudProviderId | null>(null);
   const [killModalReport, setKillModalReport] = useState<KillSwitchReport | null>(null);
   const [lastKillReport, setLastKillReport] = useState<KillSwitchReport | null>(null);
   const [killResetError, setKillResetError] = useState("");
@@ -121,13 +129,12 @@ export function App() {
   }, [theme]);
 
   const handleToggleTheme = useCallback(() => {
-    setThemeTransitioning(true);
+    const root = document.documentElement;
+    root.classList.add("theme-switching");
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
     window.setTimeout(() => {
-      setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-    }, 150);
-    window.setTimeout(() => {
-      setThemeTransitioning(false);
-    }, 360);
+      root.classList.remove("theme-switching");
+    }, 160);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -178,7 +185,7 @@ export function App() {
       setCustomFinishPresets((items) => [saved, ...items.filter((item) => item.preset_id !== saved.preset_id)]);
       pushToast(
         "Perfil de Acabado Cine guardado",
-        `"${saved.name}" disponible en Visor A/B y Masterizacion.`
+        `"${saved.name}" disponible en Visor A/B y Masterización.`
       );
       return saved;
     },
@@ -207,7 +214,7 @@ export function App() {
         body: JSON.stringify(payload),
       });
       setMasteringConfigs((items) => [saved, ...items.filter((item) => item.config_id !== saved.config_id)]);
-      pushToast("Configuracion guardada", `"${saved.name}" lista en Configuraciones Guardadas.`);
+      pushToast("Configuración guardada", `"${saved.name}" lista en Configuraciones Guardadas.`);
       return saved;
     },
     [pushToast]
@@ -219,7 +226,7 @@ export function App() {
         method: "DELETE",
       });
       setMasteringConfigs((items) => items.filter((item) => item.config_id !== configId));
-      pushToast("Configuracion eliminada", "Configuracion de Masterizacion eliminada de SQLite.");
+      pushToast("Configuración eliminada", "Configuración de Masterización eliminada de SQLite.");
     },
     [pushToast]
   );
@@ -386,19 +393,16 @@ export function App() {
     }
   }, [refreshAll, pushToast]);
 
-  // Global Kill-Switch hotkey: Ctrl+Shift+K
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (!killBusy) {
-          void handleTriggerKillSwitch();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [killBusy, handleTriggerKillSwitch]);
+  // Global shortcuts: Ctrl+K, Ctrl+Shift+K, Alt+1..4 (+ F hook for QA Zen in Sprint 2)
+  useStudioShortcuts({
+    activeSection,
+    killBusy,
+    onToggleCommandPalette: () => setCommandPaletteOpen((prev) => !prev),
+    onTriggerKillSwitch: () => {
+      void handleTriggerKillSwitch();
+    },
+    onSelectSection: setActiveSection,
+  });
 
   const handlePickNative = async (mode: "files" | "folder") => {
     setLibraryBusy(true);
@@ -471,12 +475,12 @@ export function App() {
       });
       await refreshAll();
       pushToast(
-        "Diagnostico forense ADR-04",
+        "Diagnóstico forense ADR-04",
         `[${res.plan.ai_readiness}] Cadencia: ${res.plan.cadence_label}`
       );
     } catch (error) {
       pushToast(
-        "Error en diagnostico de cadencia",
+        "Error en diagnóstico de cadencia",
         error instanceof ApiError ? error.message : "No se pudo analizar el activo."
       );
     }
@@ -523,7 +527,7 @@ export function App() {
       });
       setAssets((prev) => prev.filter((a) => a.id !== id));
       setSelectedAssetIds((prev) => prev.filter((x) => x !== id));
-      pushToast("Registro quitado", "Cancion removida de la biblioteca (archivo intacto en disco).");
+      pushToast("Registro quitado", "Canción removida de la biblioteca (archivo intacto en disco).");
     } catch (error) {
       pushToast(
         "No se pudo quitar",
@@ -574,7 +578,7 @@ export function App() {
     } catch (error) {
       pushToast(
         "Error limpiando biblioteca",
-        error instanceof ApiError ? error.message : "Operacion interrumpida."
+        error instanceof ApiError ? error.message : "Operación interrumpida."
       );
     } finally {
       setLibraryBusy(false);
@@ -648,7 +652,7 @@ export function App() {
         { method: "POST" }
       );
       setLogs([]);
-      pushToast("Consola limpiada", `${res.deleted_events} evento(s) historicos purgados.`);
+      pushToast("Consola limpiada", `${res.deleted_events} evento(s) históricos purgados.`);
     } catch (error) {
       pushToast(
         "Error limpiando consola",
@@ -665,13 +669,13 @@ export function App() {
         removed_entries?: { total?: number };
       }>(`/api/viewer/cache/clear${qs}`, { method: "POST" });
       pushToast(
-        "Cache A/B purgada",
+        "Caché A/B purgada",
         `${res.removed_entries?.total ?? 0} entrada(s) WebP/RGB removidas de RAM.`
       );
     } catch (error) {
       pushToast(
-        "Error purgando cache A/B",
-        error instanceof ApiError ? error.message : "No se pudo purgar la cache."
+        "Error purgando caché A/B",
+        error instanceof ApiError ? error.message : "No se pudo purgar la caché."
       );
     }
   };
@@ -700,7 +704,7 @@ export function App() {
       setStudioOps((prev) => ({ ...prev, redeploy: snap }));
       pushToast(
         "Redespliegue Modal iniciado",
-        "Progreso en vivo transmitido a la Consola de Telemetria."
+        "Progreso en vivo transmitido a la Consola de Telemetría."
       );
     } catch (error) {
       pushToast(
@@ -717,7 +721,7 @@ export function App() {
       });
       setStudioOps((prev) => ({ ...prev, sync_weights: snap }));
       pushToast(
-        "Sincronizacion de pesos iniciada ($0.00)",
+        "Sincronización de pesos iniciada ($0.00)",
         "Verificando SeedVR2, SPAN 2x, 3D y RIFE v4.25 en /cache."
       );
     } catch (error) {
@@ -757,7 +761,7 @@ export function App() {
     } catch (error) {
       pushToast(
         "No se pudo quitar de QA",
-        error instanceof ApiError ? error.message : "Operacion bloqueada."
+        error instanceof ApiError ? error.message : "Operación bloqueada."
       );
     }
   };
@@ -852,7 +856,7 @@ export function App() {
       method: "POST",
     });
     await refreshAll();
-    pushToast("Reconciliacion completada", `Lote ${batchId} sincronizado con Modal.`);
+    pushToast("Reconciliación completada", `Lote ${batchId} sincronizado con Modal.`);
   };
 
   const handleRetryBatch = async (batchId: string) => {
@@ -895,6 +899,16 @@ export function App() {
     }
   };
 
+  const openVault = useCallback(
+    (tab: VaultMainTab = "credentials", group: CredentialGroup = "modal", focus?: MultiCloudProviderId) => {
+      setVaultInitialTab(tab);
+      setVaultInitialGroup(group);
+      setVaultFocusProvider(focus ?? null);
+      setVaultOpen(true);
+    },
+    []
+  );
+
   const isElectron = Boolean(window.crsDesktop?.isElectron);
   const isFrozen = Boolean(cloud?.kill_switch_frozen || health?.kill_switch_frozen);
   const hasActiveBatch = batches.some((b) => b.status === "running" || b.status === "queued");
@@ -903,9 +917,133 @@ export function App() {
     0
   );
 
+  const commandActions = useMemo<CommandAction[]>(
+    () => [
+      {
+        id: "nav-library",
+        title: "Ir a Biblioteca",
+        subtitle: "Ingesta local, Google Drive y premaster 10-bit",
+        category: "Navegación",
+        shortcut: "Alt+1",
+        keywords: ["library", "ingesta", "dvd", "drive"],
+        onExecute: () => setActiveSection("library"),
+      },
+      {
+        id: "nav-mastering",
+        title: "Ir a Masterización",
+        subtitle: "Receta SeedVR2, Acabado Cine, audio y presupuesto",
+        category: "Navegación",
+        shortcut: "Alt+2",
+        keywords: ["receta", "mastering", "preset", "audio"],
+        onExecute: () => setActiveSection("mastering"),
+      },
+      {
+        id: "nav-monitor",
+        title: "Ir a Monitor en Vivo",
+        subtitle: "Cerebro Multi-Cloud, cuadrícula GPU y consola de telemetría",
+        category: "Navegación",
+        shortcut: "Alt+3",
+        keywords: ["monitor", "gpu", "cerebro", "telemetria", "logs"],
+        onExecute: () => setActiveSection("monitor"),
+      },
+      {
+        id: "nav-qa",
+        title: "Ir a QA y Visor A/B",
+        subtitle: "Inspección cuadro a cuadro, auditoría de cortes y subtítulos",
+        category: "Navegación",
+        shortcut: "Alt+4",
+        keywords: ["qa", "visor", "ab", "mpv", "srt"],
+        onExecute: () => setActiveSection("qa"),
+      },
+      {
+        id: "vault-credentials",
+        title: "Abrir Bóveda DPAPI (Credenciales)",
+        subtitle: "Modal, Lightning AI, Cerebrium, UpCloud S3, Daytona y Deepgram",
+        category: "Cloud y FinOps",
+        keywords: ["vault", "boveda", "tokens", "secretos", "s3"],
+        onExecute: () => openVault("credentials", "modal"),
+      },
+      {
+        id: "vault-providers",
+        title: "Abrir Saldos y Vencimientos Multi-Cloud",
+        subtitle: "Créditos disponibles, topes duros y fechas de expiración",
+        category: "Cloud y FinOps",
+        keywords: ["saldos", "finops", "creditos", "vencimientos", "tope"],
+        onExecute: () => openVault("providers"),
+      },
+      {
+        id: "op-refresh-cloud",
+        title: "Refrescar estado Cloud",
+        subtitle: "Consultar contenedores activos y sincronizar estado local",
+        category: "Operaciones",
+        keywords: ["sync", "refresh", "modal", "contenedores"],
+        onExecute: () => {
+          void handleRefreshCloudStatus();
+          void refreshAll();
+        },
+      },
+      {
+        id: "op-sync-weights",
+        title: "Sincronizar Pesos Cloud ($0.00)",
+        subtitle: "Verificar SeedVR2, SPAN 2x, 3D y RIFE v4.25 en /cache",
+        category: "Operaciones",
+        keywords: ["pesos", "weights", "stage0", "cache"],
+        disabled: isFrozen || studioOps.sync_weights.status === "running",
+        onExecute: () => {
+          setActiveSection("monitor");
+          void handleSyncWeights();
+        },
+      },
+      {
+        id: "op-gpu-smoke",
+        title: "Ejecutar Test GPU Real (~$0.01)",
+        subtitle: "Certificar los 5 motores reales en RTX-PRO-6000 (10s)",
+        category: "Operaciones",
+        keywords: ["smoke", "test", "gpu", "preflight", "blackwell"],
+        disabled: isFrozen || studioOps.gpu_smoke_test.status === "running",
+        onExecute: () => {
+          setActiveSection("monitor");
+          void handleRunGpuSmokeTest();
+        },
+      },
+      {
+        id: "sys-theme",
+        title: theme === "dark" ? "Cambiar a Modo Claro Ejecutivo" : "Cambiar a Modo Oscuro",
+        subtitle: "Transición limpia de 150ms",
+        category: "Sistema",
+        keywords: ["tema", "theme", "claro", "oscuro", "dark", "light"],
+        onExecute: handleToggleTheme,
+      },
+      {
+        id: "sys-killswitch",
+        title: "Parada Cloud de Emergencia (Kill-Switch)",
+        subtitle: "Congelar cola y verificar live_containers === 0 en 4 etapas",
+        category: "Sistema",
+        shortcut: "Ctrl+Shift+K",
+        tone: "critical",
+        keywords: ["kill", "parada", "emergencia", "detener", "congelar"],
+        disabled: killBusy,
+        onExecute: () => {
+          void handleTriggerKillSwitch();
+        },
+      },
+    ],
+    [
+      isFrozen,
+      killBusy,
+      openVault,
+      refreshAll,
+      studioOps.gpu_smoke_test.status,
+      studioOps.sync_weights.status,
+      theme,
+      handleToggleTheme,
+      handleTriggerKillSwitch,
+    ]
+  );
+
   return (
     <div className="relative h-screen w-screen overflow-hidden">
-      {/* 4 Blurred Ambient Cool Orbs */}
+      {/* 4 Ambient Cool Radial Orbs (Zero blur filter) */}
       <div className="ambient-backdrop" aria-hidden="true">
         <div className="ambient-orb ambient-orb-1" />
         <div className="ambient-orb ambient-orb-2" />
@@ -913,38 +1051,22 @@ export function App() {
         <div className="ambient-orb ambient-orb-4" />
       </div>
 
-      {/* Smooth Theme Blur Transition Overlay */}
-      <div
-        id="theme-transition-overlay"
-        className={themeTransitioning ? "is-transitioning" : ""}
-        aria-hidden="true"
-      />
-
       {/* Native Post-Production Cabin Shell: Integrated Full-Bleed TitleBar + Docked Rail + Workspace */}
       <div className="relative z-10 flex h-screen w-screen flex-col overflow-hidden">
         <TopBar
           health={health}
           cloud={cloud}
+          cloudProviders={cloudProviders}
           wsConnected={wsConnected}
           killBusy={killBusy}
           theme={theme}
           isElectron={isElectron}
           lastKillReport={lastKillReport}
-          studioOps={studioOps}
           onToggleTheme={handleToggleTheme}
           onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
-          onOpenVault={() => {
-            setVaultInitialTab("credentials");
-            setVaultOpen(true);
-          }}
-          onRefreshStatus={async () => {
-            await handleRefreshCloudStatus();
-            await refreshAll();
-          }}
-          onRedeployModal={handleRedeployModal}
-          onSyncWeights={handleSyncWeights}
-          onRunGpuSmokeTest={handleRunGpuSmokeTest}
-          onOpenMonitor={() => setActiveSection("monitor")}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onOpenVault={() => openVault("credentials", "modal")}
+          onOpenVaultProviders={() => openVault("providers")}
           onTriggerKillSwitch={handleTriggerKillSwitch}
         />
 
@@ -955,6 +1077,8 @@ export function App() {
             selectedCount={selectedAssetIds.length}
             hasActiveBatch={hasActiveBatch}
             qaReadyCount={qaReadyCount}
+            cloudProviders={cloudProviders}
+            killSwitchFrozen={isFrozen}
             mobileOpen={mobileNavOpen}
             onSelectSection={setActiveSection}
             onCloseMobile={() => setMobileNavOpen(false)}
@@ -1022,10 +1146,11 @@ export function App() {
                 liveContainers={cloud?.live_containers ?? null}
                 killSwitchFrozen={isFrozen}
                 studioOps={studioOps}
-                onOpenVaultProviders={() => {
-                  setVaultInitialTab("providers");
-                  setVaultOpen(true);
-                }}
+                onOpenVaultProviders={(focusProvider) =>
+                  openVault("providers", "modal", focusProvider)
+                }
+                onOpenVaultS3={() => openVault("credentials", "upcloud_s3")}
+                onGoToLibrary={() => setActiveSection("library")}
                 onResumeBatch={handleResumeBatch}
                 onRetryBatch={handleRetryBatch}
                 onDeleteBatch={handleDeleteBatch}
@@ -1041,6 +1166,7 @@ export function App() {
                   setQaSongId(songId);
                   setActiveSection("qa");
                 }}
+                onGoToQA={() => setActiveSection("qa")}
               />
             )}
 
@@ -1063,10 +1189,19 @@ export function App() {
         </div>
       </div>
 
+      {/* Command Palette (Ctrl+K, instant 0ms) */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        actions={commandActions}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
+
       {/* Modals & Toasts */}
       <VaultModal
         open={vaultOpen}
         initialTab={vaultInitialTab}
+        initialGroup={vaultInitialGroup}
+        focusProvider={vaultFocusProvider}
         status={vaultStatus}
         providers={cloudProviders}
         onClose={() => setVaultOpen(false)}
@@ -1076,7 +1211,7 @@ export function App() {
           );
           setVaultStatus(updated);
           await refreshAll();
-          pushToast("Boveda actualizada", "Credenciales cifradas con DPAPI + Fernet.");
+          pushToast("Bóveda actualizada", "Credenciales cifradas con DPAPI + Fernet.");
         }}
         onSaveProvider={async (
           providerId: MultiCloudProviderId,

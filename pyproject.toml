@@ -21,6 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+multicloud = ["boto3>=1.35", "lightning-sdk"]
 dev = [
     "httpx>=0.28.0",
     "pytest>=8.3.0",
@@ -38,6 +39,9 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["core", "apps"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"ops/lightning_worker.py" = "ops/lightning_worker.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from math import ceil
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,7 +24,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import AwareDatetime, BaseModel, Field, StrictBool
 
 from apps.api.config import StudioSettings
 from apps.api.db.connection import StudioDatabase, utc_now_iso
@@ -43,6 +45,7 @@ from apps.api.services.media_scanner import (
 )
 from apps.api.services.modal_orchestrator import ModalOrchestrator
 from apps.api.services.vault import (
+    PROVIDER_KEYS,
     CredentialVault,
     ModalCredentialTestResult,
     VaultStatusResponse,
@@ -185,7 +188,23 @@ class AudioOnlyRemuxRequest(BaseModel):
     name: str = ""
 
 
+class ProviderUpdate(BaseModel, extra="forbid", allow_inf_nan=False):
+    enabled: StrictBool = False
+    credits_total_usd: float = Field(default=0, ge=0)
+    hard_cap_usd: float = Field(default=0, ge=0)
+    expires_at: AwareDatetime | None = None
+    max_concurrency: int = Field(default=1, gt=0, le=2**63 - 1, strict=True)
+    priority_override: int | None = Field(default=None, ge=-(2**63), le=2**63 - 1, strict=True)
+
+
 class VaultUpdateRequest(BaseModel):
+    LIGHTNING_USER_ID: str | None = None
+    LIGHTNING_API_KEY: str | None = None
+    UPCLOUD_S3_ACCESS_KEY_ID: str | None = None
+    UPCLOUD_S3_SECRET_ACCESS_KEY: str | None = None
+    CEREBRIUM_API_KEY: str | None = None
+    DAYTONA_API_KEY: str | None = None
+    DEEPGRAM_API_KEY: str | None = None
     MODAL_TOKEN_ID: str | None = None
     MODAL_TOKEN_SECRET: str | None = None
     HF_TOKEN: str | None = None
@@ -314,7 +333,7 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
-        if request.url.path.startswith("/api/vault/"):
+        if request.url.path.startswith(("/api/vault/", "/api/cloud/providers")):
             return JSONResponse(status_code=422, content={"detail": "Formato de credenciales invalido."})
         return await request_validation_exception_handler(request, exc)
 
@@ -1163,6 +1182,27 @@ def create_app(
     # ------------------------------------------------------------------
     # Cloud Status, Redeploy & 4-Stage Kill-Switch
     # ------------------------------------------------------------------
+
+    @app.get("/api/cloud/providers")
+    def get_cloud_providers() -> list[dict[str, Any]]:
+        configured = vault.configured_providers()
+        now = datetime.now(UTC)
+        rows = db.list_cloud_providers()
+        for row in rows:
+            row.pop("config_json")
+            expiry = datetime.fromisoformat(row["expires_at"]) if row["expires_at"] else None
+            row["days_to_expiration"] = ceil((expiry - now).total_seconds() / 86400) if expiry else None
+            row["expired"] = bool(expiry and expiry <= now)
+            row["credits_remaining_usd"] = max(0, row["credits_total_usd"] - row["credits_used_usd"])
+            row["configured"] = configured.get(row["provider_id"], False)
+        return rows
+
+    @app.put("/api/cloud/providers/{provider_id}")
+    def put_cloud_provider(provider_id: str, body: ProviderUpdate) -> dict[str, Any]:
+        if provider_id not in PROVIDER_KEYS:
+            raise HTTPException(404, "Proveedor desconocido")
+        db.upsert_cloud_provider(provider_id, **body.model_dump(mode="json", exclude_unset=True))
+        return next(row for row in get_cloud_providers() if row["provider_id"] == provider_id)
 
     @app.get("/api/cloud/status")
     async def get_cloud_status(live: bool = Query(default=False)) -> dict[str, Any]:

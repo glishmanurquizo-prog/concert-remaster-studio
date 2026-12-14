@@ -22,7 +22,14 @@ from core.vsr_cloud.providers.r2_store import (
     compute_file_sha256,
 )
 
+from .base import CloudWorkerProvider
+from .lightning_provider import LightningProvider
+from .modal_provider import ModalProvider
+
 __all__ = [
+    "CloudWorkerProvider",
+    "LightningProvider",
+    "ModalProvider",
     "InMemoryR2S3Client",
     "NEBIUS_GPU_PRESET",
     "NEBIUS_ONDEMAND_USD_H",

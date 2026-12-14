@@ -26,8 +26,10 @@ from pydantic import BaseModel, Field
 from core.process_utils import hidden_subprocess_kwargs
 
 _SECRET_PATTERN = re.compile(
-    r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_)[A-Za-z0-9._\-]{4,}"
-    r"|(?i:token|secret|password|api_key|secret_access_key|access_key_id)\s*[=:]\s*[^\s,;\"']+"
+    r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_|lit_sa_|dtn_|csk_)[A-Za-z0-9._\-]{4,}"
+    r"|(?i:bearer)\s+\S+"
+    r"|(?i:token(?:_id|_secret)?|secret|password|api_key|secret_access_key|access_key_id|lightning_user_id|x-amz-(?:signature|credential|security-token))"
+    r"""["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s,;&"']+)"""
 )
 
 
@@ -49,6 +51,13 @@ def redact_modal_cli_output(text: str, extra_env: dict[str, str] | None = None) 
             "NEBIUS_API_KEY",
             "R2_ACCESS_KEY_ID",
             "R2_SECRET_ACCESS_KEY",
+            "LIGHTNING_USER_ID",
+            "LIGHTNING_API_KEY",
+            "UPCLOUD_S3_ACCESS_KEY_ID",
+            "UPCLOUD_S3_SECRET_ACCESS_KEY",
+            "CEREBRIUM_API_KEY",
+            "DAYTONA_API_KEY",
+            "DEEPGRAM_API_KEY",
         )
     }
     for secret in sorted(filter(None, credentials), key=len, reverse=True):

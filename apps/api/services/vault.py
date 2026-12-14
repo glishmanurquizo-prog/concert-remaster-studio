@@ -31,6 +31,17 @@ from pydantic import BaseModel
 
 from core.vsr_cloud.modal_app import atomic_write_bytes
 
+PROVIDER_KEYS = {
+    "modal": ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"),
+    "nebius": ("NEBIUS_API_KEY", "NEBIUS_PROJECT_ID"),
+    "r2": ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"),
+    "lightning": ("LIGHTNING_API_KEY",),
+    "upcloud_s3": ("UPCLOUD_S3_ACCESS_KEY_ID", "UPCLOUD_S3_SECRET_ACCESS_KEY"),
+    "cerebrium": ("CEREBRIUM_API_KEY",),
+    "daytona": ("DAYTONA_API_KEY",),
+    "deepgram": ("DEEPGRAM_API_KEY",),
+}
+
 SUPPORTED_CREDENTIAL_KEYS: tuple[str, ...] = (
     "MODAL_TOKEN_ID",
     "MODAL_TOKEN_SECRET",
@@ -42,6 +53,12 @@ SUPPORTED_CREDENTIAL_KEYS: tuple[str, ...] = (
     "R2_ACCESS_KEY_ID",
     "R2_SECRET_ACCESS_KEY",
     "R2_BUCKET",
+    "LIGHTNING_USER_ID",
+    *PROVIDER_KEYS["lightning"],
+    *PROVIDER_KEYS["upcloud_s3"],
+    *PROVIDER_KEYS["cerebrium"],
+    *PROVIDER_KEYS["daytona"],
+    *PROVIDER_KEYS["deepgram"],
 )
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
@@ -239,6 +256,25 @@ class CredentialVault:
             json.dumps(envelope, indent=2).encode("utf-8"),
         )
         return self.get_masked_status()
+
+    def get_provider_env(self, provider_id: str) -> dict[str, str]:
+        """Restrict the child environment to one provider's credential slots."""
+        credentials = self.load_credentials()
+        keys = PROVIDER_KEYS[provider_id]
+        if not all(credentials.get(key) for key in keys):
+            return {}
+        if provider_id in ("upcloud_s3", "r2"):
+            prefix = provider_id.upper()
+            return {
+                "AWS_ACCESS_KEY_ID": credentials[f"{prefix}_ACCESS_KEY_ID"],
+                "AWS_SECRET_ACCESS_KEY": credentials[f"{prefix}_SECRET_ACCESS_KEY"],
+            }
+        return {key: credentials[key] for key in keys}
+
+    def configured_providers(self) -> dict[str, bool]:
+        credentials = self.load_credentials()
+        return {name: all(credentials.get(key) for key in keys)
+                for name, keys in PROVIDER_KEYS.items()}
 
     def get_masked_status(self) -> VaultStatusResponse:
         """Return safe ``configured: bool`` + masked suffix status (zero plaintext)."""

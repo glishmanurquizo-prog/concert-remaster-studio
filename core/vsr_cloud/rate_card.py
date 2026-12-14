@@ -48,6 +48,8 @@ class RateCard(BaseModel):
 
     source: RateCardSource = RateCardSource.LOCAL_VERIFIED
     effective_date: str = "2026-12-08"
+    lightning_ondemand_usd_per_hour: float = Field(default=4.64, gt=0)
+    lightning_interruptible_discount: float = Field(default=0.0, ge=0, lt=1)
     gpu_usd_per_sec: dict[str, float] = Field(
         default_factory=lambda: {
             "RTX-PRO-6000": 0.000942,

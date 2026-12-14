@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import sqlite3
 import time
 import uuid
@@ -128,8 +129,84 @@ class StudioDatabase:
             self._ensure_song_columns(conn)
             self._ensure_custom_finish_presets_table(conn)
             self._ensure_mastering_configs_table(conn)
+            conn.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS cloud_providers (
+                    provider_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+                    credits_total_usd REAL NOT NULL DEFAULT 0 CHECK(credits_total_usd >= 0),
+                    credits_used_usd REAL NOT NULL DEFAULT 0 CHECK(credits_used_usd >= 0),
+                    hard_cap_usd REAL NOT NULL DEFAULT 0 CHECK(hard_cap_usd >= 0),
+                    expires_at TEXT,
+                    max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency > 0),
+                    gpu_model TEXT NOT NULL DEFAULT '',
+                    vram_gb INTEGER NOT NULL DEFAULT 0 CHECK(vram_gb >= 0),
+                    priority_override INTEGER,
+                    config_json TEXT NOT NULL DEFAULT '{}'
+                );
+                INSERT OR IGNORE INTO cloud_providers(provider_id, gpu_model, vram_gb, max_concurrency)
+                VALUES ('modal','RTX-PRO-6000',96,10), ('lightning','RTX PRO 6000',96,2);
+                COMMIT;
+            """)
         finally:
             conn.close()
+
+    def list_cloud_providers(self) -> list[dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute("SELECT * FROM cloud_providers ORDER BY provider_id")
+            return [dict(row) | {"enabled": bool(row["enabled"])} for row in rows]
+
+    def upsert_cloud_provider(self, provider_id: str, **changes: Any) -> None:
+        allowed = {
+            "enabled",
+            "credits_total_usd",
+            "hard_cap_usd",
+            "expires_at",
+            "max_concurrency",
+            "gpu_model",
+            "vram_gb",
+            "priority_override",
+            "config_json",
+        }
+        if not changes.keys() <= allowed:
+            raise ValueError("Campo de proveedor no permitido")
+        for key in ("credits_total_usd", "hard_cap_usd"):
+            if key in changes and not math.isfinite(changes[key]):
+                raise ValueError("Importe no válido")
+        if changes.get("expires_at") is not None:
+            expiry = datetime.fromisoformat(changes["expires_at"])
+            if expiry.tzinfo is None:
+                raise ValueError("Falta zona horaria")
+            changes["expires_at"] = expiry.astimezone(UTC).isoformat()
+        if "config_json" in changes:
+            config = json.loads(changes["config_json"])
+            if (
+                not isinstance(config, dict)
+                or not config.keys() <= {"interruptible", "allow_on_demand_fallback"}
+                or not all(isinstance(v, bool) for v in config.values())
+            ):
+                raise ValueError("Configuración no permitida")
+        with self.write_tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO cloud_providers(provider_id) VALUES (?)", (provider_id,)
+            )
+            if changes:
+                assignments = ", ".join(f"{key}=?" for key in changes)
+                conn.execute(
+                    f"UPDATE cloud_providers SET {assignments} WHERE provider_id=?",
+                    (*changes.values(), provider_id),
+                )
+
+    def record_provider_spend(self, provider_id: str, amount_usd: float) -> None:
+        if not math.isfinite(amount_usd) or amount_usd < 0:
+            raise ValueError("Gasto no válido")
+        with self.write_tx() as conn:
+            updated = conn.execute(
+                "UPDATE cloud_providers SET credits_used_usd=ROUND(credits_used_usd+?, 12) WHERE provider_id=?",
+                (amount_usd, provider_id),
+            )
+            if not updated.rowcount:
+                raise KeyError(provider_id)
 
     def _ensure_mastering_configs_table(self, conn: sqlite3.Connection) -> None:
         """Idempotently ensure ``mastering_configs`` table exists on pre-existing SQLite DBs."""

@@ -102,8 +102,9 @@ from core.vsr_cloud.modal_app import (
 )
 from core.vsr_cloud.providers import ModalProvider
 from core.vsr_cloud.providers.base import SegmentDispatchRequest
+from core.vsr_cloud.providers.daytona_cpu import STAGE_SECONDS, DaytonaCPUProvider
 from core.vsr_cloud.providers.nebius_backend import NebiusBackend
-from core.vsr_cloud.rate_card import RateCard, load_rate_card
+from core.vsr_cloud.rate_card import RateCard, daytona_cost_usd, load_rate_card
 from core.vsr_cloud.trt_vae_decoder import (
     DEFAULT_VAE_DECODER_BACKEND,
     normalize_vae_decoder_backend,
@@ -470,7 +471,7 @@ class ModalOrchestrator:
             rows = conn.execute(
                 f"""
                 SELECT id, file_path, filename, duration_s, width, height, fps_num, fps_den,
-                       sar, dar, total_frames, segment_count_600f, source_type, staged_local_path
+                       sar, dar, total_frames, segment_count_600f, source_type, staged_local_path, post_seedvr2_unpad_json
                 FROM media_assets
                 WHERE id IN ({placeholders})
                 """,
@@ -549,6 +550,7 @@ class ModalOrchestrator:
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
         routing_mode: Literal["modal_only", "multicloud"] = "modal_only",
+        cpu_offload_mode: Literal["local", "daytona"] = "local",
         cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> dict[str, Any]:
@@ -564,7 +566,7 @@ class ModalOrchestrator:
         )
         preset = self._get_preset(preset_id)
         preset_mode = str(preset["config"].get("mode", "production"))
-        inputs, _ = self._build_estimate_inputs(
+        inputs, estimate_assets = self._build_estimate_inputs(
             asset_ids,
             temporal_policy=temporal_policy,
             enable_rife_vfi=enable_rife_vfi,
@@ -720,6 +722,41 @@ class ModalOrchestrator:
             if "unassigned" in breakdown:
                 allowed, http_status = False, 409
                 reasons.append("Hay segmentos sin proveedor elegible o saldo suficiente.")
+        if cpu_offload_mode == "daytona":
+            if preset_mode == "canary_129f":
+                raise ValueError("Daytona requiere un lote de producción")
+            for asset in estimate_assets:
+                unpad = json.loads(asset.get("post_seedvr2_unpad_json") or "{}") or {}
+                if any(unpad.get(side) for side in ("left", "right", "top", "bottom")):
+                    raise ValueError(
+                        "El recorte posterior requiere GPU y no admite concat con copia directa"
+                    )
+            stage_cost = daytona_cost_usd(STAGE_SECONDS * len(inputs))
+            cpu_cost = 2 * stage_cost
+            extra["cpu_offload_mode"] = "daytona"
+            extra.setdefault("provider_breakdown", {})["daytona"] = {
+                "estimated_usd": cpu_cost,
+                "disk_gib": 10,
+                "seconds_per_stage": STAGE_SECONDS,
+                "alerts": [],
+            }
+            est_dict["estimated_usd"] += cpu_cost - est_dict["stage1_usd"] - est_dict["seal_usd"]
+            est_dict.update(
+                stage1_usd=stage_cost,
+                seal_usd=stage_cost,
+                buffered_usd=est_dict["estimated_usd"] * policy.safety_margin,
+            )
+            try:
+                self.db.reserve_provider("daytona", cpu_cost * 1.15, check_only=True)
+            except ValueError as exc:
+                reasons.append(str(exc))
+            if not budget_override_ack and (
+                est_dict["buffered_usd"] > max_usd_cap
+                or spent_today + est_dict["buffered_usd"] > daily_cap
+            ):
+                reasons.append("Presupuesto insuficiente para el lote con Daytona")
+            if reasons:
+                allowed, http_status = False, 409
         return {
             **extra,
             "allowed": allowed,
@@ -784,6 +821,7 @@ class ModalOrchestrator:
         vsr_routing_mode: str = DEFAULT_VSR_ROUTING_MODE,
         vae_accel_mode: str = DEFAULT_VAE_ACCEL_MODE,
         routing_mode: Literal["modal_only", "multicloud"] = "modal_only",
+        cpu_offload_mode: Literal["local", "daytona"] = "local",
         cloud_provider: str = DEFAULT_CLOUD_PROVIDER,
         vae_decoder_backend: str = DEFAULT_VAE_DECODER_BACKEND,
     ) -> tuple[int, dict[str, Any]]:
@@ -828,6 +866,7 @@ class ModalOrchestrator:
             cinema_finish_overrides=clean_overrides or None,
             intelligence_level=resolved_intel,
             routing_mode=routing_mode,
+            cpu_offload_mode=cpu_offload_mode,
             vsr_routing_mode=norm_routing,
             vae_accel_mode=norm_vae_accel,
             cloud_provider=norm_provider,
@@ -875,9 +914,9 @@ class ModalOrchestrator:
                     estimated_usd, buffered_usd, actual_usd, budget_override_ack,
                     kill_switch_frozen, cinema_finish_preset, cinema_finish_base_preset, cinema_finish_overrides_json,
                     audio_profile, deliverables_json, vsr_routing_mode, vae_accel_mode,
-                    cloud_provider, vae_decoder_backend, routing_mode,
+                    cloud_provider, vae_decoder_backend, routing_mode, cpu_offload_mode,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -899,6 +938,7 @@ class ModalOrchestrator:
                     norm_provider,
                     norm_decoder_backend,
                     routing_mode,
+                    cpu_offload_mode,
                     now,
                     now,
                 ),
@@ -1013,6 +1053,8 @@ class ModalOrchestrator:
             self._batch_started_mono[batch_id] = time.monotonic()
             await self.ws_hub.emit_log(
                 "STAGE-1",
+                f"[STAGE-1] Subiendo origen del lote '{batch_id}' a ArtifactStore para Daytona."
+                if cpu_offload_mode == "daytona" else
                 f"[SUBIENDO_VOLUME] Preparando y subiendo origen del lote '{batch_id}' a Modal Volume v2.",
             )
             await self.ws_hub.emit(
@@ -1030,6 +1072,8 @@ class ModalOrchestrator:
                 full_timeout_override_s=self._full_upload_timeout_s,
             )
 
+            if cpu_offload_mode == "daytona":
+                upload_timeout_s += STAGE_SECONDS * len(assets)
             if multicloud:
                 upload_timeout_s += 3600 * len(created_segments)
             finish_dispatch_label = format_cinema_finish_log_label(
@@ -1825,6 +1869,9 @@ class ModalOrchestrator:
                 s_job = seg_job_ids.get(seg_id, batch_id)
                 pending_indices_by_job.setdefault(s_job, []).append(int(seg_idx))
 
+            with self.db.read_conn() as conn:
+                mode = conn.execute("SELECT routing_mode,cpu_offload_mode FROM batches WHERE id=?", (batch_id,)).fetchone()
+            remote_cpu = mode["cpu_offload_mode"] == "daytona"
             if (not canary) and assets:
                 # Upload deduplicated origins and dispatch stage1_prepare_chunks IN PARALLEL across all songs.
                 stage1_specs: list[tuple[str, str, int, int, int]] = []
@@ -1832,6 +1879,11 @@ class ModalOrchestrator:
                     song_job_id = f"{batch_id}/{src['id']}" if multi_song else batch_id
                     pending_for_song = pending_indices_by_job.get(song_job_id, [])
                     if skip_stage1_if_ready and not pending_for_song:
+                        continue
+                    if remote_cpu:
+                        if not dispatch_allowed():
+                            return spawned
+                        self._daytona_stage1(src, song_job_id, vsr_routing_mode, skip_stage1_if_ready)
                         continue
                     if skip_stage1_if_ready and self._stage1_ready_on_volume(
                         song_job_id, pending_for_song, client=client
@@ -1913,11 +1965,9 @@ class ModalOrchestrator:
                                 fut.result()
 
             if not canary:
-                with self.db.read_conn() as conn:
-                    mode = conn.execute("SELECT routing_mode FROM batches WHERE id=?", (batch_id,)).fetchone()
                 if mode and mode["routing_mode"] == "multicloud":
                     return self._dispatch_multicloud(
-                        batch_id, segments, seg_job_ids, client, dispatch_allowed, event_loop,
+                        batch_id, segments, seg_job_ids, client, dispatch_allowed, event_loop, remote_cpu=remote_cpu,
                         cinema_finish_preset=cinema_finish_preset,
                         cinema_finish_overrides=cinema_finish_overrides,
                         cinema_finish_profile_name=cinema_finish_profile_name or cinema_finish_preset,
@@ -2010,10 +2060,94 @@ class ModalOrchestrator:
                     spawned.append(call_id)
         return spawned
 
+    def _daytona_resources(self) -> tuple[DaytonaCPUProvider, dict[str, str]]:
+        key = self.vault.get_provider_env("daytona").get("DAYTONA_API_KEY", "")
+        if not key:
+            raise ValueError("Falta la clave de Daytona")
+        return DaytonaCPUProvider(self.db, key), storage_env(self.vault)
+
+    def _daytona_stage1(self, src: dict[str, Any], job: str, routing: str, resume: bool) -> None:
+        provider, env = self._daytona_resources()
+        store = artifact_store(env)
+        if resume and store.exists(f"{job}/stage1_manifest.json"):
+            return
+        source_key = f"{job}/source.media"
+        store.upload_file(self._resolve_asset_local_path(src), source_key)
+        batch_id = job.split("/")[0]
+        with self.db.read_conn() as conn:
+            song = conn.execute(
+                "SELECT id FROM songs WHERE batch_id=? AND asset_id=?", (batch_id, src["id"])
+            ).fetchone()
+        telemetry = provider.run_stage1_remote(
+            {
+                "batch_id": batch_id,
+                "song_id": song["id"],
+                "job_id": job,
+                "source_key": source_key,
+                "total_frames": int(src["total_frames"]),
+                "fps_num": int(src["fps_num"]),
+                "fps_den": int(src["fps_den"]),
+                "vsr_routing_mode": routing,
+                "mirror_modal": True,
+            },
+            env | self.vault.get_modal_subprocess_env(),
+        )
+        self._log_stage1_sync(f"Daytona Stage 1 completado en {telemetry['elapsed_s']:.1f}s")
+
+    def _daytona_stage3(
+        self,
+        job: str,
+        rec: dict[str, Any],
+        indices: list[int],
+        modal_indices: list[int],
+        dest: Path,
+        stem: str,
+    ) -> dict[str, Any]:
+        provider, env = self._daytona_resources()
+        store = artifact_store(env)
+        telemetry = provider.run_stage3_audio_qa_remote(
+            {
+                "job_id": job,
+                "batch_id": rec["batch_id"],
+                "song_id": rec["id"],
+                "source_key": f"{job}/source.media",
+                "segment_count": len(indices),
+                "modal_indices": modal_indices,
+                "audio_profile": rec["audio_profile"],
+                "enable_rife": bool(rec["enable_rife_vfi"]),
+            },
+            env | (self.vault.get_modal_subprocess_env() if modal_indices else {}),
+        )
+        report = dest / "qa_report.json"
+        mp4, mkv = dest / f"{stem}.mp4", dest / f"{stem}.mkv"
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            root = Path(tmp)
+            store.download_file(f"{job}/final/qa_report.json", root / report.name)
+            qa = json.loads((root / report.name).read_text(encoding="utf-8"))
+            if qa["verdict"] != "PASS" or qa["exit_code"] != 0 or qa["song_id"] != rec["id"]:
+                raise ValueError("Informe QA inválido")
+            for target in (mp4, mkv):
+                store.download_file(f"{job}/final/master{target.suffix}", root / target.name)
+                if not (root / target.name).stat().st_size:
+                    raise ValueError("Máster vacío")
+            for target in (mp4, mkv):
+                os.replace(root / target.name, target)
+            qa.update(report_path=str(report), video_path=str(mp4), premaster_path=None)
+            atomic_write_bytes(report, json.dumps(qa, ensure_ascii=False).encode())
+        tel = json.loads(rec["telemetry_json"] or "{}")
+        tel.update(daytona=telemetry, audio_sync=qa["audio_sync"])
+        with self.db.write_tx() as conn:
+            if self.db.is_kill_switch_frozen(conn):
+                raise RuntimeError("Cola detenida")
+            conn.execute("""UPDATE songs SET output_mkv_path=?,output_mp4_path=?,qa_report_path=?,
+                telemetry_json=?,updated_at=? WHERE id=?""",
+                (str(mkv),str(mp4),str(report),json.dumps(tel),utc_now_iso(),rec["id"]))
+        return qa
+
     def _dispatch_multicloud(
         self, batch_id: str, segments: list[tuple[str, int, int, int]],
         jobs: dict[str, str], client: modal.Client | None,
-        allowed: Callable[[], bool], event_loop: asyncio.AbstractEventLoop | None, **options: Any,
+        allowed: Callable[[], bool], event_loop: asyncio.AbstractEventLoop | None, remote_cpu: bool = False, **options: Any,
     ) -> list[str]:
         env = storage_env(self.vault)
         store = artifact_store(env)
@@ -2027,7 +2161,7 @@ class ModalOrchestrator:
             modal_env=self.vault.get_modal_subprocess_env(),
         )
         providers = [ModalProvider(executor=executor, sdk=sdk), *external_providers(self.db, self.vault, env)]
-        dispatcher = MultiCloudDispatcher(self.db, providers, store)
+        dispatcher = MultiCloudDispatcher(self.db, providers, store, remote_cpu=remote_cpu)
         manifests: dict[str, dict[str, Any]] = {}
         requests = {}
         rate = self.get_rate_card()
@@ -2036,7 +2170,10 @@ class ModalOrchestrator:
             for seg, idx, width, height in segments:
                 job = jobs.get(seg, batch_id)
                 if job not in manifests:
-                    self.download_remote_file_atomic(f"{job}/stage1_manifest.json", path, client=client)
+                    if remote_cpu:
+                        store.download_file(f"{job}/stage1_manifest.json", path)
+                    else:
+                        self.download_remote_file_atomic(f"{job}/stage1_manifest.json", path, client=client)
                     manifests[job] = json.loads(path.read_text(encoding="utf-8"))
                 manifest = manifests[job]
                 chunk = manifest["chunks"][idx]
@@ -2054,6 +2191,8 @@ class ModalOrchestrator:
                 requests[seg] = SegmentDispatchRequest(job, idx, f"{job}/segments", scale, duration, config)
 
         def sync(req: SegmentDispatchRequest, mode: str) -> None:
+            if remote_cpu:
+                return
             prefix = f"{req.artifact_prefix}/seg_{req.segment_id:04d}"
             suffixes = [".mp4"]
             if req.config["enable_rife"]:
@@ -2083,6 +2222,8 @@ class ModalOrchestrator:
                 raise RuntimeError("Cola detenida")
             key = f"{req.artifact_prefix}/seg_{req.segment_id:04d}.mkv"
             if not store.exists(key.removesuffix(".mkv") + ".done.json") and not store.exists(key):
+                if remote_cpu:
+                    raise RuntimeError("Segmento de Daytona ausente en ArtifactStore")
                 with tempfile.TemporaryDirectory() as scratch:
                     path = Path(scratch) / "input.mkv"
                     self.download_remote_file_atomic(key, path, client=client)
@@ -3428,7 +3569,7 @@ class ModalOrchestrator:
                 """
                 SELECT s.id, s.batch_id, s.asset_id, s.status, s.temporal_policy,
                        s.enable_rife_vfi, s.telemetry_json, s.total_segments,
-                       b.audio_profile, b.deliverables_json, b.name AS batch_name, b.preset_id,
+                       b.cpu_offload_mode, b.routing_mode, b.audio_profile, b.deliverables_json, b.name AS batch_name, b.preset_id,
                        a.filename, a.file_path, a.staged_local_path, a.source_type,
                        a.width, a.height, a.fps_num, a.fps_den, a.sar, a.dar,
                        a.total_frames, a.post_seedvr2_unpad_json
@@ -3446,7 +3587,7 @@ class ModalOrchestrator:
             ).fetchone()
             batch_song_cnt = int(batch_song_cnt_row["c"] or 1) if batch_song_cnt_row else 1
             seg_rows = conn.execute(
-                "SELECT segment_index FROM segments WHERE song_id = ? ORDER BY segment_index ASC",
+                "SELECT segment_index, provider_id FROM segments WHERE song_id = ? ORDER BY segment_index ASC",
                 (song_id,),
             ).fetchall()
 
@@ -3492,6 +3633,19 @@ class ModalOrchestrator:
                 parsed_deliv = json.loads(str(rec["deliverables_json"]))
                 if isinstance(parsed_deliv, list) and parsed_deliv:
                     deliverables = [str(x) for x in parsed_deliv]
+
+        if rec["cpu_offload_mode"] == "daytona":
+            if post_unpad:
+                raise ValueError("Daytona no admite recorte con copia directa")
+            self._batch_phases[batch_id] = "SELLADO_STAGE3"
+            modal_indices = [int(r["segment_index"]) for r in seg_rows
+                             if rec["routing_mode"] == "modal_only" or r["provider_id"] == "modal"]
+            qa = await asyncio.to_thread(self._daytona_stage3,song_job_id,rec,seg_indices,
+                                         modal_indices,dest_dir,master_stem)
+            await self.ws_hub.emit("qa.ready",{"song_id":song_id,"batch_id":batch_id,"verdict":qa["verdict"],
+                "exit_code":qa["exit_code"],"report_path":qa["report_path"]},tag="QA")
+            return await self._complete_song(batch_id, song_id, raw_name, dest_dir/f"{master_stem}.mkv",
+                dest_dir/f"{master_stem}.mp4", qa["audio_sync"], qa)
 
         concat_lines = [
             f"file '/work/{song_job_id}/segments/seg_{idx:04d}.mp4'\n"
@@ -3797,6 +3951,13 @@ class ModalOrchestrator:
                     level="WARN",
                 )
 
+        return await self._complete_song(batch_id, song_id, raw_name, final_mkv_path,
+                                         final_mp4_path, audio_sync_block, qa_report_dict)
+
+    async def _complete_song(self, batch_id: str, song_id: str, raw_name: str,
+                             final_mkv_path: Path | None, final_mp4_path: Path | None,
+                             audio_sync_block: dict[str, Any] | None,
+                             qa_report_dict: dict[str, Any] | None) -> dict[str, Any]:
         # 4. Mark song done; if all songs in batch are done, mark batch done (COMPLETADO)
         done_now = utc_now_iso()
         batch_completed = False

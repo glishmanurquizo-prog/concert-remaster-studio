@@ -19,6 +19,7 @@ from core.vsr_cloud.artifact_store import ArtifactStore, S3ArtifactStore
 from core.vsr_cloud.provider_router import ProviderRouter
 from core.vsr_cloud.providers import CerebriumProvider, CloudWorkerProvider, LightningProvider
 from core.vsr_cloud.providers.base import ProviderBudgetState, SegmentDispatchRequest
+from core.vsr_cloud.providers.daytona_cpu import DaytonaCPUProvider
 
 TAGS = {"modal": "MOD", "cerebrium": "CRB", "lightning": "LGT"}
 
@@ -82,6 +83,15 @@ def external_providers(
                 if row["provider_run_id"]:
                     registered.append(row["provider_run_id"])
     providers: list[CloudWorkerProvider] = []
+    if shutdown:
+        with db.read_conn() as conn:
+            pending = conn.execute("SELECT 1 FROM provider_reservations WHERE provider_id='daytona'").fetchone()
+        try:
+            key = vault.get_provider_env("daytona").get("DAYTONA_API_KEY", "") if vault else ""
+        except Exception:
+            key = ""
+        if key or pending or "daytona" in rows or "daytona" in runs:
+            providers.append(DaytonaCPUProvider(db, key))
     if "cerebrium" in rows or "cerebrium" in runs:
         try:
             creds = vault.load_credentials() if vault else {}
@@ -129,6 +139,7 @@ class MultiCloudDispatcher:
         *,
         max_retries: int = 2,
         poll_s: float = 2,
+        remote_cpu: bool = False,
     ):
         self.db = db
         self.router = ProviderRouter(providers)
@@ -136,6 +147,7 @@ class MultiCloudDispatcher:
         self.store = store
         self.max_retries = max_retries
         self.poll_s = poll_s
+        self.remote_cpu = remote_cpu
 
     def _budgets(self) -> dict[str, ProviderBudgetState]:
         states = {}
@@ -286,6 +298,11 @@ class MultiCloudDispatcher:
                     break
                 time.sleep(self.poll_s)
             if status == "completed" and key == "modal":
+                if self.remote_cpu:
+                    # The Stage 3 sandbox transfers and checks the committed Volume artifacts.
+                    if data.get("job_id") != req.job_id or data.get("segment_index") != req.segment_id:
+                        raise ValueError("Respuesta de Modal incompatible")
+                    return status
                 sync(req, "modal")
             marker = self._marker(req)
             if marker is not None:

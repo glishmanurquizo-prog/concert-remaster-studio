@@ -25,22 +25,22 @@ from pydantic import BaseModel, Field
 
 from core.process_utils import hidden_subprocess_kwargs
 
-_cerebrium_secrets: tuple[str, ...] = ()
+_provider_secrets: tuple[str, ...] = ()
 
 
-def register_cerebrium_secrets(credentials: dict[str, str]) -> None:
+def register_provider_secrets(credentials: dict[str, str]) -> None:
     """Cover opaque bearer values even if a library logs them without a field name."""
-    global _cerebrium_secrets
-    _cerebrium_secrets = tuple(sorted({
-        credentials[k] for k in ("CEREBRIUM_API_KEY", "CEREBRIUM_SERVICE_ACCOUNT_TOKEN")
+    global _provider_secrets
+    _provider_secrets = tuple(sorted({
+        credentials[k] for k in ("CEREBRIUM_API_KEY", "CEREBRIUM_SERVICE_ACCOUNT_TOKEN", "DAYTONA_API_KEY", "DEEPGRAM_API_KEY")
         if credentials.get(k)
     }, key=len, reverse=True))
 
 
 _SECRET_PATTERN = re.compile(
     r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_|lit_sa_|dtn_|csk_|csa_|csat_|cst_)[A-Za-z0-9._\-]{4,}"
-    r"|(?i:bearer)\s+\S+"
-    r"|(?i:cerebrium_service_account_token|cerebrium_api_key|token(?:_id|_secret)?|secret|password|api_key|secret_access_key|access_key_id|lightning_user_id|x-amz-(?:signature|credential|security-token))"
+    r"|(?i:bearer|token)\s+\S+"
+    r"|(?i:daytona_api_key|deepgram_api_key|cerebrium_service_account_token|cerebrium_api_key|token(?:_id|_secret)?|secret|password|api_key|secret_access_key|access_key_id|lightning_user_id|x-amz-(?:signature|credential|security-token))"
     r"""["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s,;&"']+)"""
 )
 
@@ -49,7 +49,7 @@ def redact_secrets(text: str) -> str:
     """Redact Modal, HuggingFace, RunPod, and Google OAuth tokens from logs/telemetry."""
     if not text:
         return text
-    for value in _cerebrium_secrets:
+    for value in _provider_secrets:
         text = text.replace(value, "[REDACTED]")
     return _SECRET_PATTERN.sub("[REDACTED]", text)
 

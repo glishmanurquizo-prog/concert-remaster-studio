@@ -150,7 +150,10 @@ class StudioDatabase:
                 );
                 INSERT OR IGNORE INTO cloud_providers(provider_id, gpu_model, vram_gb, max_concurrency)
                 VALUES ('modal','RTX-PRO-6000',96,10), ('lightning','RTX PRO 6000',96,2),
-                       ('cerebrium','L40S',48,5);
+                       ('cerebrium','L40S',48,5), ('daytona','',0,1), ('deepgram','',0,1);
+                CREATE TABLE IF NOT EXISTS provider_reservations (
+                    id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, amount REAL NOT NULL
+                );
                 COMMIT;
             """)
         finally:
@@ -203,6 +206,57 @@ class StudioDatabase:
                 conn.execute(
                     f"UPDATE cloud_providers SET {assignments} WHERE provider_id=?",
                     (*changes.values(), provider_id),
+                )
+
+    def reserve_provider(self, provider_id: str, amount: float, *, check_only: bool = False) -> str:
+        if not math.isfinite(amount) or amount <= 0:
+            raise ValueError("Reserva no válida")
+        token = uuid.uuid4().hex
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM cloud_providers WHERE provider_id=?", (provider_id,)
+            ).fetchone()
+            if not row or not row["enabled"] or self.is_kill_switch_frozen(conn):
+                raise ValueError(f"{provider_id} deshabilitado o cola detenida")
+            if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
+                raise ValueError(f"Créditos vencidos para {provider_id}")
+            held = conn.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM provider_reservations WHERE provider_id=?",
+                (provider_id,),
+            ).fetchone()[0]
+            cap = min(row["hard_cap_usd"], row["credits_total_usd"] or row["hard_cap_usd"])
+            if round(row["credits_used_usd"] + held + amount, 12) > cap:
+                raise ValueError(f"Saldo insuficiente o hard_cap_usd excedido para {provider_id}")
+            if not check_only:
+                conn.execute(
+                    "INSERT INTO provider_reservations VALUES (?,?,?)", (token, provider_id, amount)
+                )
+        return token
+
+    def settle_provider(
+        self,
+        token: str,
+        amount: float,
+        *,
+        stage: str = "subtitles",
+        duration_s: float = 0,
+        batch_id: str | None = None,
+        song_id: str | None = None,
+    ) -> None:
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "DELETE FROM provider_reservations WHERE id=? RETURNING provider_id", (token,)
+            ).fetchone()
+            if row and amount:
+                self.record_provider_spend(row["provider_id"], amount, conn=conn)
+                self.record_cost_entry_once(
+                    conn=conn,
+                    provider=row["provider_id"],
+                    stage=stage,
+                    usd_amount=amount,
+                    duration_s=duration_s,
+                    batch_id=batch_id,
+                    song_id=song_id,
                 )
 
     def record_provider_spend(
@@ -273,6 +327,7 @@ class StudioDatabase:
             ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("audio_profile", "TEXT NOT NULL DEFAULT 'purista'"),
             ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
+            ("cpu_offload_mode", "TEXT NOT NULL DEFAULT 'local'"),
             ("routing_mode", "TEXT NOT NULL DEFAULT 'modal_only'"),
             ("vsr_routing_mode", "TEXT NOT NULL DEFAULT 'fixed_2_5x'"),
             ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'eager'"),
@@ -297,6 +352,9 @@ class StudioDatabase:
         additions = (
             ("canary_start_sec", "REAL NOT NULL DEFAULT 0.0"),
             ("qa_report_path", "TEXT"),
+            ("subtitle_srt_path", "TEXT"),
+            ("subtitle_vtt_path", "TEXT"),
+            ("subtitle_metadata_json", "TEXT"),
             ("telemetry_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("input_relpath", "TEXT"),
         )
@@ -1208,6 +1266,7 @@ class StudioDatabase:
                 """
                 UPDATE songs
                 SET output_mp4_path = NULL, output_mkv_path = NULL, qa_report_path = NULL,
+                    subtitle_srt_path = NULL, subtitle_vtt_path = NULL, subtitle_metadata_json = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,

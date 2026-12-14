@@ -149,7 +149,14 @@ class MasteringConfigUpsertRequest(BaseModel):
     allow_overwrite: bool = True
 
 
+class SubtitleRequest(BaseModel):
+    language: str = Field(default="es", pattern=r"^(multi|[a-z]{2,3}(-[A-Za-z]{2,4})?)$")
+    model: Literal["nova-3"] = "nova-3"
+    formats: list[Literal["srt", "vtt"]] = Field(default_factory=lambda: ["srt", "vtt"], min_length=1, max_length=2)
+
+
 class BatchEstimateRequest(BaseModel):
+    cpu_offload_mode: Literal["local", "daytona"] = "local"
     routing_mode: Literal["modal_only", "multicloud"] = "modal_only"
     asset_ids: list[str] = Field(default_factory=list)
     preset_id: str = "archival-45m-oklab-10bit"
@@ -722,6 +729,77 @@ def create_app(
             raise HTTPException(status_code=404, detail="Activo no encontrado.")
         return {"deleted": True, "asset_id": asset_id}
 
+    def subtitle_song(song_id: str) -> dict[str, Any]:
+        with db.read_conn() as conn:
+            row = conn.execute(
+                """SELECT output_mkv_path,output_mp4_path,subtitle_srt_path,
+                subtitle_vtt_path,subtitle_metadata_json FROM songs WHERE id=?""",
+                (song_id,),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "Canción no encontrada")
+        return dict(row)
+
+    @app.get("/api/songs/{song_id}/subtitles")
+    def get_subtitles(song_id: str) -> dict[str, Any]:
+        row = subtitle_song(song_id)
+        metadata = json.loads(row["subtitle_metadata_json"] or "{}")
+        paths = {fmt + "_path": row[f"subtitle_{fmt}_path"] for fmt in ("srt", "vtt")}
+        files = [Path(p) for p in paths.values() if p]
+        status = "ready" if files and all(p.is_file() for p in files) else "missing"
+        return {**metadata, **paths, "song_id": song_id, "status": status}
+
+    @app.post("/api/songs/{song_id}/subtitles")
+    def post_subtitles(song_id: str, body: SubtitleRequest) -> dict[str, Any]:
+        from core.audio_master.subtitles_deepgram import generate_subtitles
+
+        row = subtitle_song(song_id)
+        master = next(
+            (
+                Path(p)
+                for p in (row["output_mkv_path"], row["output_mp4_path"])
+                if p and Path(p).is_file()
+            ),
+            None,
+        )
+        if master is None:
+            raise HTTPException(409, "No hay máster disponible")
+        try:
+            key = vault.get_provider_env("deepgram").get("DEEPGRAM_API_KEY", "")
+            summary = generate_subtitles(
+                master,
+                db=db,
+                api_key=key,
+                song_id=song_id,
+                language=body.language,
+                formats=tuple(body.formats),
+            )
+        except ValueError:
+            raise HTTPException(
+                409, "Compruebe el saldo, la vigencia, la clave y el audio de Deepgram"
+            ) from None
+        except RuntimeError as exc:
+            if str(exc).startswith("Falta deepgram-sdk"):
+                raise HTTPException(
+                    503, "Falta deepgram-sdk. Se requiere el extra deepgram."
+                ) from None
+            raise HTTPException(502, "No se pudo transcribir el audio") from None
+        except Exception:
+            raise HTTPException(502, "No se pudieron generar los subtítulos") from None
+        with db.write_tx() as conn:
+            conn.execute(
+                """UPDATE songs SET subtitle_srt_path=?, subtitle_vtt_path=?,
+                subtitle_metadata_json=?,updated_at=? WHERE id=?""",
+                (
+                    summary["srt_path"],
+                    summary["vtt_path"],
+                    json.dumps(summary),
+                    utc_now_iso(),
+                    song_id,
+                ),
+            )
+        return get_subtitles(song_id)
+
     @app.delete("/api/library/songs/{song_id}")
     async def delete_library_song(song_id: str) -> dict[str, Any]:
         """Remove a song/asset from the SQLite library without deleting files on disk."""
@@ -1024,6 +1102,7 @@ def create_app(
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
                 routing_mode=body.routing_mode,
+                cpu_offload_mode=body.cpu_offload_mode,
                 vsr_routing_mode=body.vsr_routing_mode,
                 vae_accel_mode=body.vae_accel_mode,
                 cloud_provider=body.cloud_provider,
@@ -1054,6 +1133,7 @@ def create_app(
                 audio_profile=body.audio_profile,
                 deliverables=list(body.deliverables),
                 routing_mode=body.routing_mode,
+                cpu_offload_mode=body.cpu_offload_mode,
                 vsr_routing_mode=body.vsr_routing_mode,
                 vae_accel_mode=body.vae_accel_mode,
                 cloud_provider=body.cloud_provider,

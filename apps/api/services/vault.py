@@ -29,7 +29,7 @@ import modal
 from cryptography.fernet import Fernet
 from pydantic import BaseModel
 
-from core.vsr_cloud.kill_switch import register_cerebrium_secrets
+from core.vsr_cloud.kill_switch import register_provider_secrets
 from core.vsr_cloud.modal_app import atomic_write_bytes
 
 PROVIDER_KEYS = {
@@ -223,7 +223,7 @@ class CredentialVault:
         plaintext = Fernet(fernet_key).decrypt(ciphertext)
         data = json.loads(plaintext.decode("utf-8"))
         credentials = {str(k): str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
-        register_cerebrium_secrets(credentials)
+        register_provider_secrets(credentials)
         return credentials
 
     def save_credentials(self, updates: dict[str, str | None]) -> VaultStatusResponse:

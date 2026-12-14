@@ -9,10 +9,26 @@ truth, with optional live refresh when a higher-tier workspace exposes billing A
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+
+def daytona_cost_usd(seconds: float, cpu: int = 8, memory_gb: int = 16, disk_gib: int = 10) -> float:
+    """Conservatively bill the entire allocated disk, without assuming a free tier."""
+    if cpu <= 0 or memory_gb <= 0 or disk_gib < 0 or seconds < 0:
+        raise ValueError("Recursos Daytona inválidos")
+    hourly = Decimal("0.0504") * cpu + Decimal("0.0162") * memory_gb + Decimal("0.000108") * disk_gib
+    return float(hourly * Decimal(str(seconds)) / 3600)
+
+
+def deepgram_cost_usd(seconds: float, language: str = "es") -> float:
+    if seconds <= 0:
+        raise ValueError("Duración de audio inválida")
+    rate = Decimal("0.0052" if language == "multi" else "0.0043")
+    return float(rate * Decimal(str(seconds)) / 60)
 
 
 class RateCardSource(StrEnum):

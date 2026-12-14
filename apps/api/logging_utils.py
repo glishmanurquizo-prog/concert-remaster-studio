@@ -15,6 +15,10 @@ class SecretRedactingFilter(logging.Filter):
         record.args = ()
         if record.exc_info:
             record.exc_text = redact_secrets(logging.Formatter().formatException(record.exc_info))
+        elif record.exc_text:
+            record.exc_text = redact_secrets(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_secrets(record.stack_info)
         return True
 
 

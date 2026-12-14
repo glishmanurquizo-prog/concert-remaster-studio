@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   BatchDetail,
+  CloudProviderState,
   GpuSlotSnapshot,
   GpuSmokeTestResult,
   LogEntry,
@@ -14,9 +15,11 @@ interface MonitorPanelProps {
   slots: GpuSlotSnapshot[];
   batches: BatchDetail[];
   logs: LogEntry[];
+  cloudProviders: CloudProviderState[];
   liveContainers: number | null;
   killSwitchFrozen: boolean;
   studioOps: StudioOpsMap;
+  onOpenVaultProviders: () => void;
   onResumeBatch: (batchId: string) => Promise<void>;
   onRetryBatch: (batchId: string) => Promise<void>;
   onDeleteBatch: (batchId: string, force?: boolean) => Promise<void>;
@@ -32,6 +35,34 @@ interface MonitorPanelProps {
 }
 
 const LOG_TAGS: LogTag[] = ["TODOS", "STAGE-1", "GPU", "STAGE-3", "QA", "KILLSWITCH", "SYSTEM"];
+
+const PROVIDER_SHORT_TAG: Record<string, string> = {
+  modal: "MOD",
+  lightning: "LGT",
+  cerebrium: "CRB",
+  daytona: "DAY",
+  deepgram: "DGP",
+};
+
+const PROVIDER_DISPLAY_NAME: Record<string, string> = {
+  modal: "Modal",
+  lightning: "Lightning AI",
+  cerebrium: "Cerebrium",
+  daytona: "Daytona",
+  deepgram: "Deepgram",
+};
+
+function resolveProviderTag(providerId?: string | null, role?: string | null): string | null {
+  if (providerId) {
+    const key = providerId.toLowerCase();
+    return PROVIDER_SHORT_TAG[key] ?? providerId.slice(0, 3).toUpperCase();
+  }
+  if (role) {
+    const match = role.match(/\[(MOD|LGT|CRB|DAY|DGP)\]/i);
+    if (match) return match[1].toUpperCase();
+  }
+  return null;
+}
 
 function logTagColor(tag: string): string {
   switch (tag.toUpperCase()) {
@@ -262,9 +293,11 @@ export function MonitorPanel({
   slots,
   batches,
   logs,
+  cloudProviders,
   liveContainers,
   killSwitchFrozen,
   studioOps,
+  onOpenVaultProviders,
   onResumeBatch,
   onRetryBatch,
   onDeleteBatch,
@@ -859,12 +892,84 @@ export function MonitorPanel({
           </span>
         </div>
 
+        {/* Compact Multi-Cloud Enabled Providers Strip */}
+        {cloudProviders.length > 0 && (
+          <div
+            className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl px-3 py-2 text-xs"
+            style={{
+              background: "var(--glass-card-bg)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="font-display text-[11px] font-semibold"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                Proveedores activos:
+              </span>
+              {cloudProviders.filter((p) => p.enabled).length === 0 ? (
+                <span className="font-mono-tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  Ninguno habilitado en FinOps
+                </span>
+              ) : (
+                cloudProviders
+                  .filter((p) => p.enabled)
+                  .map((p) => {
+                    const tag = PROVIDER_SHORT_TAG[p.provider_id] ?? p.provider_id.toUpperCase();
+                    const expiringSoon =
+                      p.expired ||
+                      (p.days_to_expiration !== null && p.days_to_expiration <= 14);
+                    return (
+                      <span
+                        key={p.provider_id}
+                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px]"
+                        style={{
+                          background: expiringSoon
+                            ? "var(--accent-indigo-soft-bg)"
+                            : "var(--accent-soft-bg)",
+                          border: "1px solid var(--border-subtle)",
+                          color: "var(--text-strong)",
+                        }}
+                        title={`${PROVIDER_DISPLAY_NAME[p.provider_id] ?? p.provider_id}: restante $${p.credits_remaining_usd.toFixed(2)} USD`}
+                      >
+                        <span className="font-bold" style={{ color: "var(--accent-blue)" }}>
+                          [{tag}]
+                        </span>
+                        <span>${p.credits_remaining_usd.toFixed(2)}</span>
+                        {p.days_to_expiration !== null && (
+                          <span
+                            style={{
+                              color: expiringSoon
+                                ? "var(--accent-indigo)"
+                                : "var(--text-muted)",
+                            }}
+                          >
+                            · {p.expired ? "vencido" : `${p.days_to_expiration}d`}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={onOpenVaultProviders}
+              className="btn-expressive h-7 px-2.5 text-[11px]"
+            >
+              Saldos y Vencimientos
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5 xl:grid-cols-10">
           {slots.map((slot) => {
             const isRemoteGpu =
               (slot.status === "running" || slot.status === "sealing") &&
               Boolean(slot.modal_call_id);
             const isLocalUpload = slot.status === "uploading";
+            const slotProviderTag = resolveProviderTag(null, slot.role);
             return (
               <div
                 key={slot.slot_index}
@@ -872,19 +977,32 @@ export function MonitorPanel({
                   isRemoteGpu || isLocalUpload ? "glass-card-active" : "glass-card"
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span
-                    className="text-xs font-bold"
-                    style={{
-                      color: isRemoteGpu
-                        ? "var(--accent-blue)"
-                        : isLocalUpload
-                        ? "var(--accent-indigo)"
-                        : "var(--text-strong)",
-                    }}
-                  >
-                    S{String(slot.slot_index).padStart(2, "0")}
-                  </span>
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1">
+                    <span
+                      className="text-xs font-bold"
+                      style={{
+                        color: isRemoteGpu
+                          ? "var(--accent-blue)"
+                          : isLocalUpload
+                          ? "var(--accent-indigo)"
+                          : "var(--text-strong)",
+                      }}
+                    >
+                      S{String(slot.slot_index).padStart(2, "0")}
+                    </span>
+                    {slotProviderTag && (
+                      <span
+                        className="rounded px-1 py-0.2 text-[9px] font-bold"
+                        style={{
+                          background: "var(--accent-soft-bg)",
+                          color: "var(--accent-cyan)",
+                        }}
+                      >
+                        [{slotProviderTag}]
+                      </span>
+                    )}
+                  </div>
                   <span className={isRemoteGpu ? "pulse-dot" : "pulse-dot-idle"} />
                 </div>
                 <div
@@ -1197,12 +1315,43 @@ export function MonitorPanel({
                             }}
                           >
                             <div className="flex items-center justify-between gap-2 text-xs">
-                              <span
-                                className="truncate font-medium"
-                                style={{ color: "var(--text-strong)" }}
-                              >
-                                {song.filename || song.asset_id}
-                              </span>
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className="truncate font-medium"
+                                  style={{ color: "var(--text-strong)" }}
+                                >
+                                  {song.filename || song.asset_id}
+                                </span>
+                                {Array.from(
+                                  new Set(
+                                    (song.segments ?? [])
+                                      .map((seg) => resolveProviderTag(seg.provider_id, null))
+                                      .filter((t): t is string => Boolean(t))
+                                  )
+                                ).map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="shrink-0 rounded px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold"
+                                    style={{
+                                      background: "var(--accent-soft-bg)",
+                                      color: "var(--accent-blue)",
+                                    }}
+                                  >
+                                    [{tag}]
+                                  </span>
+                                ))}
+                                {batch.cpu_offload_mode === "daytona" && (
+                                  <span
+                                    className="shrink-0 rounded px-1.5 py-0.5 font-mono-tabular text-[9px] font-bold"
+                                    style={{
+                                      background: "var(--accent-cyan-soft-bg)",
+                                      color: "var(--accent-cyan)",
+                                    }}
+                                  >
+                                    [DAY]
+                                  </span>
+                                )}
+                              </div>
                               <span
                                 className="shrink-0 font-mono-tabular text-[11px]"
                                 style={{ color: "var(--accent-cyan)" }}

@@ -1,12 +1,35 @@
-import { useState } from "react";
-import type { VaultStatusResponse } from "../types/studio";
+import { useEffect, useState } from "react";
+import { CloudProvidersTab } from "./CloudProvidersTab";
+import type {
+  CloudProviderState,
+  CloudProviderUpdatePayload,
+  MultiCloudProviderId,
+  VaultStatusResponse,
+} from "../types/studio";
 
-type VaultTab = "modal" | "nebius" | "r2";
+export type VaultMainTab = "credentials" | "providers";
+
+type CredentialGroup =
+  | "modal"
+  | "lightning"
+  | "cerebrium"
+  | "upcloud_s3"
+  | "daytona"
+  | "deepgram"
+  | "legacy";
 
 export interface VaultSavePayload {
   MODAL_TOKEN_ID?: string;
   MODAL_TOKEN_SECRET?: string;
   HF_TOKEN?: string;
+  LIGHTNING_USER_ID?: string;
+  LIGHTNING_API_KEY?: string;
+  CEREBRIUM_API_KEY?: string;
+  CEREBRIUM_SERVICE_ACCOUNT_TOKEN?: string;
+  UPCLOUD_S3_ACCESS_KEY_ID?: string;
+  UPCLOUD_S3_SECRET_ACCESS_KEY?: string;
+  DAYTONA_API_KEY?: string;
+  DEEPGRAM_API_KEY?: string;
   NEBIUS_API_KEY?: string;
   NEBIUS_PROJECT_ID?: string;
   R2_ACCOUNT_ID?: string;
@@ -17,64 +40,122 @@ export interface VaultSavePayload {
 
 interface VaultModalProps {
   open: boolean;
+  initialTab?: VaultMainTab;
   status: VaultStatusResponse | null;
+  providers: CloudProviderState[];
   onClose: () => void;
   onSave: (payload: VaultSavePayload) => Promise<void>;
+  onSaveProvider: (
+    providerId: MultiCloudProviderId,
+    payload: CloudProviderUpdatePayload
+  ) => Promise<CloudProviderState>;
   onTestModal: (payload: {
     token_id?: string;
     token_secret?: string;
   }) => Promise<{ ok: boolean; source: string; detail: string }>;
 }
 
-const TAB_KEYS: Record<VaultTab, string[]> = {
-  modal: ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "HF_TOKEN"],
-  nebius: ["NEBIUS_API_KEY", "NEBIUS_PROJECT_ID"],
-  r2: ["R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"],
+interface FieldSpec {
+  key: keyof VaultSavePayload;
+  label: string;
+  placeholder: string;
+  type: "password" | "text";
+  badge?: string;
+}
+
+const GROUP_META: Array<{ id: CredentialGroup; label: string }> = [
+  { id: "modal", label: "Modal / HF" },
+  { id: "lightning", label: "Lightning AI" },
+  { id: "cerebrium", label: "Cerebrium" },
+  { id: "upcloud_s3", label: "UpCloud S3" },
+  { id: "daytona", label: "Daytona" },
+  { id: "deepgram", label: "Deepgram" },
+  { id: "legacy", label: "Nebius / R2" },
+];
+
+const GROUP_FIELDS: Record<CredentialGroup, FieldSpec[]> = {
+  modal: [
+    { key: "MODAL_TOKEN_ID", label: "MODAL_TOKEN_ID", placeholder: "ak-...", type: "password" },
+    { key: "MODAL_TOKEN_SECRET", label: "MODAL_TOKEN_SECRET", placeholder: "as-...", type: "password" },
+    { key: "HF_TOKEN", label: "HF_TOKEN (Opcional)", placeholder: "hf_...", type: "password" },
+  ],
+  lightning: [
+    { key: "LIGHTNING_USER_ID", label: "LIGHTNING_USER_ID", placeholder: "usr_...", type: "text" },
+    { key: "LIGHTNING_API_KEY", label: "LIGHTNING_API_KEY", placeholder: "Clave API de Lightning AI", type: "password" },
+  ],
+  cerebrium: [
+    { key: "CEREBRIUM_API_KEY", label: "CEREBRIUM_API_KEY", placeholder: "Clave de inferencia Cerebrium", type: "password" },
+    {
+      key: "CEREBRIUM_SERVICE_ACCOUNT_TOKEN",
+      label: "CEREBRIUM_SERVICE_ACCOUNT_TOKEN",
+      placeholder: "Token de cuenta de servicio (Kill-Switch verificable)",
+      type: "password",
+      badge: "Requerido para Kill-Switch",
+    },
+  ],
+  upcloud_s3: [
+    { key: "UPCLOUD_S3_ACCESS_KEY_ID", label: "UPCLOUD_S3_ACCESS_KEY_ID", placeholder: "Access key S3", type: "password" },
+    { key: "UPCLOUD_S3_SECRET_ACCESS_KEY", label: "UPCLOUD_S3_SECRET_ACCESS_KEY", placeholder: "Secret key S3", type: "password" },
+  ],
+  daytona: [
+    { key: "DAYTONA_API_KEY", label: "DAYTONA_API_KEY", placeholder: "Clave API de Daytona", type: "password" },
+  ],
+  deepgram: [
+    { key: "DEEPGRAM_API_KEY", label: "DEEPGRAM_API_KEY", placeholder: "Clave API de Deepgram Nova-3", type: "password" },
+  ],
+  legacy: [
+    { key: "NEBIUS_API_KEY", label: "NEBIUS_API_KEY", placeholder: "nb-...", type: "password" },
+    { key: "NEBIUS_PROJECT_ID", label: "NEBIUS_PROJECT_ID", placeholder: "project-e00...", type: "text" },
+    { key: "R2_ACCOUNT_ID", label: "R2_ACCOUNT_ID", placeholder: "Account ID Cloudflare (32 chars)", type: "text" },
+    { key: "R2_BUCKET", label: "R2_BUCKET", placeholder: "concert-remaster-work", type: "text" },
+    { key: "R2_ACCESS_KEY_ID", label: "R2_ACCESS_KEY_ID", placeholder: "r2_...", type: "password" },
+    { key: "R2_SECRET_ACCESS_KEY", label: "R2_SECRET_ACCESS_KEY", placeholder: "Secreto S3 Cloudflare R2", type: "password" },
+  ],
 };
 
-const TAB_LABELS: Array<{ id: VaultTab; label: string; hint: string }> = [
-  { id: "modal", label: "Modal / HF", hint: "Carril principal" },
-  { id: "nebius", label: "Nebius AI Cloud", hint: "Fase C · RTX 6000" },
-  { id: "r2", label: "Cloudflare R2", hint: "$0.00 egress" },
-];
+const GROUP_ENV_NOTES: Partial<Record<CredentialGroup, string>> = {
+  lightning:
+    "Configuracion no secreta leida por entorno: LIGHTNING_TEAMSPACE y LIGHTNING_IMAGE.",
+  cerebrium:
+    "Configuracion no secreta leida por entorno: CEREBRIUM_ENDPOINT (URL de la aplicacion). El token de cuenta de servicio es obligatorio para verificar apagado a cero en Kill-Switch.",
+  upcloud_s3:
+    "La boveda cifra solo claves S3. El backend lee endpoint y bucket por entorno: S3_ENDPOINT_URL, S3_BUCKET y S3_REGION (con STUDIO_ARTIFACT_STORE=upcloud_s3).",
+  daytona:
+    "Variable opcional no secreta leida por entorno: DAYTONA_IMAGE.",
+};
 
 export function VaultModal({
   open,
+  initialTab = "credentials",
   status,
+  providers,
   onClose,
   onSave,
+  onSaveProvider,
   onTestModal,
 }: VaultModalProps) {
-  const [activeTab, setActiveTab] = useState<VaultTab>("modal");
-  const [tokenId, setTokenId] = useState("");
-  const [tokenSecret, setTokenSecret] = useState("");
-  const [hfToken, setHfToken] = useState("");
-  const [nebiusApiKey, setNebiusApiKey] = useState("");
-  const [nebiusProjectId, setNebiusProjectId] = useState("");
-  const [r2AccountId, setR2AccountId] = useState("");
-  const [r2AccessKeyId, setR2AccessKeyId] = useState("");
-  const [r2SecretAccessKey, setR2SecretAccessKey] = useState("");
-  const [r2Bucket, setR2Bucket] = useState("");
+  const [mainTab, setMainTab] = useState<VaultMainTab>(initialTab);
+  const [activeGroup, setActiveGroup] = useState<CredentialGroup>("modal");
+  const [draftValues, setDraftValues] = useState<Partial<Record<keyof VaultSavePayload, string>>>({});
   const [busy, setBusy] = useState(false);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
   const [shakeKey, setShakeKey] = useState(0);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     detail: string;
   } | null>(null);
 
+  useEffect(() => {
+    if (open) {
+      setMainTab(initialTab);
+      setTestResult(null);
+    }
+  }, [open, initialTab]);
+
   if (!open) return null;
 
-  const hasAnyDraft = Boolean(
-    tokenId.trim() ||
-      tokenSecret.trim() ||
-      hfToken.trim() ||
-      nebiusApiKey.trim() ||
-      nebiusProjectId.trim() ||
-      r2AccountId.trim() ||
-      r2AccessKeyId.trim() ||
-      r2SecretAccessKey.trim() ||
-      r2Bucket.trim()
-  );
+  const activeFields = GROUP_FIELDS[activeGroup];
+  const hasAnyDraft = Object.values(draftValues).some((v) => Boolean(v && v.trim()));
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,29 +163,30 @@ export function VaultModal({
     setTestResult(null);
     try {
       const updates: VaultSavePayload = {};
-      if (tokenId.trim()) updates.MODAL_TOKEN_ID = tokenId.trim();
-      if (tokenSecret.trim()) updates.MODAL_TOKEN_SECRET = tokenSecret.trim();
-      if (hfToken.trim()) updates.HF_TOKEN = hfToken.trim();
-      if (nebiusApiKey.trim()) updates.NEBIUS_API_KEY = nebiusApiKey.trim();
-      if (nebiusProjectId.trim()) updates.NEBIUS_PROJECT_ID = nebiusProjectId.trim();
-      if (r2AccountId.trim()) updates.R2_ACCOUNT_ID = r2AccountId.trim();
-      if (r2AccessKeyId.trim()) updates.R2_ACCESS_KEY_ID = r2AccessKeyId.trim();
-      if (r2SecretAccessKey.trim()) updates.R2_SECRET_ACCESS_KEY = r2SecretAccessKey.trim();
-      if (r2Bucket.trim()) updates.R2_BUCKET = r2Bucket.trim();
+      for (const [k, raw] of Object.entries(draftValues)) {
+        const trimmed = (raw ?? "").trim();
+        if (trimmed) {
+          updates[k as keyof VaultSavePayload] = trimmed;
+        }
+      }
       await onSave(updates);
-      setTokenId("");
-      setTokenSecret("");
-      setHfToken("");
-      setNebiusApiKey("");
-      setNebiusProjectId("");
-      setR2AccountId("");
-      setR2AccessKeyId("");
-      setR2SecretAccessKey("");
-      setR2Bucket("");
+      setDraftValues({});
     } catch {
       setShakeKey((k) => k + 1);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleDeleteSecret = async (key: keyof VaultSavePayload) => {
+    setDeletingKey(key);
+    setTestResult(null);
+    try {
+      await onSave({ [key]: "" });
+    } catch {
+      setShakeKey((k) => k + 1);
+    } finally {
+      setDeletingKey(null);
     }
   };
 
@@ -113,8 +195,8 @@ export function VaultModal({
     setTestResult(null);
     try {
       const res = await onTestModal({
-        token_id: tokenId.trim() || undefined,
-        token_secret: tokenSecret.trim() || undefined,
+        token_id: draftValues.MODAL_TOKEN_ID?.trim() || undefined,
+        token_secret: draftValues.MODAL_TOKEN_SECRET?.trim() || undefined,
       });
       setTestResult({ ok: res.ok, detail: res.detail });
       if (!res.ok) setShakeKey((k) => k + 1);
@@ -129,9 +211,9 @@ export function VaultModal({
     }
   };
 
-  const tabCredList = TAB_KEYS[activeTab]
-    .map((key) => status?.credentials?.[key])
-    .filter((item): item is NonNullable<typeof item> => Boolean(item));
+  const expiringCount = providers.filter(
+    (p) => p.enabled && (p.expired || (p.days_to_expiration !== null && p.days_to_expiration <= 14))
+  ).length;
 
   return (
     <div
@@ -140,7 +222,10 @@ export function VaultModal({
     >
       <div
         key={shakeKey}
-        className={`glass-panel w-full max-w-xl rounded-3xl ${
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="vault-modal-title"
+        className={`glass-panel w-full max-w-2xl rounded-3xl ${
           shakeKey > 0 ? "lock-shake" : "section-enter"
         }`}
       >
@@ -149,13 +234,14 @@ export function VaultModal({
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3
+                id="vault-modal-title"
                 className="font-display text-base font-bold"
                 style={{ color: "var(--text-strong)" }}
               >
-                Boveda Cifrada Windows DPAPI + Fernet
+                Boveda DPAPI y FinOps Multi-Cloud
               </h3>
               <p className="mt-0.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-                Credenciales cifradas en vault.enc; inyeccion exclusiva por env= y enmascarado estricto en GET.
+                Secretos cifrados en vault.enc (solo sufijo enmascarado en GET) y control de saldos y vencimientos.
               </p>
             </div>
             <button
@@ -167,290 +253,261 @@ export function VaultModal({
             </button>
           </div>
 
-          {/* Provider Tabs */}
-          <div className="segmented-track mt-4 grid w-full grid-cols-3 gap-1">
-            {TAB_LABELS.map((tab) => {
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab(tab.id);
-                    setTestResult(null);
-                  }}
-                  className={`segmented-item flex flex-col items-center px-2 py-1.5 text-center ${
-                    active ? "segmented-item-active" : ""
-                  }`}
-                >
-                  <span className="font-display text-xs font-semibold">{tab.label}</span>
-                  <span
-                    className="mt-0.5 font-mono-tabular text-[9px]"
-                    style={{ color: active ? "var(--accent-cyan)" : "var(--text-muted)" }}
-                  >
-                    {tab.hint}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Masked Status Cards for Active Provider */}
-          <div className="mt-4 grid grid-cols-2 gap-2.5">
-            {tabCredList.map((item) => (
-              <div key={item.key} className="glass-card rounded-2xl p-3 text-xs">
-                <div
-                  className="font-mono-tabular text-[10px]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {item.key}
-                </div>
-                <div className="mt-1 flex items-center justify-between">
-                  <span
-                    className="font-medium"
-                    style={{
-                      color: item.configured ? "var(--accent-cyan)" : "var(--text-muted)",
-                    }}
-                  >
-                    {item.configured ? "Configurado" : "Pendiente"}
-                  </span>
-                  <span
-                    className="font-mono-tabular text-[11px]"
-                    style={{ color: "var(--text-strong)" }}
-                  >
-                    {item.masked_suffix || "--"}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {activeTab === "modal" && status?.modal_fallback_toml && (
-            <div
-              className="mt-3 rounded-2xl px-3.5 py-2 text-[11px]"
-              style={{
-                background: "var(--accent-soft-bg)",
-                border: "1px solid var(--border-subtle)",
-                color: "var(--text-primary)",
+          {/* Primary 2-Tab Navigation */}
+          <div className="segmented-track mt-4 grid w-full grid-cols-2 gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMainTab("credentials");
+                setTestResult(null);
               }}
+              className={`segmented-item flex items-center justify-center gap-2 py-2 ${
+                mainTab === "credentials" ? "segmented-item-active" : ""
+              }`}
             >
-              Respaldo ~/.modal.toml detectado para autenticacion local automatica.
-            </div>
-          )}
+              <span className="font-display text-xs font-semibold">
+                Credenciales (DPAPI)
+              </span>
+            </button>
 
-          <form onSubmit={handleSave} className="mt-4 space-y-3 text-xs">
-            {activeTab === "modal" && (
-              <>
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    MODAL_TOKEN_ID
-                  </label>
-                  <input
-                    type="password"
-                    value={tokenId}
-                    onChange={(e) => setTokenId(e.target.value)}
-                    placeholder="ak-..."
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
+            <button
+              type="button"
+              onClick={() => {
+                setMainTab("providers");
+                setTestResult(null);
+              }}
+              className={`segmented-item flex items-center justify-center gap-2 py-2 ${
+                mainTab === "providers" ? "segmented-item-active" : ""
+              }`}
+            >
+              <span className="font-display text-xs font-semibold">
+                Saldos y Vencimientos
+              </span>
+              {expiringCount > 0 && (
+                <span
+                  className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
+                  style={{
+                    background: "var(--accent-indigo-soft-bg)",
+                    color: "var(--accent-indigo)",
+                  }}
+                >
+                  {expiringCount} aviso{expiringCount > 1 ? "s" : ""}
+                </span>
+              )}
+            </button>
+          </div>
 
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    MODAL_TOKEN_SECRET
-                  </label>
-                  <input
-                    type="password"
-                    value={tokenSecret}
-                    onChange={(e) => setTokenSecret(e.target.value)}
-                    placeholder="as-..."
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
+          {mainTab === "providers" ? (
+            <CloudProvidersTab
+              providers={providers}
+              onSaveProvider={onSaveProvider}
+            />
+          ) : (
+            <>
+              {/* Provider Credential Group Selector */}
+              <div className="mt-4 flex flex-wrap gap-1.5">
+                {GROUP_META.map((group) => {
+                  const active = activeGroup === group.id;
+                  const keys = GROUP_FIELDS[group.id];
+                  const configuredCount = keys.filter(
+                    (f) => status?.credentials?.[f.key]?.configured
+                  ).length;
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveGroup(group.id);
+                        setTestResult(null);
+                      }}
+                      className={`segmented-item flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] ${
+                        active ? "segmented-item-active" : ""
+                      }`}
+                    >
+                      <span>{group.label}</span>
+                      <span
+                        className="font-mono-tabular text-[10px]"
+                        style={{
+                          color:
+                            configuredCount > 0
+                              ? "var(--accent-cyan)"
+                              : "var(--text-muted)",
+                        }}
+                      >
+                        {configuredCount}/{keys.length}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    HF_TOKEN (Opcional)
-                  </label>
-                  <input
-                    type="password"
-                    value={hfToken}
-                    onChange={(e) => setHfToken(e.target.value)}
-                    placeholder="hf_..."
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
-              </>
-            )}
+              {/* Masked Status Cards for Active Group */}
+              <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {activeFields.map((field) => {
+                  const item = status?.credentials?.[field.key];
+                  const configured = Boolean(item?.configured);
+                  return (
+                    <div
+                      key={field.key}
+                      className="glass-card rounded-2xl p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="truncate font-mono-tabular text-[10px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {field.key}
+                        </span>
+                        {configured && (
+                          <button
+                            type="button"
+                            disabled={deletingKey === field.key || busy}
+                            onClick={() => void handleDeleteSecret(field.key)}
+                            className="rounded-md px-1.5 py-0.5 text-[10px] font-medium transition-colors"
+                            style={{
+                              background: "var(--glass-track-bg)",
+                              color: "var(--text-secondary)",
+                            }}
+                            title={`Eliminar ${field.key} de la boveda`}
+                          >
+                            {deletingKey === field.key ? "..." : "Eliminar"}
+                          </button>
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between">
+                        <span
+                          className="font-medium"
+                          style={{
+                            color: configured
+                              ? "var(--accent-cyan)"
+                              : "var(--text-muted)",
+                          }}
+                        >
+                          {configured ? "Configurado" : "Pendiente"}
+                        </span>
+                        <span
+                          className="font-mono-tabular text-[11px]"
+                          style={{ color: "var(--text-strong)" }}
+                        >
+                          {item?.masked_suffix || "--"}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
 
-            {activeTab === "nebius" && (
-              <>
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    NEBIUS_API_KEY
-                  </label>
-                  <input
-                    type="password"
-                    value={nebiusApiKey}
-                    onChange={(e) => setNebiusApiKey(e.target.value)}
-                    placeholder="nb-..."
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    NEBIUS_PROJECT_ID
-                  </label>
-                  <input
-                    type="text"
-                    value={nebiusProjectId}
-                    onChange={(e) => setNebiusProjectId(e.target.value)}
-                    placeholder="project-e00..."
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
-
+              {activeGroup === "modal" && status?.modal_fallback_toml && (
                 <div
-                  className="rounded-2xl px-3.5 py-2 text-[11px]"
+                  className="mt-3 rounded-2xl px-3.5 py-2 text-[11px]"
+                  style={{
+                    background: "var(--accent-soft-bg)",
+                    border: "1px solid var(--border-subtle)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  Respaldo ~/.modal.toml detectado para autenticacion local automatica.
+                </div>
+              )}
+
+              {GROUP_ENV_NOTES[activeGroup] && (
+                <div
+                  className="mt-3 rounded-2xl px-3.5 py-2 text-[11px] leading-relaxed"
                   style={{
                     background: "var(--glass-card-bg)",
                     border: "1px solid var(--border-subtle)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  Politica ADR-10 Fase C: gpu-rtx6000-a (Ubuntu 24.04 CUDA 13.0), Spot acotado &lt;= $1.35/h y DELETE estricto en Kill-Switch.
+                  {GROUP_ENV_NOTES[activeGroup]}
                 </div>
-              </>
-            )}
-
-            {activeTab === "r2" && (
-              <>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <label
-                      className="mb-1 block text-[11px] font-medium"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      R2_ACCOUNT_ID
-                    </label>
-                    <input
-                      type="text"
-                      value={r2AccountId}
-                      onChange={(e) => setR2AccountId(e.target.value)}
-                      placeholder="32-char Cloudflare account ID"
-                      autoComplete="off"
-                      className="studio-input font-mono-tabular text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      className="mb-1 block text-[11px] font-medium"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      R2_BUCKET
-                    </label>
-                    <input
-                      type="text"
-                      value={r2Bucket}
-                      onChange={(e) => setR2Bucket(e.target.value)}
-                      placeholder="concert-remaster-work"
-                      autoComplete="off"
-                      className="studio-input font-mono-tabular text-xs"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    R2_ACCESS_KEY_ID
-                  </label>
-                  <input
-                    type="password"
-                    value={r2AccessKeyId}
-                    onChange={(e) => setR2AccessKeyId(e.target.value)}
-                    placeholder="r2_..."
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    className="mb-1 block text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    R2_SECRET_ACCESS_KEY
-                  </label>
-                  <input
-                    type="password"
-                    value={r2SecretAccessKey}
-                    onChange={(e) => setR2SecretAccessKey(e.target.value)}
-                    placeholder="Secreto S3 Cloudflare R2"
-                    autoComplete="off"
-                    className="studio-input font-mono-tabular text-xs"
-                  />
-                </div>
-              </>
-            )}
-
-            {testResult && (
-              <div
-                className="rounded-2xl p-3 text-xs"
-                style={{
-                  background: testResult.ok
-                    ? "var(--accent-cyan-soft-bg)"
-                    : "var(--accent-indigo-soft-bg)",
-                  border: "1px solid var(--border-accent)",
-                  color: "var(--text-strong)",
-                }}
-              >
-                {testResult.detail}
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2.5 pt-2">
-              {activeTab === "modal" && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleTest}
-                  className="btn-expressive h-10 px-4 text-xs"
-                >
-                  Probar Conexion Modal
-                </button>
               )}
-              <button
-                type="submit"
-                disabled={busy || !hasAnyDraft}
-                className="btn-gemini-shimmer h-10 px-4 text-xs"
-              >
-                Guardar Cifrado
-              </button>
-            </div>
-          </form>
+
+              <form onSubmit={handleSave} className="mt-4 space-y-3 text-xs">
+                <div
+                  className={
+                    activeFields.length > 3
+                      ? "grid gap-3 sm:grid-cols-2"
+                      : "space-y-3"
+                  }
+                >
+                  {activeFields.map((field) => (
+                    <div key={field.key}>
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <label
+                          htmlFor={`vault-field-${field.key}`}
+                          className="block text-[11px] font-medium"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {field.label}
+                        </label>
+                        {field.badge && (
+                          <span
+                            className="rounded-full px-2 py-0.5 font-mono-tabular text-[10px] font-semibold"
+                            style={{
+                              background: "var(--accent-indigo-soft-bg)",
+                              color: "var(--accent-indigo)",
+                            }}
+                          >
+                            {field.badge}
+                          </span>
+                        )}
+                      </div>
+                      <input
+                        id={`vault-field-${field.key}`}
+                        type={field.type}
+                        value={draftValues[field.key] ?? ""}
+                        onChange={(e) =>
+                          setDraftValues((prev) => ({
+                            ...prev,
+                            [field.key]: e.target.value,
+                          }))
+                        }
+                        placeholder={field.placeholder}
+                        autoComplete="off"
+                        className="studio-input font-mono-tabular text-xs"
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {testResult && (
+                  <div
+                    className="rounded-2xl p-3 text-xs"
+                    style={{
+                      background: testResult.ok
+                        ? "var(--accent-cyan-soft-bg)"
+                        : "var(--accent-indigo-soft-bg)",
+                      border: "1px solid var(--border-accent)",
+                      color: "var(--text-strong)",
+                    }}
+                  >
+                    {testResult.detail}
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2.5 pt-2">
+                  {activeGroup === "modal" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleTest}
+                      className="btn-expressive h-10 px-4 text-xs"
+                    >
+                      Probar Conexion Modal
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busy || !hasAnyDraft}
+                    className="btn-gemini-shimmer h-10 px-4 text-xs"
+                  >
+                    Guardar Cifrado
+                  </button>
+                </div>
+              </form>
+            </>
+          )}
         </div>
       </div>
     </div>

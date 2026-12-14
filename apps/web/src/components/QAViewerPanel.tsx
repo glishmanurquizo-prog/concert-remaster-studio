@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, apiFetchBlob, apiFetchBlobWithHeaders, apiRequest } from "../lib/api";
+import {
+  ApiError,
+  apiFetchBlob,
+  apiFetchBlobWithHeaders,
+  apiRequest,
+  fetchSongSubtitles,
+  generateSongSubtitles,
+} from "../lib/api";
 import {
   CINEMA_FINISH_PRESETS,
   type AudioSyncReport,
@@ -14,6 +21,7 @@ import {
   type QAReport,
   type QAVerdict,
   type SongRecord,
+  type SongSubtitlesResponse,
 } from "../types/studio";
 
 type ViewMode = "split" | "side_by_side" | "diff_x4";
@@ -219,6 +227,62 @@ export function QAViewerPanel({
 
   const [mpvStatus, setMpvStatus] = useState<MpvActionResult | null>(null);
   const [mpvBusy, setMpvBusy] = useState(false);
+
+  // On-demand Deepgram Nova-3 Subtitles (.SRT / .VTT)
+  const [subtitles, setSubtitles] = useState<SongSubtitlesResponse | null>(null);
+  const [subtitleLang, setSubtitleLang] = useState<"es" | "multi">("es");
+  const [subtitlesLoading, setSubtitlesLoading] = useState(false);
+  const [subtitlesBusy, setSubtitlesBusy] = useState(false);
+  const [subtitlesError, setSubtitlesError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const songId = activeEntry?.song.id;
+    if (!songId) {
+      setSubtitles(null);
+      setSubtitlesError(null);
+      return;
+    }
+    let cancelled = false;
+    setSubtitlesLoading(true);
+    setSubtitlesError(null);
+    fetchSongSubtitles(songId)
+      .then((res) => {
+        if (cancelled) return;
+        setSubtitles(res);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSubtitles(null);
+      })
+      .finally(() => {
+        if (!cancelled) setSubtitlesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEntry?.song.id]);
+
+  const handleGenerateSubtitles = async () => {
+    if (!activeEntry?.song.id) return;
+    setSubtitlesBusy(true);
+    setSubtitlesError(null);
+    try {
+      const res = await generateSongSubtitles(activeEntry.song.id, {
+        language: subtitleLang,
+        model: "nova-3",
+        formats: ["srt", "vtt"],
+      });
+      setSubtitles(res);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setSubtitlesError(err.message);
+      } else {
+        setSubtitlesError("No se pudieron generar los subtitulos con Deepgram Nova-3.");
+      }
+    } finally {
+      setSubtitlesBusy(false);
+    }
+  };
 
   // Live ADR-08 + ADR-09 Cinema Finish Lab ($0.00 local preview)
   const [labTab, setLabTab] = useState<LabTab>("inteligencia_3d");
@@ -3127,6 +3191,178 @@ export function QAViewerPanel({
                       </button>
                     );
                   })}
+                </div>
+              )}
+            </div>
+
+            {/* Deepgram Nova-3 Synchronized Subtitles (.SRT / .VTT) */}
+            <div className="glass-panel rounded-3xl p-5">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div>
+                  <h2
+                    className="font-display text-sm font-semibold"
+                    style={{ color: "var(--text-strong)" }}
+                  >
+                    Subtitulos · Deepgram Nova-3
+                  </h2>
+                  <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    Transcripcion sincronizada bajo demanda sobre el audio masterizado.
+                  </p>
+                </div>
+                <span
+                  className="rounded-full px-2.5 py-0.5 font-mono-tabular text-[10px] font-semibold uppercase"
+                  style={{
+                    background:
+                      subtitles?.status === "ready"
+                        ? "var(--accent-cyan-soft-bg)"
+                        : "var(--glass-track-bg)",
+                    color:
+                      subtitles?.status === "ready"
+                        ? "var(--accent-cyan)"
+                        : "var(--text-muted)",
+                  }}
+                >
+                  {subtitlesBusy
+                    ? "Generando"
+                    : subtitlesLoading
+                    ? "Cargando"
+                    : subtitles?.status === "ready"
+                    ? "Listo"
+                    : "Pendiente"}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="segmented-track">
+                  {(
+                    [
+                      { value: "es", label: "Espanol (es)" },
+                      { value: "multi", label: "Multilingue (multi)" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={subtitlesBusy}
+                      onClick={() => setSubtitleLang(opt.value)}
+                      className={`segmented-item px-2.5 py-1 text-[11px] ${
+                        subtitleLang === opt.value ? "segmented-item-active" : ""
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={subtitlesBusy || !activeEntry}
+                  onClick={() => void handleGenerateSubtitles()}
+                  className="btn-gemini-shimmer h-8 px-3.5 text-xs"
+                >
+                  {subtitlesBusy ? "Transcribiendo..." : "Generar .SRT / .VTT"}
+                </button>
+              </div>
+
+              {subtitlesError && (
+                <div
+                  className="mt-3 rounded-2xl p-3 text-xs leading-relaxed"
+                  style={{
+                    background: "var(--accent-indigo-soft-bg)",
+                    border: "1px solid var(--border-accent)",
+                    color: "var(--text-strong)",
+                  }}
+                >
+                  {subtitlesError}
+                </div>
+              )}
+
+              {subtitles?.status === "ready" && (
+                <div className="mt-3 space-y-2 text-xs">
+                  <div className="grid grid-cols-3 gap-2 font-mono-tabular">
+                    <div className="glass-card rounded-xl px-2.5 py-2">
+                      <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        Bloques
+                      </div>
+                      <div className="mt-0.5 font-semibold" style={{ color: "var(--text-strong)" }}>
+                        {subtitles.segment_count ?? "--"}
+                      </div>
+                    </div>
+                    <div className="glass-card rounded-xl px-2.5 py-2">
+                      <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        Idioma
+                      </div>
+                      <div className="mt-0.5 font-semibold" style={{ color: "var(--text-strong)" }}>
+                        {subtitles.language ?? subtitleLang}
+                      </div>
+                    </div>
+                    <div className="glass-card rounded-xl px-2.5 py-2">
+                      <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        Costo USD
+                      </div>
+                      <div className="mt-0.5 font-semibold" style={{ color: "var(--accent-cyan)" }}>
+                        {typeof subtitles.estimated_usd === "number"
+                          ? `$${subtitles.estimated_usd.toFixed(4)}`
+                          : "--"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {subtitles.srt_path && (
+                      <div className="glass-card flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+                        <div className="min-w-0">
+                          <span
+                            className="mr-2 font-mono-tabular text-[10px] font-bold"
+                            style={{ color: "var(--accent-cyan)" }}
+                          >
+                            .SRT
+                          </span>
+                          <span
+                            className="selectable-text truncate font-mono-tabular text-[10px]"
+                            style={{ color: "var(--text-secondary)" }}
+                            title={subtitles.srt_path}
+                          >
+                            {subtitles.srt_path}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void onRevealPath(subtitles.srt_path!)}
+                          className="btn-expressive h-6 shrink-0 px-2 text-[10px]"
+                        >
+                          Abrir
+                        </button>
+                      </div>
+                    )}
+
+                    {subtitles.vtt_path && (
+                      <div className="glass-card flex items-center justify-between gap-2 rounded-xl px-3 py-2">
+                        <div className="min-w-0">
+                          <span
+                            className="mr-2 font-mono-tabular text-[10px] font-bold"
+                            style={{ color: "var(--accent-cyan)" }}
+                          >
+                            .VTT
+                          </span>
+                          <span
+                            className="selectable-text truncate font-mono-tabular text-[10px]"
+                            style={{ color: "var(--text-secondary)" }}
+                            title={subtitles.vtt_path}
+                          >
+                            {subtitles.vtt_path}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void onRevealPath(subtitles.vtt_path!)}
+                          className="btn-expressive h-6 shrink-0 px-2 text-[10px]"
+                        >
+                          Abrir
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

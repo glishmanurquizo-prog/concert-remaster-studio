@@ -7,11 +7,13 @@ import {
   type BatchEstimateResponse,
   type CinemaFinishOverrides,
   type CloudProvider,
+  type CpuOffloadMode,
   type CustomCinemaFinishPreset,
   type IntelligenceLevel,
   type MasteringConfigValues,
   type MediaAsset,
   type PresetRecord,
+  type RoutingMode,
   type SavedMasteringConfig,
   type TemporalPolicy,
   type VaeAccelMode,
@@ -40,6 +42,8 @@ interface RecipePanelProps {
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
     cloud_provider?: CloudProvider;
+    routing_mode?: RoutingMode;
+    cpu_offload_mode?: CpuOffloadMode;
     vae_decoder_backend?: VaeDecoderBackend;
   }) => Promise<BatchEstimateResponse>;
   onLaunchBatch: (payload: {
@@ -59,6 +63,8 @@ interface RecipePanelProps {
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
     cloud_provider?: CloudProvider;
+    routing_mode?: RoutingMode;
+    cpu_offload_mode?: CpuOffloadMode;
     vae_decoder_backend?: VaeDecoderBackend;
   }) => Promise<void>;
   onAudioOnlyRemux: (payload: {
@@ -233,6 +239,55 @@ const CLOUD_PROVIDER_OPTIONS: Array<{
   },
 ];
 
+const ROUTING_MODE_OPTIONS: Array<{
+  value: RoutingMode;
+  label: string;
+  badge: string;
+  hint: string;
+}> = [
+  {
+    value: "modal_only",
+    label: "Modal unico (Default)",
+    badge: "MODAL RTX PRO 6000",
+    hint: "Ejecucion determinista exclusiva en Modal Starter sin reparto externo.",
+  },
+  {
+    value: "multicloud",
+    label: "Multi-Cloud",
+    badge: "2.5x RTX PRO 6000 · 2.0x Cerebrium L40S",
+    hint: "Enruta segmentos segun saldo, vencimiento y escala (Modal, Lightning AI, Cerebrium).",
+  },
+];
+
+const CPU_OFFLOAD_OPTIONS: Array<{
+  value: CpuOffloadMode;
+  label: string;
+  badge: string;
+  hint: string;
+}> = [
+  {
+    value: "local",
+    label: "Laptop local (8 GB)",
+    badge: "$0.00 CPU LOCAL",
+    hint: "Stage 1, Stage 3, Audio y QA ejecutados en la estacion Windows local.",
+  },
+  {
+    value: "daytona",
+    label: "Daytona Remoto",
+    badge: "8 vCPU · 16 GB RAM",
+    hint: "Descarga Stage 1 / Stage 3 + Audio + QA a sandbox CPU remoto (solo lotes de produccion).",
+  },
+];
+
+const BREAKDOWN_PROVIDER_LABELS: Record<string, { label: string; tag: string }> = {
+  modal: { label: "Modal", tag: "MOD" },
+  lightning: { label: "Lightning AI", tag: "LGT" },
+  cerebrium: { label: "Cerebrium", tag: "CRB" },
+  daytona: { label: "Daytona CPU", tag: "DAY" },
+  deepgram: { label: "Deepgram", tag: "DGP" },
+  unassigned: { label: "Sin asignar", tag: "N/A" },
+};
+
 const INTELLIGENCE_LEVEL_OPTIONS: Array<{
   value: IntelligenceLevel;
   label: string;
@@ -376,6 +431,12 @@ export function RecipePanel({
   const [cloudProvider, setCloudProvider] = useState<CloudProvider>(
     () => initialStored.cloud_provider || "modal"
   );
+  const [routingMode, setRoutingMode] = useState<RoutingMode>(
+    () => (initialStored.routing_mode === "multicloud" ? "multicloud" : "modal_only")
+  );
+  const [cpuOffloadMode, setCpuOffloadMode] = useState<CpuOffloadMode>(
+    () => (initialStored.cpu_offload_mode === "daytona" ? "daytona" : "local")
+  );
   const [vaeDecoderBackend, setVaeDecoderBackend] = useState<VaeDecoderBackend>(
     () => initialStored.vae_decoder_backend || "compiled_graph"
   );
@@ -423,6 +484,8 @@ export function RecipePanel({
         intelligence_level: intelligenceLevel,
         vsr_routing_mode: vsrRoutingMode,
         cloud_provider: cloudProvider,
+        routing_mode: routingMode,
+        cpu_offload_mode: cpuOffloadMode,
         vae_decoder_backend: vaeDecoderBackend,
         audio_profile: audioProfile,
         temporal_policy: temporalPolicy,
@@ -442,6 +505,8 @@ export function RecipePanel({
     intelligenceLevel,
     vsrRoutingMode,
     cloudProvider,
+    routingMode,
+    cpuOffloadMode,
     vaeDecoderBackend,
     audioProfile,
     temporalPolicy,
@@ -463,6 +528,8 @@ export function RecipePanel({
     if (cfg.intelligence_level) setIntelligenceLevel(cfg.intelligence_level);
     if (cfg.vsr_routing_mode) setVsrRoutingMode(cfg.vsr_routing_mode);
     if (cfg.cloud_provider) setCloudProvider(cfg.cloud_provider);
+    setRoutingMode(cfg.routing_mode === "multicloud" ? "multicloud" : "modal_only");
+    setCpuOffloadMode(cfg.cpu_offload_mode === "daytona" ? "daytona" : "local");
     if (cfg.vae_decoder_backend) setVaeDecoderBackend(cfg.vae_decoder_backend);
     if (cfg.audio_profile) setAudioProfile(cfg.audio_profile);
     if (cfg.temporal_policy) setTemporalPolicy(cfg.temporal_policy);
@@ -524,6 +591,8 @@ export function RecipePanel({
       vsr_routing_mode: vsrRoutingMode,
       vae_accel_mode: vaeAccelMode,
       cloud_provider: cloudProvider,
+      routing_mode: routingMode,
+      cpu_offload_mode: cpuOffloadMode,
       vae_decoder_backend: vaeDecoderBackend,
     })
       .then((res) => {
@@ -552,6 +621,8 @@ export function RecipePanel({
     vsrRoutingMode,
     vaeAccelMode,
     cloudProvider,
+    routingMode,
+    cpuOffloadMode,
     vaeDecoderBackend,
     isCanary,
     onEstimate,
@@ -578,6 +649,8 @@ export function RecipePanel({
         vsr_routing_mode: vsrRoutingMode,
         vae_accel_mode: vaeAccelMode,
         cloud_provider: cloudProvider,
+        routing_mode: routingMode,
+        cpu_offload_mode: cpuOffloadMode,
         vae_decoder_backend: vaeDecoderBackend,
       });
       setOverrideModal(null);
@@ -741,6 +814,8 @@ export function RecipePanel({
                       intelligence_level: intelligenceLevel,
                       vsr_routing_mode: vsrRoutingMode,
                       cloud_provider: cloudProvider,
+                      routing_mode: routingMode,
+                      cpu_offload_mode: cpuOffloadMode,
                       vae_decoder_backend: vaeDecoderBackend,
                       audio_profile: audioProfile,
                       temporal_policy: temporalPolicy,
@@ -1541,6 +1616,118 @@ export function RecipePanel({
               </div>
             )}
 
+            {/* Multi-Cloud GPU Routing & CPU Offload Selectors (Opt-in, safe defaults) */}
+            <div
+              className="mt-4 grid gap-4 border-t pt-4 lg:grid-cols-2"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span
+                    className="font-display text-xs font-semibold"
+                    style={{ color: "var(--text-strong)" }}
+                  >
+                    Enrutamiento GPU
+                  </span>
+                  <span
+                    className="font-mono-tabular text-[10px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {routingMode === "multicloud" ? "Router Multi-Cloud" : "Default Modal"}
+                  </span>
+                </div>
+                <div className="grid gap-2">
+                  {ROUTING_MODE_OPTIONS.map((opt) => {
+                    const active = routingMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setRoutingMode(opt.value)}
+                        className={`cursor-pointer rounded-2xl p-3 text-left transition-all ${
+                          active ? "glass-card-active" : "glass-card"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="font-display text-xs font-semibold"
+                            style={{ color: "var(--text-strong)" }}
+                          >
+                            {opt.label}
+                          </span>
+                          <span
+                            className="font-mono-tabular text-[9px] font-semibold"
+                            style={{ color: active ? "var(--accent-cyan)" : "var(--accent-blue)" }}
+                          >
+                            {opt.badge}
+                          </span>
+                        </div>
+                        <p
+                          className="mt-1 text-[10px] leading-relaxed"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {opt.hint}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span
+                    className="font-display text-xs font-semibold"
+                    style={{ color: "var(--text-strong)" }}
+                  >
+                    Procesamiento CPU (Stage 1 / Stage 3 + Audio + QA)
+                  </span>
+                  <span
+                    className="font-mono-tabular text-[10px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {cpuOffloadMode === "daytona" ? "Remoto Daytona" : "Local"}
+                  </span>
+                </div>
+                <div className="grid gap-2">
+                  {CPU_OFFLOAD_OPTIONS.map((opt) => {
+                    const active = cpuOffloadMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setCpuOffloadMode(opt.value)}
+                        className={`cursor-pointer rounded-2xl p-3 text-left transition-all ${
+                          active ? "glass-card-active" : "glass-card"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className="font-display text-xs font-semibold"
+                            style={{ color: "var(--text-strong)" }}
+                          >
+                            {opt.label}
+                          </span>
+                          <span
+                            className="font-mono-tabular text-[9px] font-semibold"
+                            style={{ color: active ? "var(--accent-cyan)" : "var(--accent-blue)" }}
+                          >
+                            {opt.badge}
+                          </span>
+                        </div>
+                        <p
+                          className="mt-1 text-[10px] leading-relaxed"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {opt.hint}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
             <div
               className="mt-4 border-t pt-4"
               style={{ borderColor: "var(--border-subtle)" }}
@@ -2090,6 +2277,88 @@ export function RecipePanel({
                       </span>
                     </div>
                   </div>
+
+                  {estimate.provider_breakdown &&
+                    Object.keys(estimate.provider_breakdown).length > 0 && (
+                      <div
+                        className="space-y-2 border-t pt-3 text-xs"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span
+                            className="font-display text-[11px] font-semibold"
+                            style={{ color: "var(--text-strong)" }}
+                          >
+                            Desglose Multi-Cloud
+                          </span>
+                          <span
+                            className="font-mono-tabular text-[10px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {routingMode === "multicloud" ? "Router activo" : "CPU offload"}
+                          </span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {Object.entries(estimate.provider_breakdown).map(
+                            ([pid, entry]) => {
+                              const meta = BREAKDOWN_PROVIDER_LABELS[pid] ?? {
+                                label: pid,
+                                tag: pid.slice(0, 3).toUpperCase(),
+                              };
+                              const segInfo =
+                                typeof entry.segments === "number"
+                                  ? `${entry.segments} seg`
+                                  : entry.disk_gib
+                                  ? `${entry.disk_gib} GiB · CPU`
+                                  : "CPU";
+                              return (
+                                <div
+                                  key={pid}
+                                  className="glass-card rounded-xl px-2.5 py-2"
+                                >
+                                  <div className="flex items-center justify-between gap-2 font-mono-tabular text-[11px]">
+                                    <div className="flex items-center gap-1.5">
+                                      <span
+                                        className="rounded px-1 py-0.5 text-[9px] font-bold"
+                                        style={{
+                                          background: "var(--accent-soft-bg)",
+                                          color: "var(--accent-blue)",
+                                        }}
+                                      >
+                                        [{meta.tag}]
+                                      </span>
+                                      <span style={{ color: "var(--text-strong)" }}>
+                                        {meta.label}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      <span style={{ color: "var(--text-muted)" }}>
+                                        {segInfo}
+                                      </span>
+                                      <span
+                                        className="font-semibold"
+                                        style={{ color: "var(--accent-cyan)" }}
+                                      >
+                                        ${Number(entry.estimated_usd ?? 0).toFixed(4)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  {Array.isArray(entry.alerts) &&
+                                    entry.alerts.length > 0 && (
+                                      <div
+                                        className="mt-1 text-[10px] leading-snug"
+                                        style={{ color: "var(--accent-indigo)" }}
+                                      >
+                                        {entry.alerts.join(" · ")}
+                                      </div>
+                                    )}
+                                </div>
+                              );
+                            }
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                   {!estimate.allowed && (
                     <div

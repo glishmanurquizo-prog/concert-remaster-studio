@@ -7,8 +7,16 @@ import { RecipePanel } from "./components/RecipePanel";
 import { Sidebar, type StudioSection } from "./components/Sidebar";
 import { ToastStack, type ToastItem } from "./components/ToastStack";
 import { TopBar } from "./components/TopBar";
-import { VaultModal } from "./components/VaultModal";
-import { ApiError, apiRequest, buildWebSocketUrl, initSessionToken } from "./lib/api";
+import { VaultModal, type VaultMainTab } from "./components/VaultModal";
+import {
+  ApiError,
+  apiRequest,
+  buildWebSocketUrl,
+  fetchCloudProviders,
+  initSessionToken,
+  updateCloudProvider,
+  updateVaultCredentials,
+} from "./lib/api";
 import type {
   AudioProfile,
   BatchDetail,
@@ -16,7 +24,10 @@ import type {
   CinemaFinishApiPreset,
   CinemaFinishOverrides,
   CloudProvider,
+  CloudProviderState,
+  CloudProviderUpdatePayload,
   CloudStatusSnapshot,
+  CpuOffloadMode,
   CustomCinemaFinishPreset,
   DriveStageProgress,
   DriveStageResponse,
@@ -26,9 +37,11 @@ import type {
   LogEntry,
   MasteringConfigValues,
   MediaAsset,
+  MultiCloudProviderId,
   PremasterJobStatus,
   PremasterMode,
   PresetRecord,
+  RoutingMode,
   SavedMasteringConfig,
   StudioEvent,
   StudioOpsMap,
@@ -70,6 +83,7 @@ export function App() {
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [vaultStatus, setVaultStatus] = useState<VaultStatusResponse | null>(null);
+  const [cloudProviders, setCloudProviders] = useState<CloudProviderState[]>([]);
   const [driveStageProgress, setDriveStageProgress] = useState<DriveStageProgress | null>(null);
   const [premasterProgress, setPremasterProgress] = useState<PremasterJobStatus | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -78,6 +92,7 @@ export function App() {
   const [libraryBusy, setLibraryBusy] = useState(false);
   const [killBusy, setKillBusy] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultInitialTab, setVaultInitialTab] = useState<VaultMainTab>("credentials");
   const [killModalReport, setKillModalReport] = useState<KillSwitchReport | null>(null);
   const [lastKillReport, setLastKillReport] = useState<KillSwitchReport | null>(null);
   const [killResetError, setKillResetError] = useState("");
@@ -117,7 +132,7 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [h, c, a, p, b, v, fp, ops, mcfgs] = await Promise.all([
+      const [h, c, a, p, b, v, fp, ops, mcfgs, cp] = await Promise.all([
         apiRequest<HealthStatus>("/api/health"),
         apiRequest<CloudStatusSnapshot>("/api/cloud/status"),
         apiRequest<MediaAsset[]>("/api/library/assets"),
@@ -127,6 +142,7 @@ export function App() {
         apiRequest<CinemaFinishApiPreset[]>("/api/cinema-finish/presets"),
         apiRequest<StudioOpsMap>("/api/studio/ops-status").catch(() => null),
         apiRequest<SavedMasteringConfig[]>("/api/mastering-configs").catch(() => []),
+        fetchCloudProviders().catch(() => []),
       ]);
       setHealth(h);
       setCloud(c);
@@ -134,6 +150,7 @@ export function App() {
       setPresets(p);
       setBatches(b);
       setVaultStatus(v);
+      setCloudProviders(Array.isArray(cp) ? cp : []);
       if (ops) {
         setStudioOps((prev) => ({ ...prev, ...ops }));
       }
@@ -759,6 +776,8 @@ export function App() {
       vsr_routing_mode?: VsrRoutingMode;
       vae_accel_mode?: VaeAccelMode;
       cloud_provider?: CloudProvider;
+      routing_mode?: RoutingMode;
+      cpu_offload_mode?: CpuOffloadMode;
       vae_decoder_backend?: VaeDecoderBackend;
     }) => {
       return apiRequest<BatchEstimateResponse>("/api/batches/estimate", {
@@ -786,6 +805,8 @@ export function App() {
     vsr_routing_mode?: VsrRoutingMode;
     vae_accel_mode?: VaeAccelMode;
     cloud_provider?: CloudProvider;
+    routing_mode?: RoutingMode;
+    cpu_offload_mode?: CpuOffloadMode;
     vae_decoder_backend?: VaeDecoderBackend;
   }) => {
     const created = await apiRequest<BatchDetail>("/api/batches", {
@@ -912,7 +933,10 @@ export function App() {
           studioOps={studioOps}
           onToggleTheme={handleToggleTheme}
           onToggleMobileNav={() => setMobileNavOpen((prev) => !prev)}
-          onOpenVault={() => setVaultOpen(true)}
+          onOpenVault={() => {
+            setVaultInitialTab("credentials");
+            setVaultOpen(true);
+          }}
           onRefreshStatus={async () => {
             await handleRefreshCloudStatus();
             await refreshAll();
@@ -994,9 +1018,14 @@ export function App() {
                 slots={cloud?.slots ?? []}
                 batches={batches}
                 logs={logs}
+                cloudProviders={cloudProviders}
                 liveContainers={cloud?.live_containers ?? null}
                 killSwitchFrozen={isFrozen}
                 studioOps={studioOps}
+                onOpenVaultProviders={() => {
+                  setVaultInitialTab("providers");
+                  setVaultOpen(true);
+                }}
                 onResumeBatch={handleResumeBatch}
                 onRetryBatch={handleRetryBatch}
                 onDeleteBatch={handleDeleteBatch}
@@ -1037,16 +1066,33 @@ export function App() {
       {/* Modals & Toasts */}
       <VaultModal
         open={vaultOpen}
+        initialTab={vaultInitialTab}
         status={vaultStatus}
+        providers={cloudProviders}
         onClose={() => setVaultOpen(false)}
         onSave={async (updates) => {
-          const updated = await apiRequest<VaultStatusResponse>("/api/vault/credentials", {
-            method: "PUT",
-            body: JSON.stringify(updates),
-          });
+          const updated = await updateVaultCredentials(
+            updates as Record<string, string | null | undefined>
+          );
           setVaultStatus(updated);
           await refreshAll();
           pushToast("Boveda actualizada", "Credenciales cifradas con DPAPI + Fernet.");
+        }}
+        onSaveProvider={async (
+          providerId: MultiCloudProviderId,
+          payload: CloudProviderUpdatePayload
+        ) => {
+          const updated = await updateCloudProvider(providerId, payload);
+          setCloudProviders((prev) =>
+            prev.map((item) =>
+              item.provider_id === updated.provider_id ? updated : item
+            )
+          );
+          pushToast(
+            "Proveedor actualizado",
+            `${providerId.toUpperCase()} guardado en SQLite FinOps.`
+          );
+          return updated;
         }}
         onTestModal={async (payload) =>
           apiRequest<{ ok: boolean; source: string; detail: string }>(

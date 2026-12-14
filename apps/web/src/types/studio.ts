@@ -37,6 +37,68 @@ export type VaeDecoderBackend = "compiled_graph" | "tensorrt_fp16";
 
 export type CloudProvider = "modal" | "nebius_ondemand" | "nebius_spot_capped";
 
+export type MultiCloudProviderId =
+  | "modal"
+  | "lightning"
+  | "cerebrium"
+  | "daytona"
+  | "deepgram";
+
+export type RoutingMode = "modal_only" | "multicloud";
+
+export type CpuOffloadMode = "local" | "daytona";
+
+export interface CloudProviderState {
+  provider_id: MultiCloudProviderId;
+  enabled: boolean;
+  credits_total_usd: number;
+  credits_used_usd: number;
+  credits_remaining_usd: number;
+  hard_cap_usd: number;
+  expires_at: string | null;
+  days_to_expiration: number | null;
+  expired: boolean;
+  max_concurrency: number;
+  gpu_model: string;
+  vram_gb: number;
+  priority_override: number | null;
+  configured: boolean;
+}
+
+export interface CloudProviderUpdatePayload {
+  enabled?: boolean;
+  credits_total_usd?: number;
+  hard_cap_usd?: number;
+  expires_at?: string | null;
+  max_concurrency?: number;
+  priority_override?: number | null;
+}
+
+export interface ProviderBreakdownEntry {
+  segments?: number;
+  estimated_usd: number;
+  disk_gib?: number;
+  seconds_per_stage?: number;
+  alerts: string[];
+}
+
+export interface SubtitleGenerateRequest {
+  language: string;
+  model?: "nova-3";
+  formats?: Array<"srt" | "vtt">;
+}
+
+export interface SongSubtitlesResponse {
+  song_id: string;
+  status: "ready" | "missing";
+  srt_path: string | null;
+  vtt_path: string | null;
+  duration_sec?: number;
+  estimated_usd?: number;
+  segment_count?: number;
+  language?: string;
+}
+
 export interface CloudProviderQuote {
   provider: CloudProvider;
   label: string;
@@ -161,6 +223,8 @@ export interface MasteringConfigValues {
   intelligence_level: IntelligenceLevel;
   vsr_routing_mode: VsrRoutingMode;
   cloud_provider: CloudProvider;
+  routing_mode?: RoutingMode;
+  cpu_offload_mode?: CpuOffloadMode;
   vae_decoder_backend: VaeDecoderBackend;
   audio_profile: AudioProfile;
   temporal_policy: TemporalPolicy;
@@ -449,6 +513,10 @@ export interface BatchEstimateResponse {
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
   cloud_provider?: CloudProvider;
+  routing_mode?: RoutingMode;
+  cpu_offload_mode?: CpuOffloadMode;
+  projected_mix?: boolean;
+  provider_breakdown?: Record<string, ProviderBreakdownEntry>;
   vae_decoder_backend?: VaeDecoderBackend;
   cloud_comparison?: CloudArbitrageComparison;
   routing_savings_pct?: number;
@@ -464,6 +532,8 @@ export interface SegmentRecord {
   modal_call_id: string | null;
   worker_gpu: string | null;
   useful_frames: number;
+  provider_id?: string | null;
+  provider_run_id?: string | null;
 }
 
 export interface SongRecord {
@@ -509,6 +579,8 @@ export interface BatchDetail {
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
   cloud_provider?: CloudProvider;
+  routing_mode?: RoutingMode;
+  cpu_offload_mode?: CpuOffloadMode;
   vae_decoder_backend?: VaeDecoderBackend;
   songs: SongRecord[];
 }

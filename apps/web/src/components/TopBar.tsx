@@ -158,15 +158,20 @@ export function TopBar({
           >
             {liveContainers === null ? `0/${maxContainers}` : `${liveContainers}/${maxContainers}`}
           </span>
-          {lastKillReport?.verified_zero && (
+          {lastKillReport && (
             <span
               className="rounded-full px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold"
               style={{
-                background: "var(--accent-cyan-soft-bg)",
-                color: "var(--accent-cyan)",
+                background: lastKillReport.verified_zero
+                  ? "var(--accent-cyan-soft-bg)"
+                  : "var(--accent-indigo-soft-bg)",
+                color: lastKillReport.verified_zero
+                  ? "var(--accent-cyan)"
+                  : "var(--accent-indigo)",
               }}
+              title={lastKillReport.telemetry_message}
             >
-              0 vivos
+              {lastKillReport.verified_zero ? "0 vivos" : "Sin verificar"}
             </span>
           )}
         </div>

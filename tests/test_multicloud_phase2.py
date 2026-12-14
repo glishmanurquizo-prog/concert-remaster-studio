@@ -120,6 +120,8 @@ def test_hobby_http():
             )
             return httpx.Response(202, json={"run_id": "foo"})
         assert req.headers["Authorization"] == "Bearer control"
+        if req.method == "GET" and req.url.path.endswith("/runs"):
+            return httpx.Response(200, json={"items": []})
         if req.method == "DELETE":
             return httpx.Response(200, text="ok")
         return httpx.Response(200, json={"status": "success", "runtimeMs": 1200})

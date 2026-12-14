@@ -1,4 +1,6 @@
-"""Cerebrium HTTP entry point. Storage credentials live in worker secrets."""
+"""Cerebrium HTTP entry point. Configure CRS_CACHE_MOUNT, CRS_WORK_MOUNT and
+CRS_COMFYUI_DIR in the worker environment before the shared engine loads.
+"""
 
 from typing import Any
 

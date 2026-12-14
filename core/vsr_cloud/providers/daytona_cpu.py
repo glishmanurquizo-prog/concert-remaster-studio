@@ -160,15 +160,18 @@ class DaytonaCPUProvider:
             if attempted:
                 try:
                     # Creation can time out after the provider allocated a sandbox.
-                    targets = (
-                        [box]
-                        if box is not None
-                        else [
-                            b
-                            for b in self._sandboxes(client)
-                            if b.labels.get("reservation") == token
-                        ]
-                    )
+                    if box is not None:
+                        targets = [box]
+                    else:
+                        for attempt in range(3):
+                            targets = [
+                                b for b in self._sandboxes(client)
+                                if b.labels.get("reservation") == token
+                            ]
+                            if targets:
+                                break
+                            if attempt < 2:
+                                time.sleep(0.25)
                     for target in targets:
                         target.delete(wait=True)
                     if any(

@@ -566,6 +566,11 @@ class ModalOrchestrator:
         )
         preset = self._get_preset(preset_id)
         preset_mode = str(preset["config"].get("mode", "production"))
+        external = (
+            external_providers(self.db)
+            if routing_mode == "multicloud" and preset_mode != "canary_129f" else []
+        )
+        # Any segment can fall back to an eager worker after preemption.
         inputs, estimate_assets = self._build_estimate_inputs(
             asset_ids,
             temporal_policy=temporal_policy,
@@ -573,8 +578,8 @@ class ModalOrchestrator:
             preset_mode=preset_mode,
             vsr_routing_mode=norm_routing,
             intelligence_level=resolved_intel,
-            vae_accel_mode=norm_vae_accel,
-            vae_decoder_backend=norm_decoder_backend,
+            vae_accel_mode="eager" if external else norm_vae_accel,
+            vae_decoder_backend="compiled_graph" if external else norm_decoder_backend,
         )
         spent_today = self.db.get_spent_today_usd()
         daily_cap = (
@@ -705,17 +710,20 @@ class ModalOrchestrator:
         extra = {}
         if routing_mode == "multicloud":
             count = est_dict["total_segments"]
-            providers = [ModalProvider(rate_card=rate_card)]
-            if preset_mode != "canary_129f":
-                providers.extend(external_providers(self.db))
+            providers = [ModalProvider(rate_card=rate_card), *external]
             dispatcher = MultiCloudDispatcher(self.db, providers)
             adaptive = norm_routing == "adaptive_2x_2_5x"
             # Project the same weighted mix as the current FinOps model until Stage 1 runs.
             small = round(count * (1 - routing_factor) / 0.35)
             seconds = est_dict["gpu_seconds_billable"] / max(1, count) / routing_factor
+            durations = {
+                small_scale: rate_card.compute_segment_600f_gpu_sec(
+                    routing_multiplier=factor, vae_accel_mode="eager", intelligence_level=resolved_intel
+                ) if external else seconds * factor
+                for small_scale, factor in ((True, 0.65), (False, 1.0))
+            }
             breakdown = dispatcher.estimate(
-                SegmentDispatchRequest("estimate", i, "", "2.0x" if i < small else "2.5x",
-                                       seconds * (0.65 if i < small else 1))
+                SegmentDispatchRequest("estimate", i, "", "2.0x" if i < small else "2.5x", durations[i < small])
                 for i in range(count)
             )
             extra = {"provider_breakdown": breakdown, "projected_mix": adaptive}
@@ -2076,8 +2084,12 @@ class ModalOrchestrator:
         batch_id = job.split("/")[0]
         with self.db.read_conn() as conn:
             song = conn.execute(
-                "SELECT id FROM songs WHERE batch_id=? AND asset_id=?", (batch_id, src["id"])
+                """SELECT s.id, b.routing_mode FROM songs s JOIN batches b ON b.id=s.batch_id
+                   WHERE s.batch_id=? AND s.asset_id=?""", (batch_id, src["id"])
             ).fetchone()
+        mirror = song["routing_mode"] == "modal_only" or any(
+            row["provider_id"] == "modal" and row["enabled"] for row in self.db.list_cloud_providers()
+        )
         telemetry = provider.run_stage1_remote(
             {
                 "batch_id": batch_id,
@@ -2088,9 +2100,9 @@ class ModalOrchestrator:
                 "fps_num": int(src["fps_num"]),
                 "fps_den": int(src["fps_den"]),
                 "vsr_routing_mode": routing,
-                "mirror_modal": True,
+                "mirror_modal": mirror,
             },
-            env | self.vault.get_modal_subprocess_env(),
+            env | (self.vault.get_modal_subprocess_env() if mirror else {}),
         )
         self._log_stage1_sync(f"Daytona Stage 1 completado en {telemetry['elapsed_s']:.1f}s")
 
@@ -2160,7 +2172,8 @@ class ModalOrchestrator:
             app_name=self.app_name, modal_cli=self._modal_cli, cmd_runner=self._cmd_runner,
             modal_env=self.vault.get_modal_subprocess_env(),
         )
-        providers = [ModalProvider(executor=executor, sdk=sdk), *external_providers(self.db, self.vault, env)]
+        external = external_providers(self.db, self.vault, env)
+        providers = [ModalProvider(executor=executor, sdk=sdk), *external]
         dispatcher = MultiCloudDispatcher(self.db, providers, store, remote_cpu=remote_cpu)
         manifests: dict[str, dict[str, Any]] = {}
         requests = {}
@@ -2185,8 +2198,8 @@ class ModalOrchestrator:
                 config.update(options, chunk=chunk, width=width, height=height)
                 duration = rate.compute_segment_600f_gpu_sec(
                     routing_multiplier=0.65 if scale == "2.0x" else 1.0,
-                    vae_accel_mode=options["vae_accel_mode"],
-                    vae_decoder_backend=options["vae_decoder_backend"],
+                    vae_accel_mode="eager" if external else options["vae_accel_mode"],
+                    vae_decoder_backend="compiled_graph" if external else options["vae_decoder_backend"],
                 )
                 requests[seg] = SegmentDispatchRequest(job, idx, f"{job}/segments", scale, duration, config)
 

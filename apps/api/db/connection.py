@@ -224,7 +224,9 @@ class StudioDatabase:
                 "SELECT COALESCE(SUM(amount),0) FROM provider_reservations WHERE provider_id=?",
                 (provider_id,),
             ).fetchone()[0]
-            cap = min(row["hard_cap_usd"], row["credits_total_usd"] or row["hard_cap_usd"])
+            cap = row["hard_cap_usd"]
+            if row["credits_total_usd"] or provider_id in {"modal", "lightning", "cerebrium"}:
+                cap = min(cap, row["credits_total_usd"])
             if round(row["credits_used_usd"] + held + amount, 12) > cap:
                 raise ValueError(f"Saldo insuficiente o hard_cap_usd excedido para {provider_id}")
             if not check_only:
@@ -232,6 +234,13 @@ class StudioDatabase:
                     "INSERT INTO provider_reservations VALUES (?,?,?)", (token, provider_id, amount)
                 )
         return token
+
+    def release_provider_reservation(self, token: str, provider_id: str, conn: sqlite3.Connection) -> None:
+        deleted = conn.execute(
+            "DELETE FROM provider_reservations WHERE id=? AND provider_id=?", (token, provider_id)
+        )
+        if not deleted.rowcount:
+            raise ValueError("Reserva de proveedor inválida")
 
     def settle_provider(
         self,

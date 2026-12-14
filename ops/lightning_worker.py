@@ -39,7 +39,10 @@ def run_segment(
     base = f"{prefix.rstrip('/')}/{stem}"
     marker = base + ".done.json"
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
-    with tempfile.TemporaryDirectory(prefix="crs-") as directory:
+    work = os.getenv("CRS_WORK_MOUNT")
+    if work:
+        Path(work).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="crs-", dir=work or None) as directory:
         root = Path(directory)
         done = root / f"{stem}.done.json"
         if store.exists(marker):

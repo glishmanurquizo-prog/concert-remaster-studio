@@ -59,11 +59,11 @@ class ProviderRouter:
                     rejected[key] = "Créditos vencidos"
                     continue
                 cost = provider.estimate_segment_cost(request)
-                amounts = (cost, state.hard_cap_usd, state.credits_used_usd)
+                amounts = (cost, state.hard_cap_usd, state.credits_used_usd, state.credits_total_usd)
                 if not all(math.isfinite(v) and v >= 0 for v in amounts):
                     raise ValueError
-                estimate, limit, used = map(lambda v: Decimal(str(v)), amounts)
-                if estimate * Decimal("1.15") > limit - used:
+                estimate, limit, used, credits = map(lambda v: Decimal(str(v)), amounts)
+                if estimate * Decimal("1.15") > min(limit, credits) - used:
                     rejected[key] = "Coste × 1.15 supera hard_cap_usd disponible"
                     continue
                 slots = cap.max_concurrency
@@ -134,7 +134,6 @@ def universal_kill_switch(
     from .providers.cerebrium_provider import CerebriumProvider, MissingServiceToken
 
     registered: dict[str, CloudWorkerProvider] = {}
-    missing_token = False
     errors = {}
     for index, provider in enumerate(providers):
         try:
@@ -150,7 +149,6 @@ def universal_kill_switch(
         except Exception as exc:
             if isinstance(exc, MissingServiceToken):
                 errors[key] = str(exc)
-                missing_token = True
             else:
                 errors[key] = type(exc).__name__
     for attempt in range(1, max(1, max_verify_rounds) + 1):
@@ -163,8 +161,6 @@ def universal_kill_switch(
             except Exception:
                 remaining[key] = None
         report = ShutdownReport(attempt, remaining, errors)
-        if missing_token:
-            raise ShutdownError(report)
         if report.verified_zero:
             return report
         if attempt < max_verify_rounds and sleep_sec > 0:

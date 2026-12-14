@@ -32,8 +32,13 @@ def register_provider_secrets(credentials: dict[str, str]) -> None:
     """Cover opaque bearer values even if a library logs them without a field name."""
     global _provider_secrets
     _provider_secrets = tuple(sorted({
-        credentials[k] for k in ("CEREBRIUM_API_KEY", "CEREBRIUM_SERVICE_ACCOUNT_TOKEN", "DAYTONA_API_KEY", "DEEPGRAM_API_KEY")
-        if credentials.get(k)
+        value for k in (
+            "CEREBRIUM_API_KEY", "CEREBRIUM_SERVICE_ACCOUNT_TOKEN", "DAYTONA_API_KEY",
+            "DEEPGRAM_API_KEY", "LIGHTNING_API_KEY", "LIGHTNING_USER_ID",
+            "UPCLOUD_S3_ACCESS_KEY_ID", "UPCLOUD_S3_SECRET_ACCESS_KEY",
+            "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
+        )
+        for value in (credentials.get(k), os.getenv(k)) if value
     }, key=len, reverse=True))
 
 

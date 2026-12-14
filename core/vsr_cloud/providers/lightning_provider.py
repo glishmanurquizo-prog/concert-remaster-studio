@@ -1,9 +1,13 @@
 """One bounded Lightning Job per segment. No persistent Studio GPU."""
 
 import json
+import os
 import re
 import shlex
+import threading
 import uuid
+from collections.abc import Callable
+from functools import wraps
 from typing import Any
 
 from ..kill_switch import redact_secrets
@@ -18,6 +22,7 @@ from .base import (
 )
 
 _PREFIX = "crs-vsr-"
+_AUTH_LOCK = threading.RLock()
 _TERMINAL = {
     "completed": "completed",
     "failed": "failed",
@@ -32,6 +37,25 @@ def _status(job: Any) -> str:
     return str(getattr(value, "name", value)).lower()
 
 
+def _authenticated(method: Callable) -> Callable:
+    """Scope SDK environment authentication to local calls, including lazy imports."""
+    @wraps(method)
+    def call(self: "LightningProvider", *args: Any, **kwargs: Any) -> Any:
+        with _AUTH_LOCK:
+            previous = {k: os.getenv(k) for k in self._auth}
+            try:
+                os.environ.update(self._auth)
+                return method(self, *args, **kwargs)
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+
+    return call
+
+
 class LightningProvider(CloudWorkerProvider):
     def __init__(
         self,
@@ -39,6 +63,8 @@ class LightningProvider(CloudWorkerProvider):
         teamspace: str,
         image: str,
         worker_env: dict[str, str],
+        api_key: str = "",
+        user_id: str = "",
         interruptible: bool = True,
         allow_on_demand_fallback: bool = False,
         max_concurrency: int = 2,
@@ -46,6 +72,9 @@ class LightningProvider(CloudWorkerProvider):
         sdk: Any = None,
     ):
         self.teamspace = teamspace
+        self._auth = {
+            k: v for k, v in (("LIGHTNING_API_KEY", api_key), ("LIGHTNING_USER_ID", user_id)) if v
+        }
         self.image = image
         self.worker_env = {
             key: value
@@ -60,6 +89,9 @@ class LightningProvider(CloudWorkerProvider):
                 "S3_BUCKET",
                 "S3_ADDRESSING_STYLE",
                 "S3_TRIAL_STARTED_AT",
+                "CRS_CACHE_MOUNT",
+                "CRS_WORK_MOUNT",
+                "CRS_COMFYUI_DIR",
             }
         }
         self.interruptible = interruptible
@@ -97,11 +129,17 @@ class LightningProvider(CloudWorkerProvider):
     def _job(self, name: str) -> Any:
         return self.sdk.Job(name, teamspace=self.teamspace)
 
+    @_authenticated
     def submit_segment(self, request: SegmentDispatchRequest) -> SegmentDispatchHandle:
         config = request.config | {"work_scale": request.scale_tier}
         payload = json.dumps(config, allow_nan=False)
-        if redact_secrets(payload) != payload or re.search(
-            r'(?i)"[^"]*(?:credential|password|secret|token|api_key|access_key)[^"]*"\s*:', payload
+        if (
+            any(json.dumps(value) in payload for value in self._auth.values())
+            or redact_secrets(payload) != payload
+            or re.search(
+                r'(?i)"[^"]*(?:credential|password|secret|token|api_key|access_key|lightning_user_id)[^"]*"\s*:',
+                payload,
+            )
         ):
             raise ValueError("Credenciales no permitidas en la configuración del segmento")
         if len(self.list_active_instances()) >= self.max_concurrency:
@@ -160,12 +198,14 @@ class LightningProvider(CloudWorkerProvider):
             return SegmentDispatchHandle("lightning", name, request.job_id, request.segment_id)
         raise RuntimeError("No hay capacidad Lightning")
 
+    @_authenticated
     def poll_segment(self, handle: SegmentDispatchHandle) -> SegmentStatusResult:
         job = self._job(handle.instance_id)
         stop = True
         try:
             status = _status(job)
             if status in _TERMINAL:
+                stop = False
                 code = getattr(job, "exit_code", None)
                 terminal = "preempted" if str(code) == "75" else _TERMINAL[status]
                 metrics = {
@@ -180,6 +220,7 @@ class LightningProvider(CloudWorkerProvider):
             if stop:
                 job.stop()
 
+    @_authenticated
     def cancel_segment(self, handle: SegmentDispatchHandle) -> None:
         self._job(handle.instance_id).stop()
 
@@ -192,6 +233,7 @@ class LightningProvider(CloudWorkerProvider):
             if job.name.startswith(_PREFIX)
         ]
 
+    @_authenticated
     def list_active_instances(self) -> list[ActiveInstanceInfo]:
         return [
             ActiveInstanceInfo(job.name, "lightning")
@@ -199,11 +241,13 @@ class LightningProvider(CloudWorkerProvider):
             if _status(job) not in _TERMINAL
         ]
 
+    @_authenticated
     def terminate_all(self) -> None:
         failures = []
         for job in self._jobs():
             try:
-                job.stop()
+                if _status(job) not in _TERMINAL:
+                    job.stop()
             except Exception:
                 failures.append(job.name)
         if failures:

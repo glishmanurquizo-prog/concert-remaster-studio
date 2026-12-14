@@ -45,7 +45,6 @@ from apps.api.services.media_scanner import (
 )
 from apps.api.services.modal_orchestrator import ModalOrchestrator
 from apps.api.services.vault import (
-    PROVIDER_KEYS,
     CredentialVault,
     ModalCredentialTestResult,
     VaultStatusResponse,
@@ -1283,8 +1282,8 @@ def create_app(
 
     @app.put("/api/cloud/providers/{provider_id}")
     def put_cloud_provider(provider_id: str, body: ProviderUpdate) -> dict[str, Any]:
-        if provider_id not in PROVIDER_KEYS:
-            raise HTTPException(404, "Proveedor desconocido")
+        if provider_id not in {"modal", "lightning", "cerebrium", "daytona", "deepgram"}:
+            raise HTTPException(422, "Proveedor desconocido")
         db.upsert_cloud_provider(provider_id, **body.model_dump(mode="json", exclude_unset=True))
         return next(row for row in get_cloud_providers() if row["provider_id"] == provider_id)
 

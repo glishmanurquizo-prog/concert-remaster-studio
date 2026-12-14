@@ -208,7 +208,7 @@ def test_lightning_terminal(lightning, status):
     assert "opaque" not in args["command"]
     sdk.Job.return_value.status = status
     provider.poll_segment(handle)
-    sdk.Job.return_value.stop.assert_called_once()
+    sdk.Job.return_value.stop.assert_not_called()
 
 
 def test_lightning_submit_error_no_fallback(lightning):

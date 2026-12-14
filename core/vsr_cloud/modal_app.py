@@ -144,14 +144,14 @@ if TYPE_CHECKING:
 APP_NAME = "concert-remaster-studio-v2"
 CACHE_VOL_NAME = "seedvr2-cache-v2"
 WORK_VOL_NAME = "concert-remaster-work-v2"
-CACHE_MOUNT = "/cache"
-WORK_MOUNT = "/work"
+CACHE_MOUNT = os.getenv("CRS_CACHE_MOUNT", "/cache")
+WORK_MOUNT = os.getenv("CRS_WORK_MOUNT", "/work")
 
 # Image code/artifact root. Volume mount points (/work, /cache) MUST stay absent or 100% empty
 # in every image layer: Modal refuses to mount a Volume on a non-empty path at container start
 # ("cannot mount volume on non-empty path"). Code, lockfile and WORKDIR therefore live in /app.
 APP_CODE_DIR = "/app"
-COMFYUI_DIR = f"{APP_CODE_DIR}/comfy"
+COMFYUI_DIR = os.getenv("CRS_COMFYUI_DIR", "/app/comfy")
 VOLUME_MOUNT_POINTS: tuple[str, ...] = (WORK_MOUNT, CACHE_MOUNT)
 # Container-local ephemeral Inductor/Triton caches (NEVER shared /work -> prevents multi-GPU JSONDecodeError)
 RUNTIME_INDUCTOR_CACHE_DIR = "/tmp/inductor_cache"

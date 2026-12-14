@@ -1,6 +1,7 @@
 """Cerebrium asynchronous runs and service-account control plane."""
 
 import re
+import threading
 from typing import Any
 
 import httpx
@@ -27,6 +28,9 @@ def _id(value: str) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
         raise ValueError("Identificador Cerebrium no válido")
     return value
+
+
+_SUBMIT_LOCK = threading.Lock()
 
 
 class CerebriumProvider(CloudWorkerProvider):
@@ -95,9 +99,26 @@ class CerebriumProvider(CloudWorkerProvider):
             artifact_prefix=request.artifact_prefix,
             config=request.config | {"work_scale": request.scale_tier},
         )
-        result = self._request("POST", self.endpoint, params={"async": "true"}, json=payload)
-        run = _id(result["run_id"])
-        self._runs.add(run)
+        # Serialize snapshot + acceptance across local batches sharing this app.
+        with _SUBMIT_LOCK:
+            before = self._active_runs() | self._runs
+            try:
+                result = self._request("POST", self.endpoint, params={"async": "true"}, json=payload)
+                run = _id(result["run_id"])
+            except Exception:
+                new_runs = self._active_runs() - before
+                self._runs.update(new_runs)
+                failures = 0
+                for orphan in new_runs:
+                    try:
+                        self.cancel_segment(SegmentDispatchHandle("cerebrium", orphan, "", 0))
+                        self._runs.discard(orphan)
+                    except Exception:
+                        failures += 1
+                if failures:
+                    raise RuntimeError("Cancelación de Cerebrium sin confirmar") from None
+                raise
+            self._runs.add(run)
         return SegmentDispatchHandle("cerebrium", run, request.job_id, request.segment_id)
 
     def poll_segment(self, handle: SegmentDispatchHandle) -> SegmentStatusResult:

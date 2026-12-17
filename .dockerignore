@@ -1,0 +1,21 @@
+# Deny by default, including .git, .venv, apps/web, tests, videos and outputs.
+**
+!core/**/*.py
+!core/**/*.vpy
+!core/vsr_cloud/versions.lock.json
+!ops/**/*.py
+!ops/cerebrium.toml
+
+# Keep local files out even under the allowed source trees.
+**/.*/**
+**/.env*
+**/*.db
+**/*.enc
+**/__pycache__/**
+**/tests/**
+**/outputs/**
+**/videos/**
+**/cache/**
+**/secrets/**
+**/credentials.py
+**/secrets.py

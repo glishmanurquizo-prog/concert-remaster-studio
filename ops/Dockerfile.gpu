@@ -1,0 +1,121 @@
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim-bookworm
+WORKDIR /app
+ENV PYTHONPATH=/app \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN --mount=type=cache,target=/var/lib/apt/lists \
+    test "$(dpkg --print-architecture)" = amd64 && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        git curl ffmpeg libgl1 libglib2.0-0 && \
+    ffmpeg -hide_banner -encoders | grep -w hevc_nvenc
+
+COPY core/vsr_cloud/versions.lock.json /app/versions.lock.json
+RUN python - <<'PY'
+import json
+import subprocess
+import sys
+
+runtime = json.load(open("versions.lock.json"))["runtime"]
+assert sys.version_info[:2] == tuple(map(int, runtime["python_version"].split(".")))
+subprocess.run(["pip", "install", "--index-url", runtime["pytorch_index_url"],
+                "torch", "torchvision"], check=True)
+PY
+
+RUN pip install huggingface_hub safetensors einops scipy psutil pydantic numpy \
+    easydict opencv-python-headless onnxruntime transformers timm kornia \
+    boto3 uvicorn fastapi
+
+# Reuse the CPU build checks without importing Modal or creating cloud resources.
+RUN --mount=type=bind,source=core,target=/app/core python - <<'PY'
+import ast
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from core.vsr_cloud.inference_loader import load_engine
+
+engine = load_engine()
+lock = engine.load_versions_lock()
+runtime = lock.runtime
+engine.validate_tensorrt_version_policy(runtime.tensorrt_spec)
+assert runtime.tensorrt_spec == engine.PINNED_TENSORRT_SPEC
+os.environ.update(engine.BUILD_SCRATCH_ENV)
+
+# These three definitions live after the loader's deployment boundary.
+source = Path(engine.__file__)
+tree = ast.parse(source.read_bytes())
+tree.body = [
+    node for node in tree.body
+    if (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+        and node.target.id == "COMFY_EXCLUDED_REQUIREMENTS")
+    or (isinstance(node, ast.FunctionDef) and node.name in {
+        "filter_comfy_requirements", "build_comfy_import_smoke_script"
+    })
+]
+exec(compile(tree, str(source), "exec"), vars(engine))
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+def checkout(repo, sha, dest):
+    run("git", "init", dest)
+    run("git", "-C", dest, "fetch", "--depth", "1", repo, sha)
+    run("git", "-C", dest, "checkout", "FETCH_HEAD")
+    assert subprocess.check_output(["git", "-C", dest, "rev-parse", "HEAD"]).decode().strip() == sha
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    comfy = Path(engine.COMFYUI_DIR)
+    checkout(lock.comfyui.repo, lock.comfyui.commit_sha, root / "comfy")
+    shutil.copytree(root / "comfy", comfy, ignore=shutil.ignore_patterns(".git"))
+    reqs = engine.filter_comfy_requirements(
+        (comfy / "requirements.txt").read_text(), runtime.comfy_kitchen_spec
+    )
+    requirements = root / "requirements.txt"
+    requirements.write_text("\n".join(reqs) + "\n")
+    run("pip", "install", "-r", requirements, runtime.comfy_kitchen_spec)
+    run("pip", "install", runtime.pynvcodec_spec)
+    run("pip", "install", runtime.tensorrt_spec, runtime.onnx_spec)
+
+    Path("crs_birefnet").mkdir()
+    for name in ("birefnet.py", "BiRefNet_config.py"):
+        run("curl", "-fsSL", "https://huggingface.co/ZhengPeng7/BiRefNet_lite-matting/raw/"
+            f"{engine.BIREFNET_CODE_SHA}/{name}", "-o", f"crs_birefnet/{name}")
+    checkout("https://github.com/DepthAnything/Video-Depth-Anything.git",
+             engine.VIDEO_DEPTH_CODE_SHA, root / "depth")
+    depth = Path("video_depth_anything")
+    shutil.copytree(root / "depth" / depth, depth)
+    shutil.copytree(root / "depth/utils", depth / "utils")
+    module = depth / "video_depth.py"
+    module.write_text(module.read_text().replace("from utils.util import ", "from .utils.util import "))
+
+    run("python", "-c", "from video_depth_anything.video_depth import VideoDepthAnything; "
+        "from crs_birefnet.birefnet import BiRefNet")
+    engine.run_build_time_vae_smoke_test()
+    run("python", "-c", engine.build_comfy_import_smoke_script())
+PY
+
+ENV CRS_CACHE_MOUNT=/cache \
+    CRS_WORK_MOUNT=/work \
+    CRS_COMFYUI_DIR=/app/comfy \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
+    SEEDVR2_BATCHED_SDPA=1 \
+    TORCH_CUDNN_V8_API_ENABLED=1 \
+    TORCH_CUDNN_SDP_ENABLED=1 \
+    CUDA_MODULE_LOADING=LAZY \
+    SEEDVR2_VAE_CACHE_QUANT_BYTES=1099511627776 \
+    CUDNN_CUDA_GRAPH_RETENTION=none \
+    TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+    TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+    TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS=ATEN \
+    TORCHINDUCTOR_COORDINATE_DESCENT_TUNING=0 \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/inductor_cache \
+    TRITON_CACHE_DIR=/tmp/triton_cache
+
+COPY core/ /app/core/
+COPY ops/ /app/ops/
+RUN python -c "from ops.cerebrium_worker import app; from ops.lightning_worker import run_segment"

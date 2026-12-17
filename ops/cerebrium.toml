@@ -3,9 +3,10 @@
 [cerebrium.deployment]
 name = "crs-vsr"
 python_version = "3.12"
+docker_base_image_url = "ghcr.io/glishmanurquizo-prog/crs-gpu:latest"
 disable_auth = false
 
-[cerebrium.runtime]
+[cerebrium.runtime.custom]
 port = 8000
 entrypoint = ["uvicorn", "ops.cerebrium_worker:app", "--host", "0.0.0.0", "--port", "8000"]
 

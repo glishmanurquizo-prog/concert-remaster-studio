@@ -27,12 +27,17 @@ Hard Bans Preserved:
 from __future__ import annotations
 
 import contextlib
+import gc
 import hashlib
+import inspect
 import json
 import os
 import re
+import sys
 import tempfile
 import time
+import types
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,6 +56,199 @@ SUPPORTED_TILE_RESOLUTIONS: tuple[tuple[int, int], ...] = (TILE_HW_2_5X, TILE_HW
 
 # Hard peak VRAM ceiling for 3-lane execution on RTX PRO 6000 Blackwell (95.50 GiB usable)
 MAX_3LANE_VRAM_GIB: float = 68.53
+
+# Accelerated VAEDecode temporal slice cap: 2 latents (<= 8 frames/step) in FP16 -> < 2.4 GiB peak tensor
+# (avoids the 18.75 GiB single-tensor FP32 allocation seen at slice=8 latents / 32 frames on sm_120).
+DECODE_TEMPORAL_SLICE_LATENTS: int = 2
+MAX_DECODE_PEAK_TENSOR_GIB: float = 2.5
+
+_CAUSAL_CACHE_DYNAMO_DISABLE_METHODS: tuple[str, ...] = (
+    "_store",
+    "store",
+    "__setitem__",
+    "__getitem__",
+    "get",
+    "pop",
+    "clear",
+    "free",
+    "update",
+    "_pack",
+    "_unpack",
+    "_load",
+    "_offload",
+    "_put",
+)
+_CACHE_PARAM_NAMES: frozenset[str] = frozenset(
+    {"memory_cache", "memory_state", "cache", "causal_cache"}
+)
+
+
+def release_cuda_vram() -> None:
+    """Force GC and release cached CUDA memory blocks between phases or before fallbacks."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def resolve_safe_decode_slice_latents(requested_slice: int | None = None) -> int:
+    """Cap accelerated VAEDecode temporal slicing to ``DECODE_TEMPORAL_SLICE_LATENTS`` (2 latents / <= 8f)."""
+    if requested_slice is None:
+        return DECODE_TEMPORAL_SLICE_LATENTS
+    return max(1, min(int(requested_slice), DECODE_TEMPORAL_SLICE_LATENTS))
+
+
+def estimate_decode_peak_tensor_gib(
+    slice_latents: int = DECODE_TEMPORAL_SLICE_LATENTS,
+    *,
+    tile_hw: tuple[int, int] = TILE_HW_2_5X,
+    channels: int = 256,
+    dtype: torch.dtype = torch.float16,
+) -> float:
+    """Estimate the largest intermediate Decoder 5D tensor ``(1, C, 4*slice_latents, H, W)`` in GiB."""
+    frames = max(1, int(slice_latents) * 4)
+    elem_bytes = torch.empty((), dtype=dtype).element_size()
+    total_bytes = int(channels) * frames * int(tile_hw[0]) * int(tile_hw[1]) * elem_bytes
+    return float(total_bytes) / float(1024 ** 3)
+
+
+def disable_dynamo_on_causal_cache(vae_module_or_cls: Any) -> list[str]:
+    """Mark ``CausalMemoryCache`` dict-mutator methods (and ``_ck_buffered``) with ``torch._dynamo.disable``.
+
+    Prevents TorchDynamo from guarding ``len(memory_cache.plain)`` or ``dict.keys(memory_cache.plain)``
+    across causal slices, eliminating ``config.recompile_limit (8)`` recompilations.
+    """
+    if vae_module_or_cls is None:
+        return []
+    dynamo = getattr(torch, "_dynamo", None)
+    disable_fn = getattr(dynamo, "disable", None)
+    if not callable(disable_fn):
+        return []
+
+    wrapped_names: list[str] = []
+    cache_cls: Any
+    vae_mod: Any | None = None
+    if isinstance(vae_module_or_cls, type):
+        cache_cls = vae_module_or_cls
+    else:
+        vae_mod = vae_module_or_cls
+        cache_cls = getattr(vae_module_or_cls, "CausalMemoryCache", None)
+
+    if isinstance(cache_cls, type):
+        for method_name in _CAUSAL_CACHE_DYNAMO_DISABLE_METHODS:
+            raw = cache_cls.__dict__.get(method_name)
+            if raw is None:
+                # Check inherited Python methods (skip built-in C/object descriptors)
+                for base in cache_cls.__mro__[1:]:
+                    if base is object:
+                        continue
+                    if method_name in base.__dict__:
+                        raw = base.__dict__[method_name]
+                        break
+            if raw is None or isinstance(
+                raw,
+                (
+                    classmethod,
+                    staticmethod,
+                    types.BuiltinFunctionType,
+                    types.WrapperDescriptorType,
+                    types.MethodDescriptorType,
+                ),
+            ):
+                continue
+            if not callable(raw) or getattr(raw, "_crs_dynamo_disabled", False):
+                continue
+            wrapped = disable_fn(raw)
+            with contextlib.suppress(AttributeError, TypeError):
+                wrapped._crs_dynamo_disabled = True
+            setattr(cache_cls, method_name, wrapped)
+            wrapped_names.append(f"{cache_cls.__name__}.{method_name}")
+
+    if vae_mod is not None:
+        ck_buf = getattr(vae_mod, "_ck_buffered", None)
+        if callable(ck_buf) and not getattr(ck_buf, "_crs_dynamo_disabled", False):
+            wrapped_ck = disable_fn(ck_buf)
+            with contextlib.suppress(AttributeError, TypeError):
+                wrapped_ck._crs_dynamo_disabled = True
+            vae_mod._ck_buffered = wrapped_ck
+            wrapped_names.append("_ck_buffered")
+
+    return wrapped_names
+
+
+def _module_accepts_cache_args(module: torch.nn.Module) -> bool:
+    try:
+        sig = inspect.signature(module.forward)
+    except (ValueError, TypeError):
+        return False
+    return any(name in _CACHE_PARAM_NAMES for name in sig.parameters)
+
+
+def _has_stateful_or_causal_descendant(
+    module: torch.nn.Module,
+    conv_cls: type[Any] | None = None,
+) -> bool:
+    for sub in module.modules():
+        if _is_inflated_causal_conv3d(sub, conv_cls):
+            return True
+        if _module_accepts_cache_args(sub):
+            return True
+        if any(hasattr(sub, attr) for attr in ("plain", "causal_cache", "_causal_cache")):
+            return True
+    return False
+
+
+def find_pure_tensor_submodules(
+    root_module: torch.nn.Module,
+    *,
+    conv_cls: type[Any] | None = None,
+    skip_names: Sequence[str] = (),
+    skip_groupnorm: bool = False,
+) -> list[tuple[torch.nn.Module, str, torch.nn.Module]]:
+    """Discover pure tensor submodules (no Python dict / ``CausalMemoryCache`` state) for safe ``torch.compile``.
+
+    Selects pure blocks and leaves (``GroupNorm`` ``norm1``/``norm2``/``conv_norm_out``,
+    ``ResnetBlock``, ``Downsample``, ``Upsample``, ``Attention``, ``InflatedCausalConv3d.conv``,
+    ``nn.Conv3d``/``nn.Conv2d``/``nn.Linear``) without ever wrapping outer stateful ``forward``
+    methods that mutate ``memory_cache.plain``.
+    """
+    skip_set = {s.lower() for s in skip_names}
+    found: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
+
+    def _visit(parent: torch.nn.Module) -> None:
+        for child_name, child in list(parent.named_children()):
+            if child_name.lower() in skip_set:
+                continue
+            if skip_groupnorm and isinstance(child, torch.nn.GroupNorm):
+                continue
+
+            is_causal = _is_inflated_causal_conv3d(child, conv_cls) or _module_accepts_cache_args(child)
+            if is_causal:
+                # Never compile stateful InflatedCausalConv3d wrapper directly; descend into pure `.conv` if present
+                _visit(child)
+                continue
+
+            is_container = isinstance(
+                child, (torch.nn.ModuleList, torch.nn.ModuleDict, torch.nn.Sequential)
+            )
+            has_stateful_child = _has_stateful_or_causal_descendant(child, conv_cls)
+            has_gn_child = skip_groupnorm and any(
+                isinstance(m, torch.nn.GroupNorm) for m in child.modules()
+            )
+            has_skip_descendant = bool(skip_set) and any(
+                n.lower() in skip_set for n, _ in child.named_modules() if n
+            )
+            if is_container or has_stateful_child or has_gn_child or has_skip_descendant:
+                _visit(child)
+                continue
+
+            has_params = any(True for _ in child.parameters())
+            if has_params or isinstance(
+                child, (torch.nn.Conv3d, torch.nn.Conv2d, torch.nn.Linear, torch.nn.GroupNorm)
+            ):
+                found.append((parent, child_name, child))
+
+    _visit(root_module)
+    return found
 
 
 def normalize_vae_accel_mode(raw: str | None = None) -> VaeAccelMode:
@@ -145,9 +343,11 @@ def resolve_mega_cache_dir(
 
 
 def _atomic_write_file(dest: Path, *parts: bytes) -> Path:
+    """Write ``parts`` into a process/UUID-unique ``.tmp`` file and atomically promote via ``os.replace``."""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    unique_prefix = f".{dest.name}.pid{os.getpid()}.{uuid.uuid4().hex[:8]}."
     with tempfile.NamedTemporaryFile(
-        dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp", delete=False
+        dir=dest.parent, prefix=unique_prefix, suffix=".tmp", delete=False
     ) as tmp:
         tmp_path = Path(tmp.name)
         try:
@@ -548,6 +748,7 @@ def make_comfy_causal_slice(
     model: torch.nn.Module, vae_module: Any, *, phase: Literal["encode", "decode"]
 ) -> Callable[[torch.Tensor, list[torch.Tensor]], tuple[torch.Tensor, list[torch.Tensor]]]:
     """Flatten the pinned ComfyUI tensor cache with one fresh native cache per invocation."""
+    disable_dynamo_on_causal_cache(vae_module)
     layer = model.encoder if phase == "encode" else model.decoder
     native_call = model._encode if phase == "encode" else model._decode
     slice_size = {"head_frames": None} if phase == "encode" else {"tail_frames": None}
@@ -556,6 +757,8 @@ def make_comfy_causal_slice(
     class _DenseCache(vae_module.CausalMemoryCache):
         def _packable(self, value: torch.Tensor) -> bool:
             return False
+
+    disable_dynamo_on_causal_cache(_DenseCache)
 
     @torch.no_grad()
     def slice_call(x: torch.Tensor, state: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -579,6 +782,7 @@ def make_comfy_causal_slice(
             cache.free()
 
     slice_call.export_module = layer  # type: ignore[attr-defined]
+    slice_call.vae_module = vae_module  # type: ignore[attr-defined]
     return slice_call
 
 
@@ -748,29 +952,43 @@ class VaeSiliconAccelerator:
         self.fallback_reason: str | None = None
         self.compile_s: float = 0.0
         self._dirty_cache: bool = False
+        self._mega_cache_checked: bool = False
 
     def load_mega_cache(self) -> bool:
-        """Load portable Mega-Cache artifacts on container/session boot."""
-        if self.effective_mode == "eager":
-            return False
+        """Load portable Mega-Cache artifacts on container/session boot (even if default mode is eager)."""
+        self._mega_cache_checked = True
         return self.mega_cache.load()
 
     def save_mega_cache(
         self, *, phase: VaeCachePhase = "decode", commit_cb: Callable[[], None] | None = None
     ) -> bool:
         """Persist portable Mega-Cache artifacts atomically after cold compilation."""
-        if self.effective_mode == "eager" or not self._dirty_cache:
+        if self.effective_mode == "eager":
+            return False
+        phase_missing = (
+            not self.mega_cache._checkpoint_path(phase).is_file()
+            and any(k.startswith(phase) or f"_{phase}_" in k for k in self._compiled_callables)
+        )
+        if not self._dirty_cache and not phase_missing:
             return False
         saved = self.mega_cache.save(phase=phase, commit_cb=commit_cb)
         if saved:
             self._dirty_cache = False
         return saved
 
+    def _degrade_to_compiled(self, reason: str) -> None:
+        self.effective_mode = "compiled"
+        self.fallback_reason = reason
+        self._graphs.clear()
+        release_cuda_vram()
+        print(f"[VAE-ACCEL] fallback_to_compiled reason={reason}", flush=True)
+
     def _degrade_to_eager(self, reason: str) -> None:
         self.effective_mode = "eager"
         self.fallback_reason = reason
         self._graphs.clear()
         self._compiled_callables.clear()
+        release_cuda_vram()
         print(f"[VAE-ACCEL] fallback_to_eager reason={reason}", flush=True)
 
     def get_compiled_callable(
@@ -787,6 +1005,9 @@ class VaeSiliconAccelerator:
         if not callable(self._compile_fn):
             self._degrade_to_eager("torch.compile no disponible; degradacion limpia a eager.")
             return fn
+        # Lazy Mega-Cache hydration before compiling if boot did not check yet
+        if not self.mega_cache.hit and not self._mega_cache_checked:
+            self.load_mega_cache()
         t0 = time.monotonic()
         print(
             f"[VAE-ACCEL] compile_start key={key} mode={self.effective_mode} torch_compile_mode=default",
@@ -844,23 +1065,29 @@ class VaeSiliconAccelerator:
         *,
         phase: Literal["encode", "decode"],
         tile_hw: tuple[int, int],
-        slice_latents: int = 8,
+        slice_latents: int | None = None,
     ) -> torch.Tensor:
         """Execute a single tile ``(B, C, T, H, W)`` sequentially through causal ``INIT``/``ACTIVE`` slices.
 
         - Preserves ``CausalMemoryCache`` tensors explicitly across slices without bypassing causal
           conv state.
         - Never batches 4 tiles in parallel (strictly 1 tile at a time to honor ``<= 68.53 GiB`` VRAM).
+        - Uses ``DECODE_TEMPORAL_SLICE_LATENTS = 2`` (``<= 8`` frames/step) by default for decode.
         - Captures at most 2 static graphs (``INIT`` and ``ACTIVE``) per ``(phase, tile_hw)``.
-        - Automatically degrades to ``eager`` on any compilation or graph capture/replay error.
+        - Automatically degrades cleanly to ``compiled`` / ``eager`` releasing VRAM on error.
         """
         validate_no_bf16(tile_5d, f"{phase}_input")
         is_encode = phase == "encode"
-        slices = _split_causal_slices(tile_5d, is_encode=is_encode, slice_latents=slice_latents)
+        eff_slice = (
+            (8 if is_encode else DECODE_TEMPORAL_SLICE_LATENTS)
+            if slice_latents is None
+            else int(slice_latents)
+        )
+        slices = _split_causal_slices(tile_5d, is_encode=is_encode, slice_latents=eff_slice)
         if not slices:
             raise ValueError("No causal slices produced for tile input.")
 
-        # Try accelerated path; degrade cleanly to eager on any runtime error
+        # Try accelerated path; degrade cleanly releasing VRAM on any runtime error
         if self.effective_mode != "eager":
             try:
                 return self._execute_slices_accelerated(
@@ -870,6 +1097,7 @@ class VaeSiliconAccelerator:
                     tile_hw=tile_hw,
                 )
             except Exception as exc:
+                release_cuda_vram()
                 self._degrade_to_eager(
                     f"Fallo aceleracion VAE ({self.requested_mode} -> eager): "
                     f"{type(exc).__name__}: {exc}"
@@ -903,56 +1131,88 @@ class VaeSiliconAccelerator:
         tile_hw: tuple[int, int],
     ) -> torch.Tensor:
         compiled_key = f"{phase}_{tile_hw[0]}x{tile_hw[1]}"
-        exec_fn = self.get_compiled_callable(compiled_key, slice_fn)
+        export_mod = getattr(slice_fn, "export_module", None)
+        vae_mod = getattr(slice_fn, "vae_module", None)
+        if vae_mod is not None:
+            disable_dynamo_on_causal_cache(vae_mod)
 
-        use_graphs = (
-            self.effective_mode == "compiled_graph"
-            and self._graph_backend.is_available(slices[0].device)
-        )
-        if not use_graphs:
-            return self._execute_slices_eager(slices=slices, slice_fn=exec_fn, phase=phase)
+        # If slice_fn wraps a stateful ComfyUI encoder/decoder module, compile its pure tensor
+        # submodules instead of wrapping the outer Python dict-mutating slice_call in torch.compile.
+        compiled_swaps: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
+        if isinstance(export_mod, torch.nn.Module):
+            conv_cls = getattr(vae_mod, "InflatedCausalConv3d", None) if vae_mod is not None else None
+            skip_names = ("conv_out",) if phase == "decode" else ()
+            pure_targets = find_pure_tensor_submodules(
+                export_mod,
+                conv_cls=conv_cls,
+                skip_names=skip_names,
+                skip_groupnorm=False,
+            )
+            if pure_targets:
+                for idx, (parent, child_name, orig_child) in enumerate(pure_targets):
+                    sub_key = f"{compiled_key}_sub{idx}_{child_name}"
+                    comp_child = self.get_compiled_callable(sub_key, orig_child)
+                    if comp_child is not orig_child:
+                        setattr(parent, child_name, comp_child)
+                        compiled_swaps.append((parent, child_name, orig_child))
+                exec_fn = slice_fn
+            else:
+                exec_fn = self.get_compiled_callable(compiled_key, slice_fn)
+        else:
+            exec_fn = self.get_compiled_callable(compiled_key, slice_fn)
 
-        cache_state: list[torch.Tensor] = []
-        outputs: list[torch.Tensor] = []
-        active_ref_t = int(slices[1].shape[2]) if len(slices) > 1 else int(slices[0].shape[2])
+        try:
+            use_graphs = (
+                self.effective_mode == "compiled_graph"
+                and self._graph_backend.is_available(slices[0].device)
+            )
+            if not use_graphs:
+                return self._execute_slices_eager(slices=slices, slice_fn=exec_fn, phase=phase)
 
-        for idx, slc in enumerate(slices):
-            stage: Literal["INIT", "ACTIVE"] = "INIT" if idx == 0 else "ACTIVE"
-            # If a final non-aligned tail slice has a different T than ACTIVE, run compiled without
-            # capturing a 3rd graph (strictly max 2 static graphs: INIT and ACTIVE).
-            if stage == "ACTIVE" and int(slc.shape[2]) != active_ref_t:
-                out, cache_state = exec_fn(slc, cache_state)
-                validate_no_bf16(out, f"{phase}_output")
-                outputs.append(out)
-                continue
+            cache_state: list[torch.Tensor] = []
+            outputs: list[torch.Tensor] = []
+            active_ref_t = int(slices[1].shape[2]) if len(slices) > 1 else int(slices[0].shape[2])
 
-            gkey = self._graph_key(phase, tile_hw, stage, tuple(slc.shape), slc.dtype)
-            entry = self._graphs.get(gkey)
-            if entry is None:
-                entry = self._capture_slice_graph(
-                    gkey=gkey,
-                    stage=stage,
-                    sample_slice=slc,
-                    sample_cache=cache_state,
-                    exec_fn=exec_fn,
-                    phase=phase,
-                )
-                self._graphs[gkey] = entry
+            for idx, slc in enumerate(slices):
+                stage: Literal["INIT", "ACTIVE"] = "INIT" if idx == 0 else "ACTIVE"
+                # If a final non-aligned tail slice has a different T than ACTIVE, run compiled without
+                # capturing a 3rd graph (strictly max 2 static graphs: INIT and ACTIVE).
+                if stage == "ACTIVE" and int(slc.shape[2]) != active_ref_t:
+                    out, cache_state = exec_fn(slc, cache_state)
+                    validate_no_bf16(out, f"{phase}_output")
+                    outputs.append(out)
+                    continue
 
-            # Copy live input & causal memory state into static buffers and replay
-            entry.static_input.copy_(slc)
-            for dst_c, src_c in zip(entry.static_cache_in, cache_state, strict=True):
-                dst_c.copy_(src_c)
+                gkey = self._graph_key(phase, tile_hw, stage, tuple(slc.shape), slc.dtype)
+                entry = self._graphs.get(gkey)
+                if entry is None:
+                    entry = self._capture_slice_graph(
+                        gkey=gkey,
+                        stage=stage,
+                        sample_slice=slc,
+                        sample_cache=cache_state,
+                        exec_fn=exec_fn,
+                        phase=phase,
+                    )
+                    self._graphs[gkey] = entry
 
-            entry.graph.replay()
-            entry.replay_count += 1
+                # Copy live input & causal memory state into static buffers and replay
+                entry.static_input.copy_(slc)
+                for dst_c, src_c in zip(entry.static_cache_in, cache_state, strict=True):
+                    dst_c.copy_(src_c)
 
-            out_clone = entry.static_output.clone()
-            validate_no_bf16(out_clone, f"{phase}_output")
-            outputs.append(out_clone)
-            cache_state = [c.clone() for c in entry.static_cache_out]
+                entry.graph.replay()
+                entry.replay_count += 1
 
-        return torch.cat(outputs, dim=2) if len(outputs) > 1 else outputs[0]
+                out_clone = entry.static_output.clone()
+                validate_no_bf16(out_clone, f"{phase}_output")
+                outputs.append(out_clone)
+                cache_state = [c.clone() for c in entry.static_cache_out]
+
+            return torch.cat(outputs, dim=2) if len(outputs) > 1 else outputs[0]
+        finally:
+            for parent, child_name, orig_child in reversed(compiled_swaps):
+                setattr(parent, child_name, orig_child)
 
     @torch.no_grad()
     def _capture_slice_graph(
@@ -1099,8 +1359,9 @@ class VaeSiliconAccelerator:
         phase: Literal["encode", "decode"],
         tile_hw: tuple[int, int],
         conv_cls: type[Any] | None = None,
+        vae_module: Any | None = None,
     ) -> Any:
-        """Compile the native ComfyUI fallback without replaying its Python cache."""
+        """Compile pure tensor submodules of ComfyUI VAE without tracing ``memory_cache.plain``."""
         if self.effective_mode == "eager" or vae_object is None:
             yield self
             return
@@ -1112,30 +1373,72 @@ class VaeSiliconAccelerator:
             yield self
             return
 
+        resolved_vae_mod = vae_module
+        if resolved_vae_mod is None and conv_cls is not None:
+            resolved_vae_mod = sys.modules.get(getattr(conv_cls, "__module__", ""))
+        if resolved_vae_mod is not None:
+            disable_dynamo_on_causal_cache(resolved_vae_mod)
+
         adapter = CausalMemoryCacheAdapter(target_mod, conv_cls=conv_cls)
         if self.effective_mode == "compiled_graph":
             self.effective_mode = "compiled"
-            self.fallback_reason = "Ruta nativa de respaldo de ComfyUI sin captura CUDA Graph."
+            self.fallback_reason = "Ruta nativa compilada (bloques tensoriales puros sin captura CUDA Graph)."
 
         cache_key = f"comfy_{phase}_{tile_hw[0]}x{tile_hw[1]}"
-        orig_mod = target_mod
-        compiled_mod = self.get_compiled_callable(cache_key, orig_mod)
-        if compiled_mod is orig_mod:
+        # Compile GroupNorms (norm1/norm2/conv_norm_out) in-place on both Encoder and Decoder;
+        # only keep conv_out untouched in Decoder.
+        skip_names = ("conv_out",) if phase == "decode" else ()
+        pure_targets = find_pure_tensor_submodules(
+            target_mod,
+            conv_cls=conv_cls,
+            skip_names=skip_names,
+            skip_groupnorm=False,
+        )
+
+        swapped: list[tuple[Any, str, Any]] = []
+        if pure_targets:
+            for idx, (parent, child_name, orig_child) in enumerate(pure_targets):
+                sub_key = f"{cache_key}_sub{idx}_{child_name}"
+                compiled_child = self.get_compiled_callable(sub_key, orig_child)
+                if compiled_child is not orig_child:
+                    setattr(parent, child_name, compiled_child)
+                    swapped.append((parent, child_name, orig_child))
+            norm_count = sum(
+                1
+                for _parent, child_name, orig_child in pure_targets
+                if isinstance(orig_child, torch.nn.GroupNorm) or "norm" in child_name.lower()
+            )
+            print(
+                f"[VAE-ACCEL] pure_submodules_compiled phase={phase} "
+                f"count={len(swapped)}/{len(pure_targets)} norms={norm_count}",
+                flush=True,
+            )
+        else:
+            orig_mod = target_mod
+            compiled_mod = self.get_compiled_callable(cache_key, orig_mod)
+            if compiled_mod is not orig_mod:
+                setattr(root, attr_name, compiled_mod)
+                swapped.append((root, attr_name, orig_mod))
+
+        if not swapped:
             yield self
             return
 
-        setattr(root, attr_name, compiled_mod)
         try:
             yield self
         except Exception as exc:
-            # Degrade cleanly and restore original eager submodule
-            setattr(root, attr_name, orig_mod)
+            # Restore original eager submodules and release VRAM before degrading
+            for parent, child_name, orig_child in reversed(swapped):
+                setattr(parent, child_name, orig_child)
+            swapped.clear()
+            release_cuda_vram()
             self._degrade_to_eager(
                 f"Fallo ejecucion VAE compilado en {phase} ({type(exc).__name__}): {exc}"
             )
             raise
         finally:
-            setattr(root, attr_name, orig_mod)
+            for parent, child_name, orig_child in reversed(swapped):
+                setattr(parent, child_name, orig_child)
             if adapter.has_causal_layers:
                 adapter.reset_tile_state()
 

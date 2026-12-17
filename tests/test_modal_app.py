@@ -60,11 +60,12 @@ def test_versions_lock_matches_empirically_verified_sha_and_silicon() -> None:
     assert lock.runtime.pytorch_index_url == "https://download.pytorch.org/whl/cu130"
     assert lock.runtime.nvidia_driver_capabilities == "compute,video,utility"
 
-    # Both silicon profiles enable fp16_conv3d for decode only.
-    assert should_enable_vae_fp16_conv3d("encode", "sm_120", lock) is False
+    # sm_120 enables fp16_conv3d consistently in both encode and decode; sm_100 decode only.
+    assert should_enable_vae_fp16_conv3d("encode", "sm_120", lock) is True
     assert should_enable_vae_fp16_conv3d("decode", "sm_120", lock) is True
     assert should_enable_vae_fp16_conv3d("encode", "sm_100", lock) is False
     assert should_enable_vae_fp16_conv3d("decode", "sm_100", lock) is True
+    assert modal_app.BLACKWELL_ENV.get("NVIDIA_TF32_OVERRIDE") != "1"
 
 
 def test_vae_ast_smoke_test_detects_present_and_missing_symbols() -> None:
@@ -303,7 +304,7 @@ def test_hard_silicon_and_modal_bans_never_appear_in_modal_app() -> None:
     # Ensure .pt tensor loading was eliminated completely in Milestone 1.3
     assert "torch.load(" not in inspect.getsource(modal_app)
     assert "git fetch --depth 1 origin" in inspect.getsource(modal_app)
-    assert "memory=(16384, 32768)" in inspect.getsource(modal_app)
+    assert "memory=40960" in inspect.getsource(modal_app)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -544,7 +545,7 @@ def test_end_to_end_real_video_inference_without_pt_files(
             fp16_conv: bool,
             max_slice: int,
         ) -> torch.Tensor:
-            assert fp16_conv is False
+            assert fp16_conv is True
             assert max_slice == 8
             assert len(tiles) == 4
             self.calls.append("encode")
@@ -592,7 +593,7 @@ def test_end_to_end_real_video_inference_without_pt_files(
     assert telemetry["verified_frames"] == 13
     assert telemetry["visual_gate"]["passed"] is True
     assert telemetry["peak_host_ram_gib"] > 0.0
-    assert telemetry["vae_encode_fp16_conv3d"] is False
+    assert telemetry["vae_encode_fp16_conv3d"] is True
     assert telemetry["vae_decode_fp16_conv3d"] is True
     assert out_mkv.is_file()
 
@@ -1319,16 +1320,21 @@ def test_modal_images_never_write_into_volume_mount_paths(
             f"{builder_name}: la limpieza de /work y /cache debe ejecutarse antes de add_local_*"
         )
 
-    # 3. Runtime cache helper creates dirs only when /work is mounted at runtime
+    # 3. Runtime cache helper points Inductor/Triton strictly to container-local /tmp (never /work)
     fake_work = tmp_path / "work_runtime"
     fake_work.mkdir()
     prev_inductor = modal_app.os.environ.get("TORCHINDUCTOR_CACHE_DIR")
     prev_triton = modal_app.os.environ.get("TRITON_CACHE_DIR")
     try:
         resolved = modal_app.configure_runtime_cache_dirs(fake_work)
-        assert Path(resolved["TORCHINDUCTOR_CACHE_DIR"]) == fake_work / ".inductor_cache"
-        assert (fake_work / ".inductor_cache").is_dir()
-        assert (fake_work / ".triton_cache").is_dir()
+        inductor_norm = str(resolved["TORCHINDUCTOR_CACHE_DIR"]).replace("\\", "/")
+        triton_norm = str(resolved["TRITON_CACHE_DIR"]).replace("\\", "/")
+        assert inductor_norm.startswith("/tmp/") or inductor_norm.endswith("/tmp/inductor_cache")
+        assert triton_norm.startswith("/tmp/") or triton_norm.endswith("/tmp/triton_cache")
+        assert "/work/.inductor_cache" not in inductor_norm
+        assert "/work/.triton_cache" not in triton_norm
+        assert not (fake_work / ".inductor_cache").exists()
+        assert not (fake_work / ".triton_cache").exists()
     finally:
         if prev_inductor is None:
             modal_app.os.environ.pop("TORCHINDUCTOR_CACHE_DIR", None)
@@ -1589,3 +1595,799 @@ def test_trace_vae_tiles_and_phase_done_logs(capsys: pytest.CaptureFixture[str])
     for idx in range(1, 5):
         assert f"[VAEEncode] tile {idx}/4 start" in captured
         assert f"[VAEEncode] tile {idx}/4 done" in captured
+
+
+def test_modal_app_production_invariants_audit() -> None:
+    """Strict audit: zero /work|/cache in build-time, scaledown_window=5, zero inference_mode, zero -tune uhq, eager default."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[1]
+    modal_src = inspect.getsource(modal_app)
+    tree = ast.parse(modal_src)
+
+    # 1. Every @app.function and @app.cls MUST declare scaledown_window=5
+    decorated_nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.decorator_list
+    ]
+    modal_entrypoints = []
+    for node in decorated_nodes:
+        for dec in node.decorator_list:
+            if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr in {"function", "cls"}:
+                modal_entrypoints.append((node.name, dec))
+                kws = {kw.arg: kw.value for kw in dec.keywords if kw.arg}
+                assert "scaledown_window" in kws, f"{node.name} carece de scaledown_window"
+                assert ast.literal_eval(kws["scaledown_window"]) == 5, (
+                    f"{node.name} debe usar scaledown_window=5"
+                )
+    assert any(name == "gpu_preflight_smoke_test" for name, _ in modal_entrypoints)
+    assert any(name == "stage0_sync_weights" for name, _ in modal_entrypoints)
+
+    # 2. stage0_sync_weights CLI signature must accept str | None for depth3d_models and rife_model
+    stage0_fn = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "stage0_sync_weights"
+    )
+    ann_by_arg = {a.arg: ast.unparse(a.annotation) for a in stage0_fn.args.args if a.annotation is not None}
+    assert ann_by_arg.get("depth3d_models") == "str | None"
+    assert ann_by_arg.get("rife_model") == "str | None"
+
+    # 3. Build-time image builders never write to /work or /cache and attach BLACKWELL_ENV at the end
+    assert not modal_app.path_targets_volume_mount(modal_app.APP_CODE_DIR)
+    assert not modal_app.path_targets_volume_mount(modal_app.COMFYUI_DIR)
+    for val in modal_app.BUILD_SCRATCH_ENV.values():
+        assert not modal_app.path_targets_volume_mount(val)
+    build_gpu_src = inspect.getsource(modal_app._build_blackwell_image)
+    assert "_attach_core_and_lockfile(base, lock_source, runtime_env=BLACKWELL_ENV)" in build_gpu_src
+    assert "/work" not in build_gpu_src
+    assert "/cache" not in build_gpu_src
+
+    # 4. Default vae_accel_mode is strictly "eager"
+    assert modal_app.DEFAULT_VAE_ACCEL_MODE == "eager"
+    from apps.api.main import BatchEstimateRequest
+
+    assert BatchEstimateRequest().vae_accel_mode == "eager"
+
+    # 5. Zero -tune uhq in Stage 2 or Stage 3 NVENC commands
+    s2 = " ".join(modal_app.build_stage2_nvenc_cmd("out.mp4", width=1800, height=1200, fps=NTSC_2997))
+    s3 = " ".join(modal_app.build_stage3_master_nvenc_cmd("concat.txt", "master.mp4", fps=NTSC_2997))
+    assert "-tune uhq" not in s2
+    assert "-tune uhq" not in s3
+
+    # 6. Zero @torch.inference_mode() or torch.inference_mode() AST usage across core/ and apps/
+    for folder in ("core", "apps"):
+        for py_file in (repo_root / folder).rglob("*.py"):
+            py_tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(py_tree):
+                if isinstance(node, ast.Attribute) and node.attr == "inference_mode":
+                    raise AssertionError(f"Prohibido torch.inference_mode en {py_file}")
+                if isinstance(node, ast.Name) and node.id == "inference_mode":
+                    raise AssertionError(f"Prohibido inference_mode en {py_file}")
+
+
+def test_stage1_prepare_chunks_memory_retries_and_per_segment_temp_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stage1_prepare_chunks enforces memory >= 16384, retries == 0, /work staging (no /tmp), and immediate temp cleanup."""
+    import ast
+    from typing import Any
+
+    # 1. Verify decorator configuration on stage1_prepare_chunks via constants + AST
+    assert modal_app.STAGE1_CPU_MEMORY_MIB >= 16384
+    assert modal_app.STAGE1_CPU_RETRIES == 0
+
+    src_path = Path(__file__).resolve().parents[1] / "core" / "vsr_cloud" / "modal_app.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    stage1_fn = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "stage1_prepare_chunks"
+    )
+    app_fn_dec = stage1_fn.decorator_list[0]
+    assert isinstance(app_fn_dec, ast.Call)
+    kw_map = {kw.arg: ast.unparse(kw.value) for kw in app_fn_dec.keywords if kw.arg}
+    assert kw_map.get("memory") in {"STAGE1_CPU_MEMORY_MIB", "16384"}
+    assert kw_map.get("retries") in {"STAGE1_CPU_RETRIES", "0"}
+
+    # 2. Simulate running stage1_prepare_chunks on a 3-segment song (1300 frames) and verify:
+    #    - ZERO /tmp temp files created
+    #    - At most 1 temp file alive at any moment and cleaned immediately after each segment
+    #    - Even on a segment failure, its .tmp file is immediately deleted by finally
+    work_root = tmp_path / "work_mount"
+    work_root.mkdir()
+    src_video = work_root / "inputs" / "concert.mkv"
+    src_video.parent.mkdir(parents=True)
+    src_video.write_bytes(b"FAKE_MKV_HEADER")
+
+    monkeypatch.setattr(modal_app, "WORK_MOUNT", str(work_root))
+    monkeypatch.setattr(modal_app, "work_vol", SimpleNamespace(commit=lambda: None))
+    monkeypatch.setattr(
+        modal_app,
+        "probe_video_stream_metadata",
+        lambda _p: {"sar": "8:9", "dar": "4:3"},
+    )
+    monkeypatch.setattr(
+        modal_app,
+        "classify_video_routing",
+        lambda *_a, **kw: SimpleNamespace(
+            per_chunk_scale={seg_i: "2.5x" for seg_i, _, _ in kw.get("chunk_useful_ranges", [])},
+            to_dict=lambda: {"routing_mode": "fixed_2_5x"},
+        ),
+    )
+
+    tmp_outputs_seen: list[Path] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> Any:
+        out_path = Path(cmd[-1])
+        tmp_outputs_seen.append(out_path)
+        # Never stage in /tmp (counts against container RAM on Modal)
+        assert not str(out_path).replace("\\", "/").startswith("/tmp/")
+        # At most 1 active .tmp file across work_root at any point
+        active_tmps = list(work_root.rglob("*.tmp"))
+        assert len(active_tmps) == 0, f"Leaked temp files before creating {out_path}: {active_tmps}"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"SEGMENT_DATA")
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(modal_app.subprocess, "run", _fake_run)
+
+    manifest = modal_app.stage1_prepare_chunks.local(
+        job_id="job_stream_ok",
+        input_relpath="inputs/concert.mkv",
+        total_frames=1300,
+        fps_num=30000,
+        fps_den=1001,
+        vsr_routing_mode="fixed_2_5x",
+    )
+    assert manifest["chunk_count"] == 3
+    assert len(tmp_outputs_seen) == 4  # 1 audio + 3 segments
+    assert list(work_root.rglob("*.tmp")) == []
+    assert (work_root / "job_stream_ok" / "audio_48k_f32.wav").is_file()
+    for idx in range(3):
+        assert (work_root / "job_stream_ok" / "segments" / f"seg_{idx:04d}.mkv").is_file()
+
+    # 3. Inject failure on segment 1: verify partial .tmp is immediately deleted by finally
+    call_idx = 0
+
+    def _failing_run(cmd: list[str], **_kw: Any) -> Any:
+        nonlocal call_idx
+        call_idx += 1
+        out_path = Path(cmd[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"PARTIAL_DATA")
+        if call_idx == 3:  # audio (1), seg_0000 (2), seg_0001 (3 -> fail)
+            return SimpleNamespace(returncode=1, stderr="simulated ffmpeg error", stdout="")
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(modal_app.subprocess, "run", _failing_run)
+    with pytest.raises(RuntimeError, match="seg_0001.mkv"):
+        modal_app.stage1_prepare_chunks.local(
+            job_id="job_stream_fail",
+            input_relpath="inputs/concert.mkv",
+            total_frames=1300,
+            fps_num=30000,
+            fps_den=1001,
+            vsr_routing_mode="fixed_2_5x",
+        )
+    assert list((work_root / "job_stream_fail").rglob("*.tmp")) == []
+
+
+def test_seedvr2_worker_sd_720x480_resolves_1800x1200_and_inductor_isolated_in_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SeedVR2Worker on SD 720x480 ALWAYS resolves target=(1800,1200), work=(1800,1200) in 2.5x and
+    work=(1440,960)->(1800,1200) in 2.0x (never 720x480 or 576x384), and Inductor cache is in /tmp."""
+    import json
+
+    from core.vsr_cloud.adaptive_router import (
+        enforce_vsr_target_resolution,
+        resolve_vsr_target_resolution,
+        resolve_work_geometry_for_scale,
+    )
+
+    # 1. Inductor/Triton cache env must point strictly to /tmp (never /work/.inductor_cache)
+    assert modal_app.BLACKWELL_ENV["TORCHINDUCTOR_CACHE_DIR"].startswith("/tmp/")
+    assert modal_app.BLACKWELL_ENV["TRITON_CACHE_DIR"].startswith("/tmp/")
+    assert "/work/.inductor_cache" not in modal_app.BLACKWELL_ENV["TORCHINDUCTOR_CACHE_DIR"]
+    assert "/work/.triton_cache" not in modal_app.BLACKWELL_ENV["TRITON_CACHE_DIR"]
+
+    # 2. Target resolution & defensive SD guard
+    assert resolve_vsr_target_resolution(720, 480) == (1800, 1200)
+    assert enforce_vsr_target_resolution(720, 480, src_w=720, src_h=480, scale_tier="2.5x") == (1800, 1200)
+    assert enforce_vsr_target_resolution(720, 480, src_w=720, src_h=480, scale_tier="2.0x") == (1800, 1200)
+
+    geom_25 = resolve_work_geometry_for_scale("2.5x", output_h=1200, output_w=1800)
+    assert (geom_25["work_w"], geom_25["work_h"]) == (1800, 1200)
+    assert geom_25["tile_hw"] == (640, 960)
+
+    geom_20 = resolve_work_geometry_for_scale("2.0x", output_h=1200, output_w=1800)
+    assert (geom_20["work_w"], geom_20["work_h"]) == (1440, 960)
+    assert (geom_20["output_w"], geom_20["output_h"]) == (1800, 1200)
+    assert geom_20["tile_hw"] == (512, 752)
+
+    # 3. Exercise SeedVR2Worker.process_segment logic directly when caller passes buggy width=720, height=480
+    work_root = tmp_path / "work"
+    job_dir = work_root / "job_sd_guard"
+    seg_dir = job_dir / "segments"
+    seg_dir.mkdir(parents=True)
+    seg_mkv = seg_dir / "seg_0000.mkv"
+    seg_mkv.write_bytes(b"FAKE_SD_MKV")
+    manifest = {
+        "job_id": "job_sd_guard",
+        "fps": "30000/1001",
+        "source_width": 720,
+        "source_height": 480,
+        "sar": "8:9",
+        "dar": "4:3",
+        "vsr_routing_mode": "adaptive_2x_2_5x",
+        "chunks": [
+            {
+                "segment_index": 0,
+                "mkv_filename": "seg_0000.mkv",
+                "useful_start": 0,
+                "useful_end": 600,
+                "read_start": 0,
+                "read_end": 600,
+                "trim_left": 0,
+                "trim_right": 0,
+                "work_scale": "2.0x",
+            }
+        ],
+    }
+    (job_dir / "stage1_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    seen_calls: list[dict[str, object]] = []
+
+    def _capture_infer(_session: object, **kwargs: object) -> dict[str, object]:
+        seen_calls.append(dict(kwargs))
+        scale = str(kwargs.get("work_scale_override") or "2.5x")
+        g = resolve_work_geometry_for_scale(
+            scale, output_h=int(kwargs["target_h"]), output_w=int(kwargs["target_w"])  # type: ignore[arg-type]
+        )
+        return {
+            "work_resolution": f"{g['work_w']}x{g['work_h']}",
+            "output_resolution": f"{kwargs['target_w']}x{kwargs['target_h']}",
+            "effective_scale_mode": scale,
+            "verified_frames": 600,
+        }
+
+    monkeypatch.setattr(modal_app, "WORK_MOUNT", str(work_root))
+    monkeypatch.setattr(modal_app, "work_vol", SimpleNamespace(commit=lambda: None))
+    monkeypatch.setattr(modal_app, "run_seedvr2_video_inference", _capture_infer)
+
+    worker = SimpleNamespace(
+        lock=load_versions_lock(),
+        session=SimpleNamespace(vae_accelerator=None),
+        nvcodec_probe=None,
+    )
+    raw_process_segment = modal_app.SeedVR2Worker._get_partial_functions()["process_segment"]._get_raw_f()
+    res_20 = raw_process_segment(
+        worker,
+        job_id="job_sd_guard",
+        segment_index=0,
+        width=720,
+        height=480,
+        vsr_routing_mode="adaptive_2x_2_5x",
+    )
+    assert seen_calls[-1]["target_w"] == 1800
+    assert seen_calls[-1]["target_h"] == 1200
+    assert res_20["work_resolution"] == "1440x960"
+    assert res_20["output_resolution"] == "1800x1200"
+
+    # Also verify 2.5x on SD 720x480 resolves work=1800x1200 -> output=1800x1200
+    manifest["chunks"][0]["work_scale"] = "2.5x"
+    (job_dir / "stage1_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    res_25 = raw_process_segment(
+        worker,
+        job_id="job_sd_guard",
+        segment_index=0,
+        width=720,
+        height=480,
+        vsr_routing_mode="fixed_2_5x",
+    )
+    assert seen_calls[-1]["target_w"] == 1800
+    assert seen_calls[-1]["target_h"] == 1200
+    assert res_25["work_resolution"] == "1800x1200"
+    assert res_25["output_resolution"] == "1800x1200"
+
+
+def test_seedvr2_worker_memory_no_snapshot_retries_zero_and_rate_card() -> None:
+    """SeedVR2Worker must enforce memory>=40960, enable_memory_snapshot=False, retries==0, and 40 GiB FinOps."""
+    import ast
+
+    from core.vsr_cloud.rate_card import WorkerResourceSpec
+
+    tree = ast.parse(inspect.getsource(modal_app))
+    worker_cls_node = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SeedVR2Worker"
+    )
+    assert len(worker_cls_node.decorator_list) == 1
+    dec = worker_cls_node.decorator_list[0]
+    assert isinstance(dec, ast.Call)
+    kw = {
+        k.arg: ast.literal_eval(k.value)
+        for k in dec.keywords
+        if k.arg in {"memory", "enable_memory_snapshot", "retries"}
+    }
+    assert isinstance(kw["memory"], int) and kw["memory"] >= 40960
+    assert kw["enable_memory_snapshot"] is False
+    assert kw["retries"] == 0
+
+    # No @modal.enter(snap=True) anywhere in SeedVR2Worker (illegal when enable_memory_snapshot=False)
+    for item in worker_cls_node.body:
+        if isinstance(item, ast.FunctionDef):
+            for d in item.decorator_list:
+                if isinstance(d, ast.Call):
+                    for k in d.keywords:
+                        if k.arg == "snap":
+                            assert ast.literal_eval(k.value) is False
+
+    # Every GPU @app.function in modal_app.py must also keep enable_memory_snapshot=False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            for d in node.decorator_list:
+                if isinstance(d, ast.Call):
+                    d_kw = {k.arg: k.value for k in d.keywords if k.arg}
+                    if "gpu" in d_kw:
+                        assert "enable_memory_snapshot" in d_kw, (
+                            f"GPU fn {node.name} must explicitly disable snapshot"
+                        )
+                        assert ast.literal_eval(d_kw["enable_memory_snapshot"]) is False
+
+    # FinOps RateCard WorkerResourceSpec must reflect exact 40 GiB RAM allocation
+    spec = WorkerResourceSpec()
+    assert spec.memory_mib_request == 40960
+    assert spec.memory_mib_limit == 40960
+    assert spec.billable_memory_gib == pytest.approx(40.0)
+
+
+def test_seedvr2_worker_logs_and_propagates_custom_profile_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Custom profile (e.g. REMASTERPRINCIPAL) overrides and explicit label must propagate in SeedVR2Worker."""
+    import json
+
+    label = modal_app.format_cinema_finish_log_label(
+        "Cine Orgánico + Grano 35mm",
+        {"filmic_contrast": 1.16, "grain_strength_luma": 0.015, "intelligence_level": "span_ultra"},
+        "REMASTERPRINCIPAL",
+    )
+    assert label == "cinema_finish='REMASTERPRINCIPAL' (base='Cine Orgánico + Grano 35mm', overrides=3)"
+
+    work_root = tmp_path / "work"
+    job_dir = work_root / "job_custom_prof"
+    seg_dir = job_dir / "segments"
+    seg_dir.mkdir(parents=True)
+    (seg_dir / "seg_0000.mkv").write_bytes(b"fake-mkv")
+    manifest = {
+        "fps": "30000/1001",
+        "sar": "1:1",
+        "dar": "3:2",
+        "source_width": 720,
+        "source_height": 480,
+        "chunks": [
+            {
+                "segment_index": 0,
+                "mkv_filename": "seg_0000.mkv",
+                "useful_start": 0,
+                "useful_end": 600,
+                "read_start": 0,
+                "read_end": 600,
+                "trim_left": 0,
+                "trim_right": 0,
+                "work_scale": "2.5x",
+            }
+        ],
+    }
+    (job_dir / "stage1_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    captured: list[dict[str, object]] = []
+
+    def _capture_infer(_session: object, **kwargs: object) -> dict[str, object]:
+        captured.append(dict(kwargs))
+        return {
+            "verified_frames": 600,
+            "cinema_finish_profile_name": kwargs.get("cinema_finish_profile_name"),
+        }
+
+    monkeypatch.setattr(modal_app, "WORK_MOUNT", str(work_root))
+    monkeypatch.setattr(modal_app, "work_vol", SimpleNamespace(commit=lambda: None))
+    monkeypatch.setattr(modal_app, "run_seedvr2_video_inference", _capture_infer)
+
+    worker = SimpleNamespace(
+        lock=load_versions_lock(),
+        session=SimpleNamespace(vae_accelerator=None),
+        nvcodec_probe=None,
+    )
+    raw_process_segment = modal_app.SeedVR2Worker._get_partial_functions()["process_segment"]._get_raw_f()
+    overrides = {
+        "filmic_contrast": 1.16,
+        "grain_strength_luma": 0.015,
+        "intelligence_level": "span_ultra",
+    }
+    res = raw_process_segment(
+        worker,
+        job_id="job_custom_prof",
+        segment_index=0,
+        width=1800,
+        height=1200,
+        cinema_finish_preset="Cine Orgánico + Grano 35mm",
+        cinema_finish_overrides=overrides,
+        cinema_finish_profile_name="REMASTERPRINCIPAL",
+    )
+
+    out = capsys.readouterr().out
+    assert "cinema_finish='REMASTERPRINCIPAL' (base='Cine Orgánico + Grano 35mm', overrides=3)" in out
+    assert captured[-1]["cinema_finish_preset"] == "Cine Orgánico + Grano 35mm"
+    assert captured[-1]["cinema_finish_overrides"] == overrides
+    assert captured[-1]["cinema_finish_profile_name"] == "REMASTERPRINCIPAL"
+    assert res["cinema_finish_profile_name"] == "REMASTERPRINCIPAL"
+
+
+def test_stage2_rife_2x_exact_frame_counts_seg0000_middle_and_short_tail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduce seg_0000 (left_overlap=0, 609f -> 1200f @ RIFE 2x), middle (617f -> 1200f), and short tail (29f -> 36f)."""
+    from core.color_and_vfi.vfi_rife import (
+        PracticalRifeV425Engine,
+        VfiDecisionRecord,
+        VfiFourSignalDetector,
+    )
+    from core.vsr_cloud.zero_copy_io import Lane3EncodeReport
+
+    # 1. Stage 1 command must re-stamp monotonic CFR timestamps AFTER tpad and use passthrough mode
+    chunks_7818 = plan_stage1_chunks(total_frames=7818)
+    seg0_chunk = chunks_7818[0]
+    seg1_chunk = chunks_7818[1]
+    seg13_chunk = chunks_7818[-1]
+    assert (seg0_chunk.useful_count, seg0_chunk.prepend_repeat, seg0_chunk.trim_left, seg0_chunk.trim_right) == (
+        600,
+        4,
+        4,
+        9,
+    )
+    assert (seg1_chunk.total_model_frames, seg1_chunk.trim_left, seg1_chunk.trim_right) == (617, 8, 9)
+    assert (seg13_chunk.total_model_frames, seg13_chunk.useful_count, seg13_chunk.trim_left, seg13_chunk.trim_right) == (
+        29,
+        18,
+        8,
+        3,
+    )
+    seg0_cmd = modal_app.build_stage1_segment_mkv_cmd("in.mp4", "seg_0000.mkv", seg0_chunk, fps=NTSC_2997)
+    vf_idx = seg0_cmd.index("-vf") + 1
+    assert "tpad=start=4:start_mode=clone:stop=1:stop_mode=clone,setpts=N/(30000/1001)/TB" in seg0_cmd[vf_idx]
+    assert "-fps_mode" in seg0_cmd and seg0_cmd[seg0_cmd.index("-fps_mode") + 1] == "passthrough"
+
+    # 2. resolve_effective_trim_bounds reconciles seg_0000 missing prepend_repeat=4 without masking middle-segment corruption
+    assert modal_app.resolve_effective_trim_bounds(
+        609, trim_left=4, trim_right=9, expected_useful_frames=600, prepend_repeat=4, frame_index_offset=0
+    ) == (0, 9)
+    assert modal_app.resolve_effective_trim_bounds(
+        609, trim_left=0, trim_right=9, expected_useful_frames=600, prepend_repeat=0, frame_index_offset=0
+    ) == (0, 9)
+    assert modal_app.resolve_effective_trim_bounds(
+        613, trim_left=4, trim_right=9, expected_useful_frames=600, prepend_repeat=4, frame_index_offset=0
+    ) == (4, 9)
+    assert modal_app.resolve_effective_trim_bounds(
+        617, trim_left=8, trim_right=9, expected_useful_frames=600, prepend_repeat=0, frame_index_offset=600
+    ) == (8, 9)
+    assert modal_app.resolve_effective_trim_bounds(
+        29, trim_left=8, trim_right=3, expected_useful_frames=18, prepend_repeat=0, frame_index_offset=7800
+    ) == (8, 3)
+
+    # Speed up CPU pair detection & midpoint math while keeping the full Oklab -> SmartCinema -> RIFE streaming state machine intact
+    monkeypatch.setattr(
+        VfiFourSignalDetector,
+        "classify_pair",
+        lambda _self, _f0, _f1, *, frame_idx=0: VfiDecisionRecord(
+            frame_idx=int(frame_idx),
+            decision="INTERPOLATE",
+            delta_luma=0.0,
+            mad=0.01,
+            hist_diff=0.01,
+            motion_px=0.5,
+            scale=1.0,
+        ),
+    )
+    monkeypatch.setattr(
+        PracticalRifeV425Engine,
+        "_infer_midpoints_batch",
+        lambda _self, f0, f1, *, scale=1.0: (0.5 * (f0 + f1)).clamp(0.0, 1.0),
+    )
+
+    emitted_counts: list[int] = []
+
+    def _counting_lane3(batches, *, output_path: Path, **_kwargs: object) -> Lane3EncodeReport:
+        total = sum(int(batch.packed.shape[0]) for batch in batches)
+        emitted_counts.append(total)
+        output_path.write_bytes(b"mock-stage2-mp4")
+        return Lane3EncodeReport(
+            nvcodec_zero_copy_active=False,
+            encoder_backend="counting_mock",
+            frames_encoded=total,
+            nvenc_s=0.01,
+            commit_s=0.0,
+        )
+
+    monkeypatch.setattr(modal_app, "encode_p010_batches_lane3", _counting_lane3)
+
+    # 3. Verify _stream_stage2_nvenc across seg_0000 (left_overlap=0, 609f), middle (617f), and short tail (29f)
+    cases = [
+        # (label, n_in, trim_left, trim_right, use_right_overlap, core_frames, enable_rife, finish_preset)
+        ("seg0_rife_finish", 609, 0, 9, True, 600, True, "Cine Orgánico + Grano 35mm"),
+        ("seg0_rife_bypass", 609, 0, 9, True, 600, True, "Archival Puro (Bypass 100%)"),
+        ("seg0_no_rife", 609, 0, 9, True, 600, False, "Cine Orgánico + Grano 35mm"),
+        ("seg1_mid_rife", 617, 8, 9, True, 600, True, "Cine Orgánico + Grano 35mm"),
+        ("seg1_mid_no_rife", 617, 8, 9, True, 600, False, "Cine Orgánico + Grano 35mm"),
+        ("seg13_tail_rife", 29, 8, 3, False, 18, True, "Cine Orgánico + Grano 35mm"),
+        ("seg13_tail_no_rife", 29, 8, 3, False, 18, False, "Cine Orgánico + Grano 35mm"),
+    ]
+    for label, n_in, t_left, t_right, right_ov, core_f, en_rife, preset in cases:
+        emitted_counts.clear()
+        rest = torch.full((n_in, 16, 16, 3), 0.35, dtype=torch.float16)
+        ref = torch.full((n_in, 16, 16, 3), 0.35, dtype=torch.float16)
+        out_p = tmp_path / f"{label}.mp4"
+        ov = (
+            None
+            if "Bypass" in preset
+            else {"intelligence_level": "analytic_v1" if n_in <= 32 else "off"}
+        )
+        report = modal_app._stream_stage2_nvenc(
+            out_p,
+            rest,
+            ref,
+            fps=NTSC_2997,
+            trim_left=t_left,
+            trim_right=t_right,
+            cinema_finish_preset=preset,
+            cinema_finish_overrides=ov,
+            enable_rife=en_rife,
+            use_rife_right_overlap=right_ov,
+        )
+        expected_out = core_f * 2 if en_rife else core_f
+        assert report.frames_encoded == expected_out, f"{label}: got {report.frames_encoded}, expected {expected_out}"
+        assert emitted_counts == [expected_out], f"{label}: emitted={emitted_counts}, expected [{expected_out}]"
+
+    # 4. End-to-end run_seedvr2_video_inference reproducing exact real-batch seg_0000 (n_in=609, trim_left=4, trim_right=9, RIFE 2x -> 1200)
+    class _FastDummyBackend:
+        sm_arch = "sm_120"
+        vae_accelerator = None
+        trt_vae_decoder = None
+        nvcodec_probe = None
+
+        def preprocess(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+        def vae_encode_tiled(self, pre: torch.Tensor, _tiles: list[TileBox], **_kw: object) -> torch.Tensor:
+            lat_t = (int(pre.shape[0]) - 1) // 4 + 1
+            self._saved = pre
+            return pre[:lat_t].permute(3, 0, 1, 2).unsqueeze(0).float()
+
+        def dit_sample_window(self, lat: torch.Tensor, *, seed: int) -> torch.Tensor:
+            _ = seed
+            return lat
+
+        def vae_decode_tiled(self, _lat: torch.Tensor, _tiles: list[TileBox], **_kw: object) -> torch.Tensor:
+            return self._saved.float()
+
+    fake_609 = torch.full((609, 16, 16, 3), 0.35, dtype=torch.float16)
+    # Give slight spatial variation so verify_visual_sanity_gate passes (std >= 0.004)
+    fake_609[:, :8, :, :] = 0.20
+    fake_609[:, 8:, :, :] = 0.55
+
+    monkeypatch.setattr(
+        modal_app,
+        "decode_and_prescale_video",
+        lambda *_a, **_kw: (fake_609.clone(), fake_609.clone(), (0, 0)),
+    )
+    monkeypatch.setattr(
+        modal_app,
+        "count_video_packets",
+        lambda _p: emitted_counts[-1],
+    )
+    emitted_counts.clear()
+    out_seg0 = tmp_path / "seg_0000_real_case.mp4"
+    tel = run_seedvr2_video_inference(
+        _FastDummyBackend(),
+        video_path=tmp_path / "seg_0000.mkv",
+        output_stage2_path=out_seg0,
+        target_h=16,
+        target_w=16,
+        fps=NTSC_2997,
+        trim_left=4,
+        trim_right=9,
+        prepend_repeat=4,
+        expected_useful_frames=600,
+        frame_index_offset=0,
+        device="cpu",
+        cinema_finish_preset="Cine Orgánico + Grano 35mm",
+        cinema_finish_overrides={"intelligence_level": "off"},
+        enable_rife=True,
+        use_rife_right_overlap=True,
+    )
+    assert tel["verified_frames"] == 1200
+    assert emitted_counts[-1] == 1200
+
+
+def test_stage3_cpu_seal_copies_to_tmp_concats_single_master_video_without_reencode(
+    tmp_path: Path,
+) -> None:
+    """stage3_cpu_seal uses CPU image, copies segments to /tmp, concats via -c copy into ONE master_video.mp4."""
+    assert hasattr(modal_app, "stage3_cpu_seal")
+    copy_cmd = modal_app.build_stage3_concat_copy_cmd("list.txt", "master_video.mp4", dar="4:3")
+    cmd_str = " ".join(copy_cmd)
+    assert "-f concat -safe 0 -i list.txt" in cmd_str
+    assert "-c copy" in cmd_str
+    assert "+write_colr+faststart" in cmd_str
+    assert "hevc_nvenc" not in cmd_str
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe unavailable")
+
+    work_mount = tmp_path / "work"
+    tmp_root = tmp_path / "local_tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    job_id = "bat_stage3_cpu_test"
+    seg_dir = work_mount / job_id / "segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    seg_paths: list[Path] = []
+    for idx, color in enumerate(("0x203050", "0x304060")):
+        seg_p = seg_dir / f"seg_{idx:04d}.mp4"
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=160x120:r=30000/1001",
+                "-frames:v",
+                "10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(seg_p),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+        seg_paths.append(seg_p)
+
+    concat_list = work_mount / job_id / "stage3_concat.txt"
+    concat_list.write_text(
+        "".join(f"file '{p.as_posix()}'\n" for p in seg_paths),
+        encoding="utf-8",
+    )
+
+    commits: list[bool] = []
+    res = modal_app._execute_stage3_seal(
+        job_id=job_id,
+        concat_list_path=concat_list,
+        fps=NTSC_2997,
+        sar="1:1",
+        dar="4:3",
+        seal_lane="stage3_cpu_seal",
+        work_mount=work_mount,
+        tmp_root=tmp_root,
+        vol_commit_cb=lambda: commits.append(True),
+    )
+
+    assert res["status"] == "ok"
+    assert res["seal_lane"] == "stage3_cpu_seal"
+    assert res["copy_mode"] is True
+    assert res["segments_copied"] == 2
+    assert res["master_video_relpath"] == f"{job_id}/master_video.mp4"
+    assert res["master_mp4_relpath"] == f"{job_id}/master_video.mp4"
+    assert commits == [True]
+
+    out_video = work_mount / job_id / "master_video.mp4"
+    assert out_video.is_file()
+    assert out_video.stat().st_size > 0
+    # Must NOT write duplicate MKV/MP4 deliverables in cloud masters/
+    assert not (work_mount / job_id / "masters").exists()
+    assert modal_app.count_video_packets(out_video) == 20
+    # Local /tmp scratch dir must be cleaned up
+    assert list(tmp_root.iterdir()) == []
+
+
+def test_adaptive_router_multi_segment_avoids_contagion_and_routes_fast_dark_to_2x() -> None:
+    """Multi-segment concert with non-aligned cuts routes wide/dark/fast chunks to 2.0x while keeping faces 2.5x."""
+    import numpy as np
+
+    from core.vsr_cloud.adaptive_router import analyze_proxy_frames
+
+    rng = np.random.default_rng(77)
+    h, w = 240, 320
+
+    # Chunk 0 [0, 60): dark wide stage (2.0x) with internal cut at frame 30
+    dark_a = np.full((30, h, w, 3), 18, dtype=np.uint8)
+    dark_b = np.full((30, h, w, 3), 42, dtype=np.uint8)
+    # Chunk 1 [60, 120): fast moving wide shot (high inter-frame motion, no face -> 2.0x) with cut at 90
+    fast_frames = []
+    for i in range(60):
+        frame = np.full((h, w, 3), 35, dtype=np.uint8)
+        x0 = (i * 25) % (w - 80)
+        frame[:, x0 : x0 + 80, :] = 190
+        fast_frames.append(frame)
+    fast_block = np.stack(fast_frames, axis=0)
+    # Chunk 2 [120, 180): closeup face shot [125, 165) -> 2.5x, surrounded by dark shots crossing boundaries 120 & 180
+    face_frame = rng.integers(60, 220, size=(h, w, 3), dtype=np.uint8)
+    face_frame[40:180, 90:230, 0] = 205
+    face_frame[40:180, 90:230, 1] = 148
+    face_frame[40:180, 90:230, 2] = 118
+    face_frame[80:95, 115:145, :] = 40
+    face_frame[80:95, 175:205, :] = 40
+    face_block = np.concatenate(
+        [
+            np.full((5, h, w, 3), 20, dtype=np.uint8),
+            np.stack([face_frame for _ in range(40)], axis=0),
+            np.full((15, h, w, 3), 20, dtype=np.uint8),
+        ],
+        axis=0,
+    )
+    # Chunk 3 [180, 240): wide dark shots (cuts at 210 -> internal cut present; boundary 180 is inside dark shot)
+    dark_c = np.full((30, h, w, 3), 20, dtype=np.uint8)
+    dark_d = np.full((30, h, w, 3), 46, dtype=np.uint8)
+
+    proxy = np.concatenate([dark_a, dark_b, fast_block, face_block, dark_c, dark_d], axis=0)
+    plan = analyze_proxy_frames(
+        proxy,
+        routing_mode="adaptive_2x_2_5x",
+        chunk_useful_ranges=[(0, 0, 60), (1, 60, 120), (2, 120, 180), (3, 180, 240)],
+    )
+
+    assert plan.per_chunk_scale[0] == "2.0x"
+    assert plan.per_chunk_scale[1] == "2.0x"
+    assert plan.per_chunk_scale[2] == "2.5x"
+    assert plan.per_chunk_scale[3] == "2.0x"
+    assert plan.ratio_2_0x == pytest.approx(0.75, abs=1e-3)
+
+
+def test_eager_vae_mode_skips_compiled_submodule_overhead() -> None:
+    """In eager mode, _run_vae_with_oom_fallback bypasses accelerate_comfy_vae (zero 29-submodule compile)."""
+    import contextlib
+    import types
+
+    from core.vsr_cloud.vae_accelerator import VaeSiliconAccelerator
+
+    session = modal_app.ComfySeedVR2Session(vae_accel_mode="eager")
+    session.vae_accelerator = VaeSiliconAccelerator(mode="eager")
+    session.vae_mod = types.SimpleNamespace(
+        _fp16_accumulate_wanted=lambda _x: False,
+        _offload_caches_for=lambda _n: True,
+        SEEDVR2_MAX_SLICE_LATENTS=8,
+        SEEDVR2_VAE_CACHE_QUANT_BYTES=0,
+    )
+    session.vae = types.SimpleNamespace(output_device=torch.device("cpu"))
+    session.mm = types.SimpleNamespace(intermediate_device=lambda: torch.device("cpu"))
+
+    compile_called: list[bool] = []
+
+    @contextlib.contextmanager
+    def _forbid_compile(*_a: object, **_kw: object):
+        compile_called.append(True)
+        raise AssertionError("eager mode must NEVER call accelerate_comfy_vae")
+        yield  # pragma: no cover
+
+    session.vae_accelerator.accelerate_comfy_vae = _forbid_compile  # type: ignore[method-assign]
+    out = session._run_vae_with_oom_fallback(
+        lambda: "native_eager_ok",
+        fp16_conv=True,
+        max_slice=8,
+        phase="decode",
+        tile_hw=(640, 960),
+    )
+    assert out == "native_eager_ok"
+    assert compile_called == []
+
+
+

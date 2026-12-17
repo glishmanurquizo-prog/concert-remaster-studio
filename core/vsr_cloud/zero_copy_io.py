@@ -44,6 +44,7 @@ import numpy as np
 import torch
 
 from core.color_and_vfi.oklab_p010 import P010FrameBatch
+from core.process_utils import hidden_subprocess_kwargs
 
 PYNVCODEC_REQUIRED_VERSION = "2.2.4"
 FALLBACK_NVENC_PRESET = "p6"
@@ -345,7 +346,13 @@ def encode_p010_batches_lane3(
                     dar=dar,
                     hevc_metadata_bsf=hevc_metadata_bsf,
                 )
-                proc = subprocess.run(remux_cmd, capture_output=True, text=True, check=False)
+                proc = subprocess.run(
+                    remux_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
                 if proc.returncode != 0:
                     raise RuntimeError(f"Remux HEVC Zero-Copy fallo: {proc.stderr.strip()}")
                 t_enc_done = time.monotonic()
@@ -383,7 +390,9 @@ def encode_p010_batches_lane3(
         )
         with (
             tempfile.TemporaryFile() as errors,
-            subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errors) as encoder_proc,
+            subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stderr=errors, **hidden_subprocess_kwargs()
+            ) as encoder_proc,
         ):
             assert encoder_proc.stdin is not None
 

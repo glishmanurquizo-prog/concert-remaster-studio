@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from core.color_and_vfi.smart_cinema_3d import LocalOnnxProxyEngine, Scene3DMaps
+from core.process_utils import hidden_subprocess_kwargs
 from core.qa_lab.mp4_atoms import _parse_fraction_safe
 
 
@@ -65,6 +66,7 @@ def probe_source_color_meta(video_path: Path) -> SourceColorMeta:
         text=True,
         timeout=20,
         check=False,
+        **hidden_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe fallo para {video_path}: {proc.stderr.strip()}")
@@ -250,7 +252,9 @@ class FrameExtractor:
                     "pipe:1",
                 ]
             )
-            proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
+            proc = subprocess.run(
+                cmd, capture_output=True, timeout=25, check=False, **hidden_subprocess_kwargs()
+            )
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"FFmpeg zscale->WebP fallo en frame {frame_index}: "
@@ -466,7 +470,9 @@ class FrameExtractor:
                     "pipe:1",
                 ]
             )
-            proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
+            proc = subprocess.run(
+                cmd, capture_output=True, timeout=25, check=False, **hidden_subprocess_kwargs()
+            )
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"FFmpeg zscale->rgb48le fallo en frame {frame_index}: "
@@ -687,7 +693,14 @@ def encode_rgb_chw_to_webp(
         "webp",
         "pipe:1",
     ]
-    proc = subprocess.run(cmd, input=u8.tobytes(), capture_output=True, timeout=25, check=False)
+    proc = subprocess.run(
+        cmd,
+        input=u8.tobytes(),
+        capture_output=True,
+        timeout=25,
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
     if proc.returncode != 0:
         raise RuntimeError(
             f"FFmpeg libwebp fallo: {proc.stderr.decode(errors='replace').strip()}"

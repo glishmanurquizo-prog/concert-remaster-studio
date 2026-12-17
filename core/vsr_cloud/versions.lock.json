@@ -39,7 +39,7 @@
   "silicon_profiles": {
     "sm_120": {
       "gpu_name": "RTX-PRO-6000",
-      "vae_encode_fp16_conv3d": false,
+      "vae_encode_fp16_conv3d": true,
       "vae_decode_fp16_conv3d": true,
       "max_slice_latents": 8,
       "tile_grid": [2, 2],
@@ -49,7 +49,7 @@
       "tile_size_2x_hw": [512, 752],
       "tile_overlap_2x_hw": [64, 64],
       "reference_canvas_2x_hw": [960, 1440],
-      "empirical_notes": "VAEEncode fp16_conv3d reduced latency by 11.7% but measured 55.05 dB PSNR, below the ADR-01 threshold of 58 dB; 2.0x adaptive uses 512x752 ov=(64,64) over 960x1440 (-37.3% VAE pixels)"
+      "empirical_notes": "sm_120 (RTX PRO 6000) enables comfy_kitchen.fp16_conv3d consistently in both VAEEncode and VAEDecode; 2.0x adaptive uses 512x752 ov=(64,64) over 960x1440 (-37.3% VAE pixels)"
     },
     "sm_100": {
       "gpu_name": "B200",

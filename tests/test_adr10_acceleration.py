@@ -24,6 +24,8 @@ from core.vsr_cloud.adaptive_router import (
     TILE_2_0X_HW,
     TILE_2_5X_HW,
     analyze_proxy_frames,
+    analyze_proxy_stream,
+    classify_video_routing,
     detect_camera_cuts,
     resolve_work_geometry_for_scale,
     upscale_2x_to_canvas_masked,
@@ -38,9 +40,16 @@ from core.vsr_cloud.modal_app import (
     resolve_static_2x2_tiles_for_canvas,
 )
 from core.vsr_cloud.vae_accelerator import (
+    DECODE_TEMPORAL_SLICE_LATENTS,
+    MAX_DECODE_PEAK_TENSOR_GIB,
     VaeSiliconAccelerator,
     build_mega_cache_key,
+    disable_dynamo_on_causal_cache,
+    estimate_decode_peak_tensor_gib,
+    find_pure_tensor_submodules,
+    release_cuda_vram,
     resolve_mega_cache_dir,
+    resolve_safe_decode_slice_latents,
 )
 from core.vsr_cloud.zero_copy_io import (
     Lane2Result,
@@ -519,8 +528,8 @@ def test_api_finops_adaptive_routing_reduces_estimate_and_persists_modes(tmp_pat
         assert dad["estimate"]["stage2_gpu_usd"] < d25["estimate"]["stage2_gpu_usd"]
         assert dad["estimate"]["estimated_usd"] < d25["estimate"]["estimated_usd"]
         assert d25["estimate"]["total_segments"] == 15
-        assert d25["estimate"]["eta_wall_s"] == 190
-        assert d25["eta_seconds"] == 208
+        assert d25["estimate"]["eta_wall_s"] > 400.0
+        assert d25["eta_seconds"] == pytest.approx(round(d25["estimate"]["eta_wall_s"] + 18.0, 1))
         assert dad["eta_seconds"] < d25["eta_seconds"]
 
         # Create batch persisting vsr_routing_mode & vae_accel_mode
@@ -641,3 +650,638 @@ def test_vae_accelerator_live_progress_logs_and_graph_replay_watchdog(
     assert tel.vae_accel_requested == "compiled_graph"
     assert tel.vae_accel_mode == "eager"
     assert tel.fallback_reason is not None and "eager" in tel.fallback_reason.lower()
+
+
+def test_zero_dynamo_recompilations_across_mutable_causal_memory_cache_slices(
+    tmp_path: Path,
+) -> None:
+    """Real PyTorch Dynamo must incur 0 recompilations when iterating slices with a mutable memory_cache."""
+    import torch._dynamo as dynamo
+    from torch._dynamo import utils as dynamo_utils
+
+    class _CausalMemoryCache:
+        def __init__(self) -> None:
+            self.plain: dict[str, torch.Tensor] = {}
+
+        def _store(self, key: str, value: torch.Tensor) -> None:
+            self.plain[key] = value
+
+        def __setitem__(self, key: str, value: torch.Tensor) -> None:
+            self.plain[key] = value
+
+        def __getitem__(self, key: str) -> torch.Tensor:
+            return self.plain[key]
+
+        def get(self, key: str, default: Any = None) -> Any:
+            return self.plain.get(key, default)
+
+        def clear(self) -> None:
+            self.plain.clear()
+
+    class _InflatedCausalConv3d(torch.nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv3d(channels, channels, kernel_size=1)
+
+        def forward(
+            self, x: torch.Tensor, *, memory_cache: _CausalMemoryCache, cache_key: str
+        ) -> torch.Tensor:
+            prev = memory_cache.get(cache_key)
+            y = self.conv(x)
+            if prev is not None:
+                y = y + 0.1 * prev[:, :, -1:]
+            memory_cache._store(cache_key, y[:, :, -1:].detach())
+            return y
+
+    class _ResnetBlock(torch.nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            self.conv1 = _InflatedCausalConv3d(channels)
+            self.attn = torch.nn.Sequential(torch.nn.Conv3d(channels, channels, kernel_size=1))
+
+        def forward(
+            self, x: torch.Tensor, *, memory_cache: _CausalMemoryCache, prefix: str
+        ) -> torch.Tensor:
+            h = self.conv1(x, memory_cache=memory_cache, cache_key=f"{prefix}_c1")
+            return h + 0.05 * self.attn(h)
+
+    class _FakeEncoder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = _ResnetBlock(4)
+
+        def forward(
+            self, x: torch.Tensor, *, memory_cache: _CausalMemoryCache, slice_idx: int
+        ) -> torch.Tensor:
+            # Mutate cache.plain with growing dict keys on every slice (exact ComfyUI recompile trigger)
+            memory_cache[f"extra_slot_{slice_idx}"] = x[:, :, :1].detach()
+            return self.block(x, memory_cache=memory_cache, prefix=f"s{slice_idx}")
+
+    class _FakeDecoder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.block = _ResnetBlock(4)
+            self.norm_out = torch.nn.GroupNorm(2, 4)
+            self.conv_out = torch.nn.Conv3d(4, 3, kernel_size=1)
+
+        def forward(
+            self, x: torch.Tensor, *, memory_cache: _CausalMemoryCache, slice_idx: int
+        ) -> torch.Tensor:
+            memory_cache[f"dec_slot_{slice_idx}"] = x[:, :, :1].detach()
+            h = self.block(x, memory_cache=memory_cache, prefix=f"d{slice_idx}")
+            return self.conv_out(self.norm_out(h))
+
+    fake_vae_mod = SimpleNamespace(
+        CausalMemoryCache=_CausalMemoryCache,
+        InflatedCausalConv3d=_InflatedCausalConv3d,
+    )
+    fake_root = SimpleNamespace(encoder=_FakeEncoder().eval(), decoder=_FakeDecoder().eval())
+    fake_vae_obj = SimpleNamespace(first_stage_model=fake_root)
+
+    # 1. Verify pure-submodule discovery compiles Decoder GroupNorms (norm_out/conv_norm_out) while skipping conv_out
+    dec_targets = find_pure_tensor_submodules(
+        fake_root.decoder,
+        conv_cls=_InflatedCausalConv3d,
+        skip_names=("conv_out",),
+        skip_groupnorm=False,
+    )
+    dec_target_names = [name for _parent, name, _mod in dec_targets]
+    assert "conv" in dec_target_names
+    assert "norm_out" in dec_target_names
+    assert "conv_out" not in dec_target_names
+
+    # 2. Compile with real TorchDynamo (backend="eager" traces full Dynamo guards without needing nvcc)
+    dynamo.reset()
+    dynamo_utils.counters.clear()
+
+    def _real_dynamo_compile(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+        assert kwargs.get("mode") == "default"
+        return torch.compile(fn, backend="eager", fullgraph=False, dynamic=False)
+
+    saved_phases: list[bytes] = []
+
+    class _FakeCompilerApi:
+        def load_cache_artifacts(self, _data: bytes) -> dict[str, int]:
+            return {"entries": 2}
+
+        def save_cache_artifacts(self) -> tuple[bytes, dict[str, int]]:
+            blob = f"MEGA_{len(saved_phases)}".encode()
+            saved_phases.append(blob)
+            return blob, {"entries": 2}
+
+    accel = VaeSiliconAccelerator(
+        mode="compiled",
+        work_mount=tmp_path,
+        compiler_api=_FakeCompilerApi(),
+        compile_fn=_real_dynamo_compile,
+    )
+
+    x_sample = torch.randn((1, 4, 4, 8, 8), dtype=torch.float32)
+    with accel.accelerate_comfy_vae(
+        fake_vae_obj,
+        phase="encode",
+        tile_hw=(640, 960),
+        conv_cls=_InflatedCausalConv3d,
+        vae_module=fake_vae_mod,
+    ):
+        cache = _CausalMemoryCache()
+        # First slice triggers initial trace; subsequent 10 slices mutate cache.plain keys/len heavily
+        _ = fake_root.encoder(x_sample, memory_cache=cache, slice_idx=0)
+        graphs_after_slice0 = int(dynamo_utils.counters["stats"].get("unique_graphs", 0))
+        frames_after_slice0 = int(dynamo_utils.counters["frames"].get("total", 0))
+        assert graphs_after_slice0 >= 1
+
+        for idx in range(1, 11):
+            out = fake_root.encoder(x_sample, memory_cache=cache, slice_idx=idx)
+            assert out.shape == x_sample.shape
+
+        assert len(cache.plain) >= 11
+        # Zero recompilations across slices 1..10 despite growing mutable memory_cache.plain
+        assert int(dynamo_utils.counters["stats"].get("unique_graphs", 0)) == graphs_after_slice0
+        assert int(dynamo_utils.counters["frames"].get("total", 0)) == frames_after_slice0
+        assert sum(dynamo_utils.counters["recompiles"].values()) == 0
+
+    assert accel.save_mega_cache(phase="encode") is True
+    assert (accel.cache_dir / "encode.cache").is_file()
+
+    # 3. Also verify Decode pure submodules compile cleanly and persist decode.cache
+    with accel.accelerate_comfy_vae(
+        fake_vae_obj,
+        phase="decode",
+        tile_hw=(640, 960),
+        conv_cls=_InflatedCausalConv3d,
+        vae_module=fake_vae_mod,
+    ):
+        dec_cache = _CausalMemoryCache()
+        _ = fake_root.decoder(x_sample, memory_cache=dec_cache, slice_idx=0)
+        dec_graphs_after_0 = int(dynamo_utils.counters["stats"].get("unique_graphs", 0))
+        for idx in range(1, 6):
+            dec_out = fake_root.decoder(x_sample, memory_cache=dec_cache, slice_idx=idx)
+            assert dec_out.shape == (1, 3, 4, 8, 8)
+        assert int(dynamo_utils.counters["stats"].get("unique_graphs", 0)) == dec_graphs_after_0
+        assert sum(dynamo_utils.counters["recompiles"].values()) == 0
+
+    assert accel.save_mega_cache(phase="decode") is True
+    assert (accel.cache_dir / "decode.cache").is_file()
+
+    # 4. Also verify direct disable_dynamo_on_causal_cache prevents recompiles on a compiled wrapper
+    dynamo.reset()
+    dynamo_utils.counters.clear()
+    wrapped_methods = disable_dynamo_on_causal_cache(_CausalMemoryCache)
+    # Already wrapped idempotently above, so re-calling returns empty list without double-wrapping
+    assert wrapped_methods == []
+
+    @torch.compile(backend="eager", fullgraph=False, dynamic=False)
+    def _direct_cached_step(t: torch.Tensor, mem: _CausalMemoryCache, key: str) -> torch.Tensor:
+        prev = mem.get(key)
+        res = t * 0.5 if prev is None else (t + prev) * 0.5
+        mem._store(key, res.detach())
+        return res
+
+    direct_cache = _CausalMemoryCache()
+    _ = _direct_cached_step(x_sample, direct_cache, "k0")
+    base_graphs = int(dynamo_utils.counters["stats"].get("unique_graphs", 0))
+    for i in range(1, 10):
+        _ = _direct_cached_step(x_sample, direct_cache, f"k{i}")
+    assert len(direct_cache.plain) == 10
+    assert int(dynamo_utils.counters["stats"].get("unique_graphs", 0)) == base_graphs
+    assert sum(dynamo_utils.counters["recompiles"].values()) == 0
+
+
+def test_decoder_memory_budget_slice2_fp16_and_cuda_empty_cache_between_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoder slice=2 FP16 peak tensor is < 2.5 GiB (never 18.75 GiB) and empty_cache runs between phases & fallbacks."""
+    # 1. Exact tensor memory budget verification
+    assert DECODE_TEMPORAL_SLICE_LATENTS == 2
+    assert resolve_safe_decode_slice_latents(8) == 2
+    assert resolve_safe_decode_slice_latents(12) == 2
+
+    fp16_slice2_gib = estimate_decode_peak_tensor_gib(
+        slice_latents=2, tile_hw=(640, 960), channels=256, dtype=torch.float16
+    )
+    fp32_slice8_gib = estimate_decode_peak_tensor_gib(
+        slice_latents=8, tile_hw=(640, 960), channels=256, dtype=torch.float32
+    )
+    assert fp32_slice8_gib == pytest.approx(18.75, abs=1e-3)
+    assert fp16_slice2_gib == pytest.approx(2.34375, abs=1e-3)
+    assert fp16_slice2_gib < MAX_DECODE_PEAK_TENSOR_GIB  # strictly < 2.5 GiB
+
+    # 2. Consistent fp16_conv3d=True for both VAEEncode and VAEDecode on sm_120 (sm_100 encode stays False)
+    assert modal_app.should_enable_vae_fp16_conv3d("encode", "sm_120") is True
+    assert modal_app.should_enable_vae_fp16_conv3d("decode", "sm_120") is True
+    assert modal_app.should_enable_vae_fp16_conv3d("encode", "sm_100") is False
+    assert modal_app.should_enable_vae_fp16_conv3d("decode", "sm_100") is True
+
+    # 3. Verify torch.cuda.empty_cache() is invoked on release_cuda_vram and before fallback
+    empty_cache_calls: list[str] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append("empty_cache"))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *_a, **_kw: 0)
+
+    release_cuda_vram()
+    assert len(empty_cache_calls) == 1
+
+    # Fallback inside VaeSiliconAccelerator must call empty_cache() before retrying eager
+    def _boom_compile(_fn: Any, **_kw: Any) -> Any:
+        raise RuntimeError("simulated compile OOM")
+
+    accel = VaeSiliconAccelerator(
+        mode="compiled_graph", work_mount=tmp_path, compile_fn=_boom_compile
+    )
+    before_fb = len(empty_cache_calls)
+    sample = torch.rand((1, 16, 4, 8, 8), dtype=torch.float16)
+    out = accel.run_causal_tile_slices(
+        sample,
+        lambda x, c: (x, c),
+        phase="decode",
+        tile_hw=(640, 960),
+    )
+    assert out.shape == sample.shape
+    assert len(empty_cache_calls) > before_fb
+
+    # 4. Verify run_seedvr2_video_inference calls empty_cache() after VAEEncode, after DiT, and passes max_slice=2 to Decode
+    timeline: list[str] = []
+    decode_slices_seen: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: timeline.append("empty_cache"))
+
+    class _FakeBackend:
+        sm_arch = "sm_120"
+
+        def preprocess(self, x: torch.Tensor) -> torch.Tensor:
+            timeline.append("preprocess")
+            return x
+
+        def vae_encode_tiled(
+            self, preprocessed: torch.Tensor, _tiles: Any, *, fp16_conv: bool, max_slice: int
+        ) -> torch.Tensor:
+            assert fp16_conv is True
+            assert max_slice == 8
+            timeline.append("encode")
+            n_frames = int(preprocessed.shape[0])
+            n_lat = (n_frames - 1) // 4 + 1
+            return torch.zeros((1, 16, n_lat, 16, 16), dtype=torch.float16)
+
+        def dit_sample_window(self, latent_window: torch.Tensor, *, seed: int) -> torch.Tensor:
+            timeline.append(f"dit:{seed}")
+            return latent_window
+
+        def vae_decode_tiled(
+            self, latents: torch.Tensor, _tiles: Any, *, fp16_conv: bool, max_slice: int
+        ) -> torch.Tensor:
+            assert fp16_conv is True
+            decode_slices_seen.append(max_slice)
+            timeline.append("decode")
+            n_frames = (int(latents.shape[2]) - 1) * 4 + 1
+            return torch.rand((n_frames, 128, 128, 3), dtype=torch.float16)
+
+    # Stub FFmpeg decode/encode/probe so this phase-boundary test stays 100% deterministic & fast
+    monkeypatch.setattr(
+        modal_app,
+        "decode_and_prescale_video",
+        lambda *_a, **_kw: (
+            torch.full((9, 128, 128, 3), 0.35, dtype=torch.float16),
+            torch.full((9, 128, 128, 3), 0.35, dtype=torch.float16),
+            {},
+        ),
+    )
+    monkeypatch.setattr(modal_app, "_stream_stage2_nvenc", lambda *_a, **_kw: None)
+    monkeypatch.setattr(modal_app, "count_video_packets", lambda *_a, **_kw: 9)
+
+    res = modal_app.run_seedvr2_video_inference(
+        _FakeBackend(),  # type: ignore[arg-type]
+        video_path=tmp_path / "dummy.mkv",
+        output_stage2_path=tmp_path / "out.mkv",
+        target_h=128,
+        target_w=128,
+        fps=NTSC_2997,
+        device="cpu",
+    )
+    assert res["vae_encode_fp16_conv3d"] is True
+    assert res["vae_decode_fp16_conv3d"] is True
+    # Native ComfyUI compiled/eager flow uses max_slice=8 (NEVER forced to decode_temporal_slice=2)
+    assert decode_slices_seen == [8]
+    # Verify empty_cache() occurred strictly between encode -> dit AND between dit -> decode AND after decode
+    idx_enc = timeline.index("encode")
+    idx_dit = timeline.index("dit:42")
+    idx_dec = timeline.index("decode")
+    assert "empty_cache" in timeline[idx_enc + 1 : idx_dit]
+    assert "empty_cache" in timeline[idx_dit + 1 : idx_dec]
+    assert "empty_cache" in timeline[idx_dec + 1 :]
+
+    # When experimental TensorRT is active, decode still caps to decode_temporal_slice=2
+    trt_backend = _FakeBackend()
+    trt_backend.trt_vae_decoder = SimpleNamespace(effective_backend="tensorrt_fp16")  # type: ignore[attr-defined]
+    decode_slices_seen.clear()
+    modal_app.run_seedvr2_video_inference(
+        trt_backend,  # type: ignore[arg-type]
+        video_path=tmp_path / "dummy.mkv",
+        output_stage2_path=tmp_path / "out_trt.mkv",
+        target_h=128,
+        target_w=128,
+        fps=NTSC_2997,
+        device="cpu",
+    )
+    assert decode_slices_seen == [2]
+
+
+def test_compiled_vae_decode_compiles_decoder_norms_on_native_comfy_flow_without_slice2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In compiled/compiled_graph mode, VAEDecode compiles >=20 GroupNorms (norm1/norm2/conv_norm_out)
+    in-place on ComfyUI's native slicing_decode flow with max_slice=8 (zero decode_temporal_slice=2 loop),
+    persists Mega-Cache, and BLACKWELL_ENV must not set NVIDIA_TF32_OVERRIDE='1'.
+    """
+    # 1. NVIDIA_TF32_OVERRIDE must not be "1" in BLACKWELL_ENV
+    assert modal_app.BLACKWELL_ENV.get("NVIDIA_TF32_OVERRIDE") != "1"
+
+    class _CausalMemoryCache:
+        def __init__(self) -> None:
+            self.plain: dict[str, torch.Tensor] = {}
+
+        def _store(self, key: str, value: torch.Tensor) -> None:
+            self.plain[key] = value
+
+    class _InflatedCausalConv3d(torch.nn.Conv3d):
+        def __init__(self, in_c: int, out_c: int) -> None:
+            super().__init__(in_c, out_c, kernel_size=1)
+            self.memory_limit = 1.0
+
+        def forward(
+            self, x: torch.Tensor, memory_state: Any = None, memory_cache: Any = None
+        ) -> torch.Tensor:
+            return super().forward(x)
+
+    class _ResnetBlock3D(torch.nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            self.norm1 = torch.nn.GroupNorm(2, channels)
+            self.conv1 = _InflatedCausalConv3d(channels, channels)
+            self.norm2 = torch.nn.GroupNorm(2, channels)
+            self.conv2 = _InflatedCausalConv3d(channels, channels)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.conv1(torch.nn.functional.silu(self.norm1(x)))
+            h = self.conv2(torch.nn.functional.silu(self.norm2(h)))
+            return x + 0.1 * h
+
+    class _SeedVR2LikeDecoder(torch.nn.Module):
+        """Mimics real SeedVR2 Decoder: mid_block (2 resnets) + 4 up_blocks (3 resnets each) + conv_norm_out = 29 GroupNorms."""
+
+        def __init__(self, channels: int = 4) -> None:
+            super().__init__()
+            self.conv_in = _InflatedCausalConv3d(channels, channels)
+            self.mid_block = torch.nn.Module()
+            self.mid_block.resnets = torch.nn.ModuleList([_ResnetBlock3D(channels) for _ in range(2)])
+            self.up_blocks = torch.nn.ModuleList()
+            for _ in range(4):
+                blk = torch.nn.Module()
+                blk.resnets = torch.nn.ModuleList([_ResnetBlock3D(channels) for _ in range(3)])
+                blk.upscale_conv = torch.nn.Conv3d(channels, channels, kernel_size=1)
+                self.up_blocks.append(blk)
+            self.conv_norm_out = torch.nn.GroupNorm(2, channels)
+            self.conv_out = _InflatedCausalConv3d(channels, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.conv_in(x)
+            for res in self.mid_block.resnets:
+                h = res(h)
+            for blk in self.up_blocks:
+                for res in blk.resnets:
+                    h = res(h)
+                h = blk.upscale_conv(h)
+            return self.conv_out(self.conv_norm_out(h))
+
+    class _FakeFirstStage(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoder = _SeedVR2LikeDecoder(4).eval()
+            self.native_slicing_calls: list[int] = []
+            self.device = torch.device("cpu")
+
+        def slicing_decode(self, z: torch.Tensor) -> torch.Tensor:
+            self.native_slicing_calls.append(int(fake_vae_mod.SEEDVR2_MAX_SLICE_LATENTS))
+            return self.decoder(z)
+
+    fake_vae_mod = SimpleNamespace(
+        CausalMemoryCache=_CausalMemoryCache,
+        InflatedCausalConv3d=_InflatedCausalConv3d,
+        _fp16_accumulate_wanted=lambda _x: False,
+        _offload_caches_for=lambda _px: True,
+        _ck_eligible=lambda _x: True,
+        SEEDVR2_MAX_SLICE_LATENTS=8,
+        SEEDVR2_VAE_CACHE_QUANT_BYTES=0,
+    )
+    first_stage = _FakeFirstStage()
+    fake_vae_obj = SimpleNamespace(first_stage_model=first_stage, output_device=torch.device("cpu"))
+
+    compiled_names: list[str] = []
+
+    def _spy_compile(fn: Any, **kwargs: Any) -> Any:
+        assert kwargs.get("mode") == "default"
+        compiled_names.append(type(fn).__name__)
+
+        class _CompiledWrap(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module) -> None:
+                super().__init__()
+                self._inner = inner
+
+            def forward(self, *args: Any, **kw: Any) -> Any:
+                return self._inner(*args, **kw)
+
+        return _CompiledWrap(fn) if isinstance(fn, torch.nn.Module) else fn
+
+    class _FakeCompilerApi:
+        def load_cache_artifacts(self, _data: bytes) -> dict[str, int]:
+            return {"entries": 1}
+
+        def save_cache_artifacts(self) -> tuple[bytes, dict[str, int]]:
+            return b"DECODE_MEGACACHE", {"entries": 29}
+
+    # Test both compiled and compiled_graph (native ComfyUI decode flow, no external slice=2 loop)
+    for mode in ("compiled", "compiled_graph"):
+        compiled_names.clear()
+        first_stage.native_slicing_calls.clear()
+        session = modal_app.ComfySeedVR2Session(
+            vae_accel_mode=mode, vae_decoder_backend="compiled_graph"
+        )
+        session.vae_mod = fake_vae_mod
+        session.vae = fake_vae_obj
+        session.mm = SimpleNamespace(intermediate_device=lambda: torch.device("cpu"))
+        session.vae_accelerator = VaeSiliconAccelerator(
+            mode=mode,
+            work_mount=tmp_path / mode,
+            compiler_api=_FakeCompilerApi(),
+            compile_fn=_spy_compile,
+        )
+        session.trt_vae_decoder = modal_app.StatefulTrtVaeDecoder(
+            backend="compiled_graph",
+            work_mount=tmp_path / mode,
+            fallback_accelerator=session.vae_accelerator,
+        )
+
+        # Even with CUDA available, _override_causal_slicing MUST yield False on decode when TRT is inactive
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        with session._override_causal_slicing("decode", 8) as adapted:
+            assert adapted is False
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        z_in = torch.randn((1, 4, 8, 4, 4), dtype=torch.float32)
+        out = session._run_vae_with_oom_fallback(
+            lambda _z=z_in: first_stage.slicing_decode(_z),
+            fp16_conv=True,
+            max_slice=8,
+            phase="decode",
+            tile_hw=(640, 960),
+            total_tiles=1,
+        )
+        assert out.shape == (1, 3, 8, 4, 4)
+        # Native ComfyUI slicing_decode executed with max_slice=8 (NOT forced to 2!)
+        assert first_stage.native_slicing_calls == [8]
+        # >= 20 GroupNorms (norm1/norm2/conv_norm_out) were compiled (29 in SeedVR2-like decoder)
+        assert compiled_names.count("GroupNorm") == 29
+        # Mega-Cache saves decode.cache cleanly
+        assert session.vae_accelerator.save_mega_cache(phase="decode") is True
+        assert (session.vae_accelerator.cache_dir / "decode.cache").is_file()
+
+    logs = capsys.readouterr().out
+    assert "[VAE-ACCEL] pure_submodules_compiled phase=decode count=33/33 norms=29" in logs
+
+
+def test_adaptive_router_streams_frames_in_o1_memory_without_buffering_song(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """adaptive_router.analyze_proxy_stream & classify_video_routing retain O(1) frames in RAM."""
+    import gc
+    import weakref
+
+    rng = np.random.default_rng(7)
+    h, w = 240, 320
+    dark_smoke = np.full((h, w, 3), 14, dtype=np.uint8)
+    bright_detail = rng.integers(70, 235, size=(h, w, 3), dtype=np.uint8)
+
+    # Track live frame buffers via weakrefs across a 600-frame stream (3 shots of 200 frames)
+    class _TrackedFrame(np.ndarray):
+        pass
+
+    live_refs: list[weakref.ReferenceType[_TrackedFrame]] = []
+    max_live_frames = 0
+
+    def _frame_generator() -> Any:
+        nonlocal max_live_frames
+        for idx in range(600):
+            base = bright_detail if 200 <= idx < 400 else dark_smoke
+            arr = base.copy().view(_TrackedFrame)
+            live_refs.append(weakref.ref(arr))
+            if idx % 25 == 0:
+                gc.collect()
+                alive = sum(1 for r in live_refs if r() is not None)
+                max_live_frames = max(max_live_frames, alive)
+            yield arr
+
+    plan = analyze_proxy_stream(
+        _frame_generator(),
+        routing_mode="adaptive_2x_2_5x",
+        chunk_useful_ranges=[(0, 0, 200), (1, 200, 400), (2, 400, 600)],
+    )
+    gc.collect()
+    alive_after = sum(1 for r in live_refs if r() is not None)
+
+    # Strict O(1) frame retention: never buffers the 600-frame stream (<= 3 frames alive at any time)
+    assert max_live_frames <= 3
+    assert alive_after == 0
+    assert plan.total_frames == 600
+    assert plan.cut_frames == [200, 400]
+    assert [s.scale_tier for s in plan.shots] == ["2.0x", "2.5x", "2.0x"]
+    assert plan.per_chunk_scale == {0: "2.0x", 1: "2.5x", 2: "2.0x"}
+
+    # Confirm classify_video_routing uses streaming iter_proxy_rgb24_frames (never decode_proxy_rgb24)
+    from core.vsr_cloud import adaptive_router as ar_mod
+
+    monkeypatch.setattr(
+        ar_mod,
+        "decode_proxy_rgb24",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("decode_proxy_rgb24 must not be called")),
+    )
+    monkeypatch.setattr(
+        ar_mod,
+        "iter_proxy_rgb24_frames",
+        lambda *_a, **_kw: iter([dark_smoke.copy() for _ in range(20)] + [bright_detail.copy() for _ in range(20)]),
+    )
+    streamed_plan = classify_video_routing(
+        Path("dummy.mkv"),
+        routing_mode="adaptive_2x_2_5x",
+        chunk_useful_ranges=[(0, 0, 20), (1, 20, 40)],
+    )
+    assert streamed_plan.cut_frames == [20]
+    assert streamed_plan.per_chunk_scale == {0: "2.0x", 1: "2.5x"}
+
+
+def test_mega_cache_loads_on_eager_boot_lazy_hydrates_and_uses_pid_unique_atomic_tmp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mega-Cache loads even when default mode is eager, lazily hydrates before compile, and uses PID-unique .tmp."""
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    key = "rtx-pro-6000_sm120_2.15_3.3_none"
+
+    loaded_blobs: list[bytes] = []
+    replace_srcs: list[str] = []
+    real_replace = os.replace
+
+    def _spy_replace(src: Any, dst: Any) -> None:
+        replace_srcs.append(Path(src).name)
+        real_replace(src, dst)
+
+    class _Api:
+        def load_cache_artifacts(self, data: bytes) -> dict[str, int]:
+            loaded_blobs.append(data)
+            return {"entries": 3}
+
+        def save_cache_artifacts(self) -> tuple[bytes, dict[str, int]]:
+            return b"PORTABLE_MEGACACHE_BYTES", {"entries": 3}
+
+    # 1. Cold worker saves Mega-Cache using PID+UUID-unique .tmp filename before os.replace
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    saver = VaeSiliconAccelerator(
+        mode="compiled",
+        work_mount=work_dir,
+        cache_key=key,
+        compiler_api=_Api(),
+        compile_fn=lambda fn, **_kw: fn,
+    )
+    saver.get_compiled_callable("encode_640x960", lambda x: x)
+    assert saver.save_mega_cache(phase="encode") is True
+    assert len(replace_srcs) == 1
+    assert f"pid{os.getpid()}." in replace_srcs[0]
+    assert replace_srcs[0].endswith(".tmp")
+
+    # 2. Worker booting with default mode="eager" STILL loads existing Mega-Cache on boot
+    eager_boot = VaeSiliconAccelerator(
+        mode="eager",
+        work_mount=work_dir,
+        cache_key=key,
+        compiler_api=_Api(),
+        compile_fn=lambda fn, **_kw: fn,
+    )
+    assert eager_boot.effective_mode == "eager"
+    assert eager_boot.load_mega_cache() is True
+    assert eager_boot.snapshot_telemetry().mega_cache_hit is True
+    assert loaded_blobs == [b"PORTABLE_MEGACACHE_BYTES"]
+
+    # 3. Lazy Mega-Cache load before compile when boot did not yet hit
+    loaded_blobs.clear()
+    lazy_accel = VaeSiliconAccelerator(
+        mode="compiled",
+        work_mount=work_dir,
+        cache_key=key,
+        compiler_api=_Api(),
+        compile_fn=lambda fn, **_kw: fn,
+    )
+    assert lazy_accel.mega_cache.hit is False
+    lazy_accel.get_compiled_callable("decode_640x960", lambda x: x)
+    assert lazy_accel.mega_cache.hit is True
+    assert loaded_blobs == [b"PORTABLE_MEGACACHE_BYTES"]

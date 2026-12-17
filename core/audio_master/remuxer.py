@@ -19,6 +19,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from core.audio_master.analyzer import AUDIO_SAMPLE_RATE, measure_ebur128
+from core.process_utils import hidden_subprocess_kwargs
 
 
 class DualDeliverableResult(BaseModel):
@@ -117,7 +118,12 @@ def build_mp4_aac_remux_cmd(
 
 def _use_fdk_for_legacy_ffmpeg() -> bool:
     version = subprocess.run(
-        ["ffmpeg", "-version"], capture_output=True, encoding="utf-8", errors="replace", check=True,
+        ["ffmpeg", "-version"],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        **hidden_subprocess_kwargs(),
     ).stdout
     release = re.search(r"^ffmpeg version (\d+)\.(\d+)", version)
     return (
@@ -182,6 +188,14 @@ def remux_dual_deliverables(
 
 
 def _run_remux(cmd: list[str], output: Path) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
     if proc.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
         raise RuntimeError(f"Remux {output.suffix} fallo: {proc.stderr.strip()}")

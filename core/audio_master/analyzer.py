@@ -23,6 +23,8 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 AUDIO_SAMPLE_RATE = 48_000
 CLIP_SAMPLE_THRESHOLD = 0.999
 CLIP_RUN_MIN_SAMPLES = 3
@@ -77,7 +79,15 @@ def probe_audio_stream(media_path: Path) -> AudioStreamProbe:
         "-show_format",
         str(media_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe fallo analizando audio en {media_path}: {proc.stderr.strip()}")
     data = json.loads(proc.stdout or "{}")
@@ -414,7 +424,15 @@ def measure_ebur128(wav_path: Path, fallback_audio: np.ndarray | None = None) ->
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"Medicion EBU R128 fallo: {proc.stderr.strip()}")
     stderr = proc.stderr or ""
@@ -453,7 +471,15 @@ def analyze_audio(
             sample_rate=AUDIO_SAMPLE_RATE,
             av_start_offset_s=probe.av_start_offset_s,
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
         if proc.returncode != 0 or not extracted_wav.is_file():
             raise RuntimeError(f"Extraccion segura de audio fallo: {proc.stderr.strip()}")
 

@@ -37,6 +37,68 @@ export type VaeDecoderBackend = "compiled_graph" | "tensorrt_fp16";
 
 export type CloudProvider = "modal" | "nebius_ondemand" | "nebius_spot_capped";
 
+export type MultiCloudProviderId =
+  | "modal"
+  | "lightning"
+  | "cerebrium"
+  | "daytona"
+  | "deepgram";
+
+export type RoutingMode = "modal_only" | "multicloud";
+
+export type CpuOffloadMode = "local" | "daytona";
+
+export interface CloudProviderState {
+  provider_id: MultiCloudProviderId;
+  enabled: boolean;
+  credits_total_usd: number;
+  credits_used_usd: number;
+  credits_remaining_usd: number;
+  hard_cap_usd: number;
+  expires_at: string | null;
+  days_to_expiration: number | null;
+  expired: boolean;
+  max_concurrency: number;
+  gpu_model: string;
+  vram_gb: number;
+  priority_override: number | null;
+  configured: boolean;
+}
+
+export interface CloudProviderUpdatePayload {
+  enabled?: boolean;
+  credits_total_usd?: number;
+  hard_cap_usd?: number;
+  expires_at?: string | null;
+  max_concurrency?: number;
+  priority_override?: number | null;
+}
+
+export interface ProviderBreakdownEntry {
+  segments?: number;
+  estimated_usd: number;
+  disk_gib?: number;
+  seconds_per_stage?: number;
+  alerts: string[];
+}
+
+export interface SubtitleGenerateRequest {
+  language: string;
+  model?: "nova-3";
+  formats?: Array<"srt" | "vtt">;
+}
+
+export interface SongSubtitlesResponse {
+  song_id: string;
+  status: "ready" | "missing";
+  srt_path: string | null;
+  vtt_path: string | null;
+  duration_sec?: number;
+  estimated_usd?: number;
+  segment_count?: number;
+  language?: string;
+}
+
 export interface CloudProviderQuote {
   provider: CloudProvider;
   label: string;
@@ -62,8 +124,11 @@ export interface CloudArbitrageComparison {
 export interface SiliconTelemetry {
   vae_accel_mode?: VaeAccelMode | string;
   vae_accel_requested?: VaeAccelMode | string;
+  vae_accel_fallback_reason?: string | null;
+  graphs_captured?: string[];
   vae_decoder_backend?: VaeDecoderBackend | string;
   vae_decoder_backend_requested?: VaeDecoderBackend | string;
+  vae_decoder_backend_display?: string;
   trt_version?: string;
   trt_psnr_db?: number | null;
   trt_fallback_reason?: string | null;
@@ -92,6 +157,7 @@ export interface SiliconTelemetry {
   depth_backend?: string;
   enable_rife?: boolean;
   rife_backend?: string | null;
+  finishing_fallback_reason?: string | null;
   vfi_decisions_relpath?: string | null;
   vfi_summary?: Record<string, unknown> | null;
   cloud_provider?: CloudProvider | string;
@@ -149,6 +215,32 @@ export interface CinemaFinishApiPreset {
 export interface CustomCinemaFinishPreset extends CinemaFinishApiPreset {
   preset_id: string;
   is_custom: true;
+}
+
+export interface MasteringConfigValues {
+  preset_id: string;
+  cinema_finish_preset: string;
+  intelligence_level: IntelligenceLevel;
+  vsr_routing_mode: VsrRoutingMode;
+  cloud_provider: CloudProvider;
+  routing_mode?: RoutingMode;
+  cpu_offload_mode?: CpuOffloadMode;
+  vae_decoder_backend: VaeDecoderBackend;
+  audio_profile: AudioProfile;
+  temporal_policy: TemporalPolicy;
+  enable_rife_vfi: boolean;
+  vae_accel_mode: VaeAccelMode;
+  max_usd_cap: number;
+  batch_name: string;
+  dispatch_cloud: boolean;
+}
+
+export interface SavedMasteringConfig {
+  config_id: string;
+  name: string;
+  config: MasteringConfigValues;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface CinemaFinishPresetSpec {
@@ -392,6 +484,8 @@ export interface CostEstimate {
   stage1_usd: number;
   stage2_gpu_usd: number;
   stage2_cpu_ram_usd: number;
+  boot_overhead_usd?: number;
+  boot_amortization_savings_usd?: number;
   vfi_usd: number;
   seal_usd: number;
   estimated_usd: number;
@@ -419,6 +513,10 @@ export interface BatchEstimateResponse {
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
   cloud_provider?: CloudProvider;
+  routing_mode?: RoutingMode;
+  cpu_offload_mode?: CpuOffloadMode;
+  projected_mix?: boolean;
+  provider_breakdown?: Record<string, ProviderBreakdownEntry>;
   vae_decoder_backend?: VaeDecoderBackend;
   cloud_comparison?: CloudArbitrageComparison;
   routing_savings_pct?: number;
@@ -434,6 +532,8 @@ export interface SegmentRecord {
   modal_call_id: string | null;
   worker_gpu: string | null;
   useful_frames: number;
+  provider_id?: string | null;
+  provider_run_id?: string | null;
 }
 
 export interface SongRecord {
@@ -479,6 +579,8 @@ export interface BatchDetail {
   vsr_routing_mode?: VsrRoutingMode;
   vae_accel_mode?: VaeAccelMode;
   cloud_provider?: CloudProvider;
+  routing_mode?: RoutingMode;
+  cpu_offload_mode?: CpuOffloadMode;
   vae_decoder_backend?: VaeDecoderBackend;
   songs: SongRecord[];
 }
@@ -729,6 +831,47 @@ export interface QAReport {
   telemetry: Record<string, unknown>;
   audio_sync?: AudioSyncReport | null;
   alerts: QAClickableAlert[];
+}
+
+export type StudioOpState = "idle" | "running" | "ok" | "error";
+
+export interface GpuSmokeEngineResult {
+  label: string;
+  status: "PASS" | "FAIL";
+  elapsed_ms: number;
+  backend: string;
+  detail: string;
+  error?: string | null;
+}
+
+export interface GpuSmokeTestResult {
+  status: "PASS" | "FAIL";
+  passed: boolean;
+  device: string;
+  gpu_name: string;
+  sm_arch: string;
+  frames: number;
+  width: number;
+  height: number;
+  elapsed_ms: number;
+  wall_elapsed_s?: number;
+  engines: Record<string, GpuSmokeEngineResult>;
+}
+
+export interface StudioOpSnapshot {
+  op: "redeploy" | "sync_weights" | "gpu_smoke_test";
+  status: StudioOpState;
+  job_id?: string | null;
+  message: string;
+  result?: Record<string, unknown> | GpuSmokeTestResult | null;
+  error?: string | null;
+  updated_at?: string | null;
+}
+
+export interface StudioOpsMap {
+  redeploy: StudioOpSnapshot;
+  sync_weights: StudioOpSnapshot;
+  gpu_smoke_test: StudioOpSnapshot;
 }
 
 export interface MpvActionResult {

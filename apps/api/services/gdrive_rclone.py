@@ -29,6 +29,7 @@ from apps.api.services.media_scanner import (
     scan_and_persist_staged_drive_asset,
 )
 from apps.api.services.ws_hub import StudioWebSocketHub
+from core.process_utils import hidden_subprocess_kwargs
 from core.vsr_cloud.kill_switch import redact_secrets
 
 DriveCategory = Literal["PREMASTER", "MASTER_DONE", "RAW_DVD", "OTHER"]
@@ -151,6 +152,7 @@ def _default_sync_runner(cmd: list[str], timeout_s: float) -> tuple[int, str, st
         text=True,
         timeout=timeout_s,
         check=False,
+        **hidden_subprocess_kwargs(),
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -163,6 +165,7 @@ async def _default_async_stream_runner(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        **hidden_subprocess_kwargs(),
     )
     assert proc.stdout is not None
     tail_lines: list[str] = []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import sqlite3
 import time
 import uuid
@@ -126,9 +127,180 @@ class StudioDatabase:
             self._ensure_media_asset_columns(conn)
             self._ensure_batch_columns(conn)
             self._ensure_song_columns(conn)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(segments)")}
+            for col in ("provider_id", "provider_run_id"):
+                if col not in columns:
+                    conn.execute(f"ALTER TABLE segments ADD COLUMN {col} TEXT")
             self._ensure_custom_finish_presets_table(conn)
+            self._ensure_mastering_configs_table(conn)
+            conn.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS cloud_providers (
+                    provider_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+                    credits_total_usd REAL NOT NULL DEFAULT 0 CHECK(credits_total_usd >= 0),
+                    credits_used_usd REAL NOT NULL DEFAULT 0 CHECK(credits_used_usd >= 0),
+                    hard_cap_usd REAL NOT NULL DEFAULT 0 CHECK(hard_cap_usd >= 0),
+                    expires_at TEXT,
+                    max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency > 0),
+                    gpu_model TEXT NOT NULL DEFAULT '',
+                    vram_gb INTEGER NOT NULL DEFAULT 0 CHECK(vram_gb >= 0),
+                    priority_override INTEGER,
+                    config_json TEXT NOT NULL DEFAULT '{}'
+                );
+                INSERT OR IGNORE INTO cloud_providers(provider_id, gpu_model, vram_gb, max_concurrency)
+                VALUES ('modal','RTX-PRO-6000',96,10), ('lightning','RTX PRO 6000',96,2),
+                       ('cerebrium','L40S',48,5), ('daytona','',0,1), ('deepgram','',0,1);
+                CREATE TABLE IF NOT EXISTS provider_reservations (
+                    id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, amount REAL NOT NULL
+                );
+                COMMIT;
+            """)
         finally:
             conn.close()
+
+    def list_cloud_providers(self) -> list[dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute("SELECT * FROM cloud_providers ORDER BY provider_id")
+            return [dict(row) | {"enabled": bool(row["enabled"])} for row in rows]
+
+    def upsert_cloud_provider(self, provider_id: str, **changes: Any) -> None:
+        allowed = {
+            "enabled",
+            "credits_total_usd",
+            "hard_cap_usd",
+            "expires_at",
+            "max_concurrency",
+            "gpu_model",
+            "vram_gb",
+            "priority_override",
+            "config_json",
+        }
+        if not changes.keys() <= allowed:
+            raise ValueError("Campo de proveedor no permitido")
+        for key in ("credits_total_usd", "hard_cap_usd"):
+            if key in changes and not math.isfinite(changes[key]):
+                raise ValueError("Importe no válido")
+        if changes.get("expires_at") is not None:
+            expiry = datetime.fromisoformat(changes["expires_at"])
+            if expiry.tzinfo is None:
+                raise ValueError("Falta zona horaria")
+            changes["expires_at"] = expiry.astimezone(UTC).isoformat()
+        if "config_json" in changes:
+            config = json.loads(changes["config_json"])
+            if (
+                not isinstance(config, dict)
+                or (provider_id == "cerebrium" and (
+                    config.get("interruptible") is False or config.get("allow_on_demand_fallback")
+                ))
+                or not config.keys() <= {"interruptible", "allow_on_demand_fallback"}
+                or not all(isinstance(v, bool) for v in config.values())
+            ):
+                raise ValueError("Configuración no permitida")
+        with self.write_tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO cloud_providers(provider_id) VALUES (?)", (provider_id,)
+            )
+            if changes:
+                assignments = ", ".join(f"{key}=?" for key in changes)
+                conn.execute(
+                    f"UPDATE cloud_providers SET {assignments} WHERE provider_id=?",
+                    (*changes.values(), provider_id),
+                )
+
+    def reserve_provider(self, provider_id: str, amount: float, *, check_only: bool = False) -> str:
+        if not math.isfinite(amount) or amount <= 0:
+            raise ValueError("Reserva no válida")
+        token = uuid.uuid4().hex
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM cloud_providers WHERE provider_id=?", (provider_id,)
+            ).fetchone()
+            if not row or not row["enabled"] or self.is_kill_switch_frozen(conn):
+                raise ValueError(f"{provider_id} deshabilitado o cola detenida")
+            if row["expires_at"] and datetime.fromisoformat(row["expires_at"]) <= datetime.now(UTC):
+                raise ValueError(f"Créditos vencidos para {provider_id}")
+            held = conn.execute(
+                "SELECT COALESCE(SUM(amount),0) FROM provider_reservations WHERE provider_id=?",
+                (provider_id,),
+            ).fetchone()[0]
+            cap = row["hard_cap_usd"]
+            if row["credits_total_usd"] or provider_id in {"modal", "lightning", "cerebrium"}:
+                cap = min(cap, row["credits_total_usd"])
+            if round(row["credits_used_usd"] + held + amount, 12) > cap:
+                raise ValueError(f"Saldo insuficiente o hard_cap_usd excedido para {provider_id}")
+            if not check_only:
+                conn.execute(
+                    "INSERT INTO provider_reservations VALUES (?,?,?)", (token, provider_id, amount)
+                )
+        return token
+
+    def release_provider_reservation(self, token: str, provider_id: str, conn: sqlite3.Connection) -> None:
+        deleted = conn.execute(
+            "DELETE FROM provider_reservations WHERE id=? AND provider_id=?", (token, provider_id)
+        )
+        if not deleted.rowcount:
+            raise ValueError("Reserva de proveedor inválida")
+
+    def settle_provider(
+        self,
+        token: str,
+        amount: float,
+        *,
+        stage: str = "subtitles",
+        duration_s: float = 0,
+        batch_id: str | None = None,
+        song_id: str | None = None,
+    ) -> None:
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "DELETE FROM provider_reservations WHERE id=? RETURNING provider_id", (token,)
+            ).fetchone()
+            if row and amount:
+                self.record_provider_spend(row["provider_id"], amount, conn=conn)
+                self.record_cost_entry_once(
+                    conn=conn,
+                    provider=row["provider_id"],
+                    stage=stage,
+                    usd_amount=amount,
+                    duration_s=duration_s,
+                    batch_id=batch_id,
+                    song_id=song_id,
+                )
+
+    def record_provider_spend(
+        self, provider_id: str, amount_usd: float, *, conn: sqlite3.Connection | None = None
+    ) -> None:
+        if not math.isfinite(amount_usd) or amount_usd < 0:
+            raise ValueError("Gasto no válido")
+        with (self.write_tx() if conn is None else contextlib.nullcontext(conn)) as conn:
+            updated = conn.execute(
+                "UPDATE cloud_providers SET credits_used_usd=ROUND(credits_used_usd+?, 12) WHERE provider_id=?",
+                (amount_usd, provider_id),
+            )
+            if not updated.rowcount:
+                raise KeyError(provider_id)
+
+    def _ensure_mastering_configs_table(self, conn: sqlite3.Connection) -> None:
+        """Idempotently ensure ``mastering_configs`` table exists on pre-existing SQLite DBs."""
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mastering_configs (
+                    config_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     def _ensure_custom_finish_presets_table(self, conn: sqlite3.Connection) -> None:
         """Idempotently ensure ``custom_finish_presets`` table exists on pre-existing SQLite DBs."""
@@ -164,6 +336,8 @@ class StudioDatabase:
             ("cinema_finish_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("audio_profile", "TEXT NOT NULL DEFAULT 'purista'"),
             ("deliverables_json", "TEXT NOT NULL DEFAULT '[\"mkv_flac\",\"mp4_aac\"]'"),
+            ("cpu_offload_mode", "TEXT NOT NULL DEFAULT 'local'"),
+            ("routing_mode", "TEXT NOT NULL DEFAULT 'modal_only'"),
             ("vsr_routing_mode", "TEXT NOT NULL DEFAULT 'fixed_2_5x'"),
             ("vae_accel_mode", "TEXT NOT NULL DEFAULT 'eager'"),
             ("cloud_provider", "TEXT NOT NULL DEFAULT 'modal'"),
@@ -187,6 +361,9 @@ class StudioDatabase:
         additions = (
             ("canary_start_sec", "REAL NOT NULL DEFAULT 0.0"),
             ("qa_report_path", "TEXT"),
+            ("subtitle_srt_path", "TEXT"),
+            ("subtitle_vtt_path", "TEXT"),
+            ("subtitle_metadata_json", "TEXT"),
             ("telemetry_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("input_relpath", "TEXT"),
         )
@@ -667,6 +844,119 @@ class StudioDatabase:
             return cur.rowcount > 0
 
     # ------------------------------------------------------------------
+    # Saved Mastering Configurations (RecipePanel full state persistence)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_mastering_config(row: sqlite3.Row) -> dict[str, Any]:
+        cfg: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            loaded = json.loads(str(row["config_json"] or "{}"))
+            if isinstance(loaded, dict):
+                cfg = loaded
+        return {
+            "config_id": str(row["config_id"]),
+            "name": str(row["name"]),
+            "config": cfg,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_mastering_configs(self) -> list[dict[str, Any]]:
+        """Return all saved Mastering configurations ordered by most recently updated."""
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT config_id, name, config_json, created_at, updated_at
+                FROM mastering_configs
+                ORDER BY updated_at DESC, name ASC
+                """
+            ).fetchall()
+        return [self._row_to_mastering_config(r) for r in rows]
+
+    def get_mastering_config(self, name_or_id: str) -> dict[str, Any] | None:
+        """Find a saved Mastering configuration by ``config_id`` or case-insensitive ``name``."""
+        key = (name_or_id or "").strip()
+        if not key:
+            return None
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT config_id, name, config_json, created_at, updated_at
+                FROM mastering_configs
+                WHERE config_id = ? OR casefold(name) = casefold(?)
+                LIMIT 1
+                """,
+                (key, key),
+            ).fetchone()
+        return self._row_to_mastering_config(row) if row else None
+
+    def upsert_mastering_config(
+        self,
+        *,
+        name: str,
+        config: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert or update a named Mastering configuration under ``BEGIN IMMEDIATE``."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("El nombre de la configuracion no puede estar vacio.")
+        now = utc_now_iso()
+        config_json = json.dumps(config or {}, ensure_ascii=False)
+        with self.write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT config_id, created_at FROM mastering_configs
+                WHERE casefold(name) = casefold(?)
+                LIMIT 1
+                """,
+                (clean_name,),
+            ).fetchone()
+            if existing is not None:
+                cid = str(existing["config_id"])
+                created_at = str(existing["created_at"])
+                conn.execute(
+                    """
+                    UPDATE mastering_configs
+                    SET name = ?, config_json = ?, updated_at = ?
+                    WHERE config_id = ?
+                    """,
+                    (clean_name, config_json, now, cid),
+                )
+                created = False
+            else:
+                cid = f"mcfg_{uuid.uuid4().hex[:10]}"
+                created_at = now
+                conn.execute(
+                    """
+                    INSERT INTO mastering_configs
+                        (config_id, name, config_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cid, clean_name, config_json, created_at, now),
+                )
+                created = True
+        return (
+            {
+                "config_id": cid,
+                "name": clean_name,
+                "config": dict(config or {}),
+                "created_at": created_at,
+                "updated_at": now,
+            },
+            created,
+        )
+
+    def delete_mastering_config(self, config_id: str) -> bool:
+        """Delete a saved Mastering configuration by ``config_id``; returns True if deleted."""
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM mastering_configs WHERE config_id = ?",
+                (config_id,),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
     # Safe Studio Cleanup Operations (SQLite Only — Zero Disk Deletion)
     # ------------------------------------------------------------------
 
@@ -985,6 +1275,7 @@ class StudioDatabase:
                 """
                 UPDATE songs
                 SET output_mp4_path = NULL, output_mkv_path = NULL, qa_report_path = NULL,
+                    subtitle_srt_path = NULL, subtitle_vtt_path = NULL, subtitle_metadata_json = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,

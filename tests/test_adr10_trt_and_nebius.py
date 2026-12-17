@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.config import StudioSettings
 from apps.api.main import create_app
+from apps.api.services.modal_orchestrator import resolve_decoder_backend_telemetry
 from core.color_and_vfi.vfi_rife import (
     IFNetV425,
     PracticalRifeV425Engine,
@@ -49,6 +50,9 @@ from core.vsr_cloud.providers.r2_store import (
     R2Store,
 )
 from core.vsr_cloud.trt_vae_decoder import (
+    DEFAULT_TRT_BUILD_TIMEOUT_S,
+    DEFAULT_TRT_DECODE_TEMPORAL_SLICE,
+    MAX_TRT_WORKSPACE_BYTES,
     MIN_TRT_PSNR_DB,
     PINNED_TENSORRT_SPEC,
     PINNED_TENSORRT_VERSION,
@@ -838,3 +842,256 @@ def test_pinned_comfy_adapter_restores_only_explicit_tile_state() -> None:
     assert torch.equal(init_a, tile_a) and torch.equal(init_b, tile_b)
     assert torch.equal(decode(tile_a, a_state)[0], tile_a * 2)
     assert torch.equal(decode(tile_b, b_state)[0], tile_b * 2)
+
+
+def test_trt_fallback_degrades_to_compiled_before_eager_with_slice2_workspace_and_monitor_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TRT uses temporal_slice=2, workspace <= 8 GiB, fast abort < 15s -> compiled (not eager), and Monitor shows real backend."""
+    import time
+
+    # 1. Default policy checks: temporal_slice=2, workspace <= 8 GiB, timeout < 15s
+    assert DEFAULT_TRT_DECODE_TEMPORAL_SLICE == 2
+    assert MAX_TRT_WORKSPACE_BYTES == 8 * (1024 ** 3)
+    assert DEFAULT_TRT_BUILD_TIMEOUT_S < 15.0
+
+    with pytest.raises(ValueError, match="8 GiB"):
+        StatefulTrtVaeDecoder(
+            backend="tensorrt_fp16",
+            work_mount=tmp_path,
+            workspace_limit_bytes=MAX_TRT_WORKSPACE_BYTES + 1,
+        )
+
+    # 2. Verify ONNX export enforces temporal_slice <= 2 and builder sets workspace <= 8 GiB
+    workspace_limits_set: list[tuple[Any, int]] = []
+    exported_shapes: list[tuple[int, ...]] = []
+
+    class _MemPool:
+        WORKSPACE = "WORKSPACE"
+
+    class _CfgWithWorkspace:
+        def __init__(self) -> None:
+            self.builder_optimization_level = 3
+
+        def set_memory_pool_limit(self, pool: Any, limit: int) -> None:
+            workspace_limits_set.append((pool, int(limit)))
+
+    fake_trt, _rec = _make_fake_trt_module(PINNED_TENSORRT_VERSION)
+    fake_trt.MemoryPoolType = _MemPool
+    orig_builder_cls = fake_trt.Builder
+
+    class _WorkspaceBuilder(orig_builder_cls):  # type: ignore[misc,valid-type]
+        def create_builder_config(self) -> _CfgWithWorkspace:
+            return _CfgWithWorkspace()
+
+    fake_trt.Builder = _WorkspaceBuilder
+
+    def _recording_onnx_export(
+        _model: nn.Module,
+        args: tuple[Any, ...],
+        out_path: str,
+        **_kwargs: Any,
+    ) -> None:
+        exported_shapes.append(tuple(args[0].shape))
+        Path(out_path).write_bytes(b"ONNX_SLICE2")
+
+    def _slice_fn(
+        x_lat: torch.Tensor, cache_in: list[torch.Tensor]
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        prev = cache_in[0] if cache_in else x_lat[:, :, :1]
+        out = (0.85 * x_lat.float() + 0.15 * prev.mean(dim=2, keepdim=True).float()).to(dtype=x_lat.dtype)
+        return out, [x_lat[:, :, -1:].clone()]
+
+    def _ok_runner(*_args: Any) -> Any:
+        class _R:
+            def execute(
+                self, lat: torch.Tensor, cache: list[torch.Tensor]
+            ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+                return _slice_fn(lat, cache)
+
+        return _R()
+
+    work_ok = tmp_path / "work_ok"
+    work_ok.mkdir()
+    dec_ok = StatefulTrtVaeDecoder(
+        backend="tensorrt_fp16",
+        work_mount=work_ok,
+        gpu_sku="RTX-PRO-6000_sm120",
+        trt_module=fake_trt,
+        onnx_export_fn=_recording_onnx_export,
+        runner_factory=_ok_runner,
+    )
+
+    # Attempting ONNX export with slice=8 must be rejected immediately
+    with pytest.raises(ValueError, match="temporal_slice <= 2"):
+        dec_ok.export_decoder_onnx(
+            _slice_fn,
+            stage="INIT",
+            tile_hw=(640, 960),
+            sample_latent=torch.rand((1, 16, 8, 8, 8), dtype=torch.float16),
+            phase="decode",
+        )
+
+    # Passing an 8-latent tile to decode_tile_slices clamps to temporal_slice=2
+    tile_8lat = torch.rand((1, 16, 8, 8, 8), dtype=torch.float16)
+    out_ok = dec_ok.decode_tile_slices(tile_8lat, _slice_fn, tile_hw=(640, 960), slice_latents=8)
+    assert out_ok.shape == tile_8lat.shape
+    assert exported_shapes == [(1, 16, 2, 8, 8), (1, 16, 2, 8, 8)]
+    assert workspace_limits_set and all(lim <= MAX_TRT_WORKSPACE_BYTES for _, lim in workspace_limits_set)
+
+    # 3. Stalled TRT builder aborts fast (< timeout), releases VRAM, and degrades FIRST to compiled (NOT eager)
+    empty_cache_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _idx: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+
+    slow_trt, _ = _make_fake_trt_module(PINNED_TENSORRT_VERSION)
+    slow_base_builder = slow_trt.Builder
+
+    class _SlowBuilder(slow_base_builder):  # type: ignore[misc,valid-type]
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> bytes:
+            time.sleep(1.5)
+            return b"TOO_LATE"
+
+    slow_trt.Builder = _SlowBuilder
+    compile_calls: list[str] = []
+
+    def _track_compile(fn: Callable[..., Any], **kw: Any) -> Callable[..., Any]:
+        compile_calls.append(str(kw.get("mode")))
+        return fn
+
+    work_fb = tmp_path / "work_fb"
+    work_fb.mkdir()
+    dec_fb = StatefulTrtVaeDecoder(
+        backend="tensorrt_fp16",
+        work_mount=work_fb,
+        gpu_sku="RTX-PRO-6000_sm120",
+        build_timeout_s=0.15,
+        trt_module=slow_trt,
+        onnx_export_fn=_recording_onnx_export,
+        fallback_accelerator=VaeSiliconAccelerator(
+            mode="compiled",
+            work_mount=work_fb,
+            compile_fn=_track_compile,
+        ),
+    )
+
+    t_start = time.monotonic()
+    out_compiled_fb = dec_fb.decode_tile_slices(tile_8lat, _slice_fn, tile_hw=(640, 960), slice_latents=8)
+    elapsed_fb = time.monotonic() - t_start
+    assert out_compiled_fb.shape == tile_8lat.shape
+    assert elapsed_fb < 1.0  # aborted fast well below the 1.5s stalled builder
+    assert len(empty_cache_calls) >= 1
+    assert compile_calls == ["default"]
+    assert dec_fb.requested_backend == "tensorrt_fp16"
+    assert dec_fb.effective_backend == "compiled"  # degraded FIRST to compiled, NOT eager!
+    assert dec_fb.fallback_reason is not None and "compiled" in dec_fb.fallback_reason.lower()
+
+    # 4. If compiled ALSO fails, then and only then degrade to eager and report eager truthfully
+    def _broken_compile(_fn: Any, **_kw: Any) -> Any:
+        raise RuntimeError("Inductor compile failed after TRT abort")
+
+    dec_eager_fb = StatefulTrtVaeDecoder(
+        backend="tensorrt_fp16",
+        work_mount=work_fb,
+        gpu_sku="RTX-PRO-6000_sm120",
+        build_timeout_s=0.1,
+        trt_module=slow_trt,
+        onnx_export_fn=_recording_onnx_export,
+        fallback_accelerator=VaeSiliconAccelerator(
+            mode="compiled",
+            work_mount=work_fb,
+            compile_fn=_broken_compile,
+        ),
+    )
+    out_eager = dec_eager_fb.decode_tile_slices(tile_8lat, _slice_fn, tile_hw=(512, 752), slice_latents=8)
+    assert out_eager.shape == tile_8lat.shape
+    assert dec_eager_fb.requested_backend == "tensorrt_fp16"
+    assert dec_eager_fb.effective_backend == "eager"
+
+    # 5. Monitor / Orchestrator telemetry must report real requested -> executed backend
+    tel_degraded = resolve_decoder_backend_telemetry(
+        {
+            "vae_accel_mode": "compiled",
+            "vae_decoder_backend_requested": "tensorrt_fp16",
+            "vae_decoder_backend": "compiled",
+        }
+    )
+    assert tel_degraded["vae_decoder_backend_requested"] == "tensorrt_fp16"
+    assert tel_degraded["vae_decoder_backend"] == "compiled"
+    assert tel_degraded["vae_decoder_backend_display"] == "tensorrt_fp16 -> compiled"
+
+    # Even if an older worker reported compiled_graph with no captured graphs while accel ran compiled/eager:
+    tel_stale = resolve_decoder_backend_telemetry(
+        {
+            "vae_accel_mode": "eager",
+            "vae_decoder_backend": "compiled_graph",
+            "graphs_captured": [],
+        },
+        batch_requested_backend="tensorrt_fp16",
+    )
+    assert tel_stale["vae_decoder_backend_requested"] == "tensorrt_fp16"
+    assert tel_stale["vae_decoder_backend"] == "eager"
+    assert tel_stale["vae_decoder_backend_display"] == "tensorrt_fp16 -> eager"
+
+    # Verify /api/batches/{id} returns real decoder backend display for MonitorPanel
+    settings = StudioSettings(
+        app_data_dir=tmp_path / "studio_mon",
+        session_token="tok-monitor-dec",
+        web_dist_dir=tmp_path / "web_missing",
+    )
+    app = create_app(settings=settings, orchestrator_kwargs={"auto_watch": False})
+    db = app.state.db
+    with db.write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO media_assets (
+                id, file_path, filename, duration_s, width, height,
+                fps_num, fps_den, sar, dar, pix_fmt, codec_name,
+                audio_codec, audio_channels, total_frames, segment_count_600f,
+                ai_traffic_light, ai_notes, ffprobe_json, scanned_at
+            ) VALUES (
+                'ast_mon_1', 'C:/tmp/mon.mkv', 'mon.mkv', 60.0, 720, 480,
+                30000, 1001, '8:9', '4:3', 'yuv420p10le', 'ffv1',
+                'flac', 2, 1800, 3, 'VERDE', 'OK', '{}', '2026-12-10T00:00:00Z'
+            )
+            """
+        )
+    with TestClient(app) as client:
+        hdrs = {"X-Studio-Session": "tok-monitor-dec"}
+        created = client.post(
+            "/api/batches",
+            headers=hdrs,
+            json={
+                "name": "Canario Monitor TRT->Compiled",
+                "asset_ids": ["ast_mon_1"],
+                "vae_accel_mode": "compiled",
+                "vae_decoder_backend": "tensorrt_fp16",
+                "dispatch_cloud": False,
+            },
+        )
+        assert created.status_code == 201
+        batch_id = created.json()["id"]
+        song_id = created.json()["songs"][0]["id"]
+        with db.write_tx() as conn:
+            conn.execute(
+                "UPDATE songs SET telemetry_json = ? WHERE id = ?",
+                (
+                    json.dumps(
+                        {
+                            "vae_accel_mode": "compiled",
+                            "vae_decoder_backend_requested": "tensorrt_fp16",
+                            "vae_decoder_backend": "compiled",
+                            "trt_fallback_reason": "TRT builder timeout -> compiled",
+                        }
+                    ),
+                    song_id,
+                ),
+            )
+        detail = client.get(f"/api/batches/{batch_id}", headers=hdrs)
+        assert detail.status_code == 200
+        song_tel = detail.json()["songs"][0]["telemetry"]
+        assert song_tel["vae_decoder_backend_requested"] == "tensorrt_fp16"
+        assert song_tel["vae_decoder_backend"] == "compiled"
+        assert song_tel["vae_decoder_backend_display"] == "tensorrt_fp16 -> compiled"

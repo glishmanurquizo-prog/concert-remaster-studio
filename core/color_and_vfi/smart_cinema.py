@@ -19,8 +19,10 @@ Implements the ADR-09 contract on top of ADR-08 ``cinema_finish.py``:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
+import traceback
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields, replace
@@ -975,9 +977,8 @@ class Span2xDetailRefiner:
         self.fallback_reason: str = ""
 
         if model_override is not None:
-            self.model = model_override.to(device=self.device).eval()
-            if self.device.type == "cuda":
-                self.model = self.model.half()
+            # Keep weights in FP32 and use CUDA FP16 autocast during forward() (never blind .half()).
+            self.model = model_override.to(device=self.device, dtype=torch.float32).eval()
             self.available = True
             return
 
@@ -998,9 +999,7 @@ class Span2xDetailRefiner:
                 )
                 logger.warning(self.fallback_reason)
                 return
-            net = net.to(device=self.device).eval()
-            if self.device.type == "cuda":
-                net = net.half()
+            net = net.to(device=self.device, dtype=torch.float32).eval()
             self.model = net
             self.available = True
         except Exception as exc:
@@ -1066,8 +1065,16 @@ class Span2xDetailRefiner:
                 tw = x1 - x0
 
                 patch = x[:, :, y0:y1, x0:x1]
-                inp = patch.half() if use_fp16 else patch
-                up = self.model(inp).to(dtype=torch.float32)
+                amp_ctx = (
+                    torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+                    if use_fp16
+                    else contextlib.nullcontext()
+                )
+                with torch.no_grad(), amp_ctx:
+                    up_raw = self.model(patch)
+                up = torch.nan_to_num(
+                    up_raw.to(dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0
+                )
                 if up.shape[2] != th or up.shape[3] != tw:
                     down = F.interpolate(
                         up,
@@ -1091,7 +1098,9 @@ class Span2xDetailRefiner:
                 accum[:, :, y0:y1, x0:x1] += down * win
                 weight_sum[:, :, y0:y1, x0:x1] += win
 
-        blended = (accum / weight_sum.clamp_min(1e-6)).clamp(0.0, 1.0)
+        blended = torch.nan_to_num(
+            (accum / weight_sum.clamp_min(1e-6)), nan=0.0, posinf=1.0, neginf=0.0
+        ).clamp(0.0, 1.0)
         blended = blended.to(device=rgb_bchw.device, dtype=torch.float32)
         return blended.squeeze(0) if squeeze_b else blended
 
@@ -1249,33 +1258,71 @@ class SmartCinemaPipeline:
             "neural_3d_fallback_reason": "",
             "span_active": False,
             "span_fallback_reason": "",
+            "finishing_fallback_reason": "",
             "auto_color_lut": "off",
         }
 
         if not self.config.bypass and self.config.intelligence_level in ("neural_3d_v2", "span_ultra"):
             if self.engine_3d is None:
-                self.engine_3d = SmartCinema3DEngine(
-                    weights_dir=self.config.depth3d_weights_dir,
-                    subsample=self.config.guided_upsample_subsample,
-                )
-            self.telemetry["depth_backend"] = self.engine_3d.depth_backend
-            self.telemetry["neural_3d_active"] = bool(self.engine_3d.available)
-            if not self.engine_3d.available and self.engine_3d.fallback_reasons:
-                self.telemetry["neural_3d_fallback_reason"] = "; ".join(
-                    self.engine_3d.fallback_reasons
-                )
+                try:
+                    self.engine_3d = SmartCinema3DEngine(
+                        weights_dir=self.config.depth3d_weights_dir,
+                        subsample=self.config.guided_upsample_subsample,
+                    )
+                except Exception as exc:
+                    self._record_finishing_fallback("SmartCinema3DEngine(init)", exc)
+                    self.engine_3d = None
+            if self.engine_3d is not None:
+                self.telemetry["depth_backend"] = self.engine_3d.depth_backend
+                self.telemetry["neural_3d_active"] = bool(self.engine_3d.available)
+                if not self.engine_3d.available and self.engine_3d.fallback_reasons:
+                    self.telemetry["neural_3d_fallback_reason"] = "; ".join(
+                        self.engine_3d.fallback_reasons
+                    )
 
         if not self.config.bypass and self.config.intelligence_level == "span_ultra" and self.span_refiner is None:
-            refiner = Span2xDetailRefiner.get_cached(
-                self.config.span_weights_path,
-                tile_size=self.config.span_tile_size,
-                tile_overlap=self.config.span_tile_overlap,
-            )
-            self.span_refiner = refiner
+            try:
+                refiner = Span2xDetailRefiner.get_cached(
+                    self.config.span_weights_path,
+                    tile_size=self.config.span_tile_size,
+                    tile_overlap=self.config.span_tile_overlap,
+                )
+                self.span_refiner = refiner
+            except Exception as exc:
+                self._record_finishing_fallback("Span2xDetailRefiner(init)", exc)
+                self.span_refiner = None
 
         if self.span_refiner is not None:
             self.telemetry["span_active"] = bool(self.span_refiner.available)
             self.telemetry["span_fallback_reason"] = self.span_refiner.fallback_reason
+
+    def _append_fallback_reason(self, msg: str) -> None:
+        clean = msg.strip()
+        if not clean:
+            return
+        existing = str(self.telemetry.get("finishing_fallback_reason") or "").strip()
+        if clean in existing:
+            return
+        self.telemetry["finishing_fallback_reason"] = f"{existing}\n---\n{clean}" if existing else clean
+
+    def _record_finishing_fallback(self, component: str, exc: Exception) -> None:
+        """Post-SeedVR2 Anti-Loss Shield: capture traceback, free CUDA cache, degrade to Analytic Level 1."""
+        tb = traceback.format_exc()
+        detail = f"[{component}] {type(exc).__name__}: {exc}\n{tb}".strip()
+        self._append_fallback_reason(detail)
+        logger.warning(
+            "[ADR-09 SHIELD] %s fallo en acabado post-SeedVR2; degradando a Nivel 1 Analitico: %s",
+            component,
+            exc,
+        )
+        print(
+            f"[ADR-09 SHIELD] {component} fallo en acabado post-SeedVR2; degradando a Nivel 1 Analitico: "
+            f"{type(exc).__name__}: {exc}\n{tb}",
+            flush=True,
+        )
+        if torch.cuda.is_available():
+            with contextlib.suppress(Exception):
+                torch.cuda.empty_cache()
 
     @torch.no_grad()
     def iter_stream(
@@ -1307,30 +1354,49 @@ class SmartCinemaPipeline:
             refiner = self.span_refiner
 
             def _masked_span_fn(rgb_bchw: torch.Tensor) -> torch.Tensor:
-                refined = refiner.infer_tiled_2x_downscaled(rgb_bchw)
-                maps = latest_scene_3d["maps"]
-                if maps is None or (maps.subject_matte_hr is None and maps.face_mask_hr is None):
-                    return refined
-                mod = torch.ones(
-                    (rgb_bchw.shape[0], 1, rgb_bchw.shape[2], rgb_bchw.shape[3]),
-                    dtype=torch.float32,
-                    device=rgb_bchw.device,
-                )
-                if maps.subject_matte_hr is not None:
-                    sm = maps.subject_matte_hr[: rgb_bchw.shape[0]].to(
-                        device=rgb_bchw.device, dtype=torch.float32
+                if not refiner.available:
+                    return torch.nan_to_num(
+                        rgb_bchw.to(dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0
+                    ).clamp(0.0, 1.0)
+                try:
+                    refined = refiner.infer_tiled_2x_downscaled(rgb_bchw)
+                    maps = latest_scene_3d["maps"]
+                    if maps is None or (maps.subject_matte_hr is None and maps.face_mask_hr is None):
+                        return refined
+                    mod = torch.ones(
+                        (rgb_bchw.shape[0], 1, rgb_bchw.shape[2], rgb_bchw.shape[3]),
+                        dtype=torch.float32,
+                        device=rgb_bchw.device,
                     )
-                    if sm.shape[2:] != rgb_bchw.shape[2:]:
-                        sm = F.interpolate(sm, size=rgb_bchw.shape[2:], mode="bilinear", align_corners=False)
-                    mod = mod * (0.30 + 0.70 * sm[:, :1].clamp(0.0, 1.0))
-                if maps.face_mask_hr is not None and cfg.face_span_attenuation > 0.0:
-                    fm = maps.face_mask_hr[: rgb_bchw.shape[0]].to(
-                        device=rgb_bchw.device, dtype=torch.float32
-                    )
-                    if fm.shape[2:] != rgb_bchw.shape[2:]:
-                        fm = F.interpolate(fm, size=rgb_bchw.shape[2:], mode="bilinear", align_corners=False)
-                    mod = mod * (1.0 - float(cfg.face_span_attenuation) * fm[:, :1].clamp(0.0, 1.0))
-                return (rgb_bchw + mod * (refined - rgb_bchw)).clamp(0.0, 1.0)
+                    if maps.subject_matte_hr is not None:
+                        sm = maps.subject_matte_hr[: rgb_bchw.shape[0]].to(
+                            device=rgb_bchw.device, dtype=torch.float32
+                        )
+                        if sm.shape[2:] != rgb_bchw.shape[2:]:
+                            sm = F.interpolate(sm, size=rgb_bchw.shape[2:], mode="bilinear", align_corners=False)
+                        mod = mod * (0.30 + 0.70 * sm[:, :1].clamp(0.0, 1.0))
+                    if maps.face_mask_hr is not None and cfg.face_span_attenuation > 0.0:
+                        fm = maps.face_mask_hr[: rgb_bchw.shape[0]].to(
+                            device=rgb_bchw.device, dtype=torch.float32
+                        )
+                        if fm.shape[2:] != rgb_bchw.shape[2:]:
+                            fm = F.interpolate(fm, size=rgb_bchw.shape[2:], mode="bilinear", align_corners=False)
+                        mod = mod * (1.0 - float(cfg.face_span_attenuation) * fm[:, :1].clamp(0.0, 1.0))
+                    return torch.nan_to_num(
+                        (rgb_bchw.to(dtype=torch.float32) + mod * (refined - rgb_bchw.to(dtype=torch.float32))),
+                        nan=0.0,
+                        posinf=1.0,
+                        neginf=0.0,
+                    ).clamp(0.0, 1.0)
+                except Exception as exc:
+                    refiner.available = False
+                    refiner.fallback_reason = f"SPAN 2x runtime fallback: {type(exc).__name__}: {exc}"
+                    self.telemetry["span_active"] = False
+                    self.telemetry["span_fallback_reason"] = refiner.fallback_reason
+                    self._record_finishing_fallback("SPAN 2x", exc)
+                    return torch.nan_to_num(
+                        rgb_bchw.to(dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0
+                    ).clamp(0.0, 1.0)
 
             neural_fn: Any = _masked_span_fn
         else:
@@ -1357,24 +1423,49 @@ class SmartCinemaPipeline:
             device: torch.device | None = None
 
             def render(laid_out: torch.Tensor, **params: torch.Tensor) -> torch.Tensor:
+                if cfg.bypass:
+                    return laid_out
                 bchw = laid_out.permute(0, 3, 1, 2) if channels_last else laid_out
-                maps = (
-                    self.engine_3d.infer_scene_maps(bchw)
-                    if (
-                        not cfg.bypass
-                        and cfg.intelligence_level in ("neural_3d_v2", "span_ultra")
-                        and self.engine_3d is not None
-                    )
-                    else None
-                )
+                maps: Scene3DMaps | None = None
+                if (
+                    not cfg.bypass
+                    and cfg.intelligence_level in ("neural_3d_v2", "span_ultra")
+                    and self.engine_3d is not None
+                ):
+                    try:
+                        maps = self.engine_3d.infer_scene_maps(bchw)
+                        if self.engine_3d.runtime_fallback_reasons:
+                            for reason in self.engine_3d.runtime_fallback_reasons:
+                                self._append_fallback_reason(reason)
+                            self.telemetry["depth_backend"] = maps.depth_backend
+                            self.telemetry["neural_3d_active"] = bool(maps.neural_3d_active)
+                            self.telemetry["neural_3d_fallback_reason"] = "; ".join(
+                                self.engine_3d.fallback_reasons
+                            )
+                    except Exception as exc:
+                        self._record_finishing_fallback("SmartCinema3DEngine", exc)
+                        self.engine_3d = None
+                        self.telemetry["depth_backend"] = "analytic_v1"
+                        self.telemetry["neural_3d_active"] = False
+                        self.telemetry["neural_3d_fallback_reason"] = str(
+                            self.telemetry.get("finishing_fallback_reason") or exc
+                        )
+                        maps = None
                 latest_scene_3d["maps"] = maps
-                smart_out = apply_level1_scene_intelligence(
-                    bchw,
-                    cfg,
-                    scene_3d=maps,
-                    auto_color=self.auto_color,
-                    **params,
-                )
+                try:
+                    smart_out = apply_level1_scene_intelligence(
+                        bchw,
+                        cfg,
+                        scene_3d=maps,
+                        auto_color=self.auto_color,
+                        **params,
+                    )
+                except Exception as exc:
+                    self._record_finishing_fallback("Level1SceneIntelligence", exc)
+                    smart_out = bchw.to(dtype=torch.float32)
+                smart_out = torch.nan_to_num(
+                    smart_out.to(dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0
+                ).clamp(0.0, 1.0)
                 if maps is not None and maps.auto_color_lut_name:
                     self.telemetry["auto_color_lut"] = maps.auto_color_lut_name
                 return smart_out.permute(0, 2, 3, 1).contiguous() if channels_last else smart_out
@@ -1477,7 +1568,24 @@ def preview_smart_single_frame(
         and cfg.intelligence_level in ("neural_3d_v2", "span_ultra")
         and engine_3d is not None
     ):
-        maps = engine_3d.infer_scene_maps(bchw)
+        try:
+            maps = engine_3d.infer_scene_maps(bchw)
+            if engine_3d.runtime_fallback_reasons and telemetry_out is not None:
+                telemetry_out["finishing_fallback_reason"] = "\n---\n".join(
+                    engine_3d.runtime_fallback_reasons
+                )
+        except Exception as exc:
+            tb = traceback.format_exc()
+            print(
+                f"[ADR-09 SHIELD] Preview 3D fallo; degradando a Nivel 1 Analitico: {type(exc).__name__}: {exc}\n{tb}",
+                flush=True,
+            )
+            if torch.cuda.is_available():
+                with contextlib.suppress(Exception):
+                    torch.cuda.empty_cache()
+            if telemetry_out is not None:
+                telemetry_out["finishing_fallback_reason"] = f"[Preview3D] {type(exc).__name__}: {exc}\n{tb}".strip()
+            maps = None
 
     if maps is not None and telemetry_out is not None:
         telemetry_out["depth_backend"] = maps.depth_backend

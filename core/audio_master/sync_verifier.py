@@ -24,6 +24,7 @@ from core.audio_master.analyzer import (
     probe_audio_stream,
     read_wav_float32,
 )
+from core.process_utils import hidden_subprocess_kwargs
 
 MAX_ALLOWED_OFFSET_MS = 5.0
 MAX_ALLOWED_DRIFT_MS = 1.0
@@ -128,7 +129,15 @@ def _probe_av_durations(media_path: Path) -> tuple[float | None, float | None]:
         "-show_format",
         str(media_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
     if proc.returncode != 0:
         return None, None
     data = json.loads(proc.stdout or "{}")
@@ -158,7 +167,15 @@ def _load_or_extract_audio(path: Path, tmp_dir: Path, tag: str) -> tuple[np.ndar
     probe = probe_audio_stream(path)
     wav_out = tmp_dir / f"{tag}_48k.wav"
     cmd = build_safe_audio_extract_cmd(path, wav_out, av_start_offset_s=probe.av_start_offset_s)
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
     if proc.returncode != 0 or not wav_out.is_file():
         raise RuntimeError(f"No se pudo extraer audio de {path} para verificacion GCC-PHAT: {proc.stderr.strip()}")
     audio, rate = read_wav_float32(wav_out)

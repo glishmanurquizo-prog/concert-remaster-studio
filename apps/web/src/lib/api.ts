@@ -1,3 +1,12 @@
+import type {
+  CloudProviderState,
+  CloudProviderUpdatePayload,
+  MultiCloudProviderId,
+  SongSubtitlesResponse,
+  SubtitleGenerateRequest,
+  VaultStatusResponse,
+} from "../types/studio";
+
 const SESSION_STORAGE_KEY = "crs_studio_session_token";
 
 let cachedToken = "";
@@ -92,4 +101,51 @@ export function buildWebSocketUrl(lastSeq: number): string {
   const token = initSessionToken();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/ws/studio?last_seq=${lastSeq}&token=${encodeURIComponent(token)}`;
+}
+
+export async function fetchCloudProviders(): Promise<CloudProviderState[]> {
+  return apiRequest<CloudProviderState[]>("/api/cloud/providers");
+}
+
+export async function updateCloudProvider(
+  providerId: MultiCloudProviderId,
+  payload: CloudProviderUpdatePayload
+): Promise<CloudProviderState> {
+  return apiRequest<CloudProviderState>(
+    `/api/cloud/providers/${encodeURIComponent(providerId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function updateVaultCredentials(
+  payload: Record<string, string | null | undefined>
+): Promise<VaultStatusResponse> {
+  return apiRequest<VaultStatusResponse>("/api/vault/credentials", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchSongSubtitles(
+  songId: string
+): Promise<SongSubtitlesResponse> {
+  return apiRequest<SongSubtitlesResponse>(
+    `/api/songs/${encodeURIComponent(songId)}/subtitles`
+  );
+}
+
+export async function generateSongSubtitles(
+  songId: string,
+  payload: SubtitleGenerateRequest
+): Promise<SongSubtitlesResponse> {
+  return apiRequest<SongSubtitlesResponse>(
+    `/api/songs/${encodeURIComponent(songId)}/subtitles`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
 }

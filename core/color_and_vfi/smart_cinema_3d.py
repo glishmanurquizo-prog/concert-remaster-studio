@@ -20,10 +20,13 @@ Implements the commercial-license-clean (Apache-2.0 / MIT) neural 3D stack:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
 import threading
+import traceback
+import warnings
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -44,6 +47,43 @@ from core.color_and_vfi.cinema_finish import (
 from core.color_and_vfi.oklab_p010 import oklab_to_rgb, rgb_to_oklab
 
 logger = logging.getLogger(__name__)
+
+
+class _DropXFormersWarningFilter(logging.Filter):
+    """Filter cosmetic ``dinov2: xFormers not available`` log warnings on Blackwell sm_120."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage().lower()
+        except Exception:
+            return True
+        return "xformers" not in msg
+
+
+def _silence_dinov2_xformers_warnings() -> None:
+    """Suppress cosmetic xFormers availability warnings from DINOv2 / Video-Depth-Anything."""
+    warnings.filterwarnings("ignore", message=r".*xFormers.*", category=UserWarning)
+    filt = _DropXFormersWarningFilter()
+    for log_name in ("dinov2", "video_depth_anything"):
+        lg = logging.getLogger(log_name)
+        if not any(isinstance(f, _DropXFormersWarningFilter) for f in lg.filters):
+            lg.addFilter(filt)
+
+
+def _configure_opencv_cpu_dnn_safely(cv2_mod: Any) -> tuple[int, int]:
+    """Return safe CPU DNN backend/target IDs without triggering OpenCV CUDA target warnings."""
+    with contextlib.suppress(Exception):
+        utils = getattr(cv2_mod, "utils", None)
+        cv_log = getattr(utils, "logging", None)
+        if cv_log is not None and hasattr(cv_log, "setLogLevel") and hasattr(cv_log, "LOG_LEVEL_ERROR"):
+            cv_log.setLogLevel(cv_log.LOG_LEVEL_ERROR)
+    dnn = getattr(cv2_mod, "dnn", None)
+    backend_id = int(getattr(dnn, "DNN_BACKEND_OPENCV", 0)) if dnn is not None else 0
+    target_id = int(getattr(dnn, "DNN_TARGET_CPU", 0)) if dnn is not None else 0
+    return backend_id, target_id
+
+
+_silence_dinov2_xformers_warnings()
 
 MAX_3D_STREAM_BATCH_SIZE: int = 8
 MAX_3D_EXTRA_VRAM_GIB: float = 2.0
@@ -355,7 +395,9 @@ class VideoDepthAnythingSmallEngine:
         self.fallback_reason: str = ""
 
         if model_override is not None:
-            self.model = model_override.to(device=self.device, dtype=self.dtype).eval()
+            # Keep weights in FP32 and use CUDA FP16 autocast in forward() — NEVER blind .half()
+            # (dpt_temporal.py casts activations to .float() before output_conv2).
+            self.model = model_override.to(device=self.device, dtype=torch.float32).eval()
             self.available = True
             self.backend = "video_depth_anything_small_fp16" if self.dtype == torch.float16 else "video_depth_anything_small_fp32"
             return
@@ -385,7 +427,7 @@ class VideoDepthAnythingSmallEngine:
 
             if suffix in {".pt", ".ts"}:
                 loaded = torch.jit.load(str(ckpt_path), map_location=self.device)
-                self.model = loaded.to(dtype=self.dtype).eval()
+                self.model = loaded.to(device=self.device, dtype=torch.float32).eval()
                 self.available = True
                 self.backend = (
                     "video_depth_anything_small_fp16"
@@ -395,6 +437,7 @@ class VideoDepthAnythingSmallEngine:
                 return
 
             # PyTorch .pth / .safetensors checkpoint: attempt official VideoDepthAnything if installed
+            _silence_dinov2_xformers_warnings()
             from video_depth_anything.video_depth import VideoDepthAnything  # type: ignore[import-untyped]
 
             model = VideoDepthAnything(encoder="vits", features=64, out_channels=[48, 96, 192, 384])
@@ -405,7 +448,8 @@ class VideoDepthAnythingSmallEngine:
             else:
                 state = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
             model.load_state_dict(state, strict=True)
-            self.model = model.to(device=self.device, dtype=self.dtype).eval()
+            # Keep weights strictly in FP32; GPU execution uses torch.amp.autocast("cuda", float16).
+            self.model = model.to(device=self.device, dtype=torch.float32).eval()
             self._native_temporal_model = True
             self.available = True
             self.backend = (
@@ -458,13 +502,20 @@ class VideoDepthAnythingSmallEngine:
             mode="bilinear",
             align_corners=False,
         )
-        if self._native_temporal_model:
-            mean = x_in.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
-            std = x_in.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1)
-            x_in = ((x_in - mean) / std).to(dtype=self.dtype)
-            out = self.model(x_in.unsqueeze(0)).squeeze(0)
-        else:
-            out = self.model(x_in.to(dtype=eff_dtype))
+        use_cuda_fp16 = self.device.type == "cuda" and eff_dtype == torch.float16
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+            if use_cuda_fp16
+            else contextlib.nullcontext()
+        )
+        with torch.no_grad(), amp_ctx:
+            if self._native_temporal_model:
+                mean = x_in.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
+                std = x_in.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1)
+                x_norm = (x_in - mean) / std
+                out = self.model(x_norm.unsqueeze(0)).squeeze(0)
+            else:
+                out = self.model(x_in)
         if isinstance(out, (tuple, list)):
             out = out[0]
         out_f = out.to(device=rgb_bchw.device, dtype=torch.float32)
@@ -513,7 +564,8 @@ class BiRefNetLiteMattingEngine:
         self.fallback_reason: str = ""
 
         if model_override is not None:
-            self.model = model_override.to(device=self.device, dtype=self.dtype).eval()
+            # Keep weights strictly FP32 and run CUDA forward under autocast(float16).
+            self.model = model_override.to(device=self.device, dtype=torch.float32).eval()
             self.available = True
             self.backend = "birefnet_lite_matting"
             return
@@ -542,7 +594,7 @@ class BiRefNetLiteMattingEngine:
                 return
             if suffix in {".pt", ".ts"}:
                 loaded = torch.jit.load(str(ckpt_path), map_location=self.device)
-                self.model = loaded.to(dtype=self.dtype).eval()
+                self.model = loaded.to(device=self.device, dtype=torch.float32).eval()
                 self.available = True
                 self.backend = "birefnet_lite_matting"
                 return
@@ -551,7 +603,7 @@ class BiRefNetLiteMattingEngine:
 
             model = BiRefNet(bb_pretrained=False)
             model.load_state_dict(load_file(str(ckpt_path), device="cpu"), strict=True)
-            self.model = model.to(device=self.device, dtype=self.dtype).eval()
+            self.model = model.to(device=self.device, dtype=torch.float32).eval()
             self._native_model = True
             self.available = True
             self.backend = "birefnet_lite_matting"
@@ -590,10 +642,16 @@ class BiRefNetLiteMattingEngine:
             mean = x_in.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1)
             std = x_in.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1)
             x_in = (x_in - mean) / std
-        out = self.model(x_in.to(dtype=self.dtype))
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+            if self.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with torch.no_grad(), amp_ctx:
+            out = self.model(x_in)
         if isinstance(out, (tuple, list)):
             out = out[-1]
-        out_f = out.to(device=rgb_bchw.device, dtype=torch.float32)
+        out_f = torch.nan_to_num(out.to(device=rgb_bchw.device, dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0)
         if out_f.ndim == 3:
             out_f = out_f.unsqueeze(1)
         if float(out_f.min().item()) < 0.0 or float(out_f.max().item()) > 1.0:
@@ -756,7 +814,11 @@ class FaceParsingEngine:
             Path(bisenet_path) if bisenet_path else (DEFAULT_DEPTH3D_WEIGHTS_DIR / BISENET_MIT_FILENAME)
         )
         self._detector_override = face_detector_override
-        self._parser_override = parser_override.to(device=self.device).eval() if parser_override is not None else None
+        self._parser_override = (
+            parser_override.to(device=self.device, dtype=torch.float32).eval()
+            if parser_override is not None
+            else None
+        )
         self._bisenet_onnx: Any | None = None
         self._cv2_yunet: Any | None = None
         self.available: bool = False
@@ -778,8 +840,16 @@ class FaceParsingEngine:
                 import cv2  # type: ignore[import-untyped]
 
                 if hasattr(cv2, "FaceDetectorYN_create"):
+                    backend_id, target_id = _configure_opencv_cpu_dnn_safely(cv2)
                     self._cv2_yunet = cv2.FaceDetectorYN_create(
-                        str(self.yunet_path), "", (320, 320), 0.72, 0.3, 12
+                        str(self.yunet_path),
+                        "",
+                        (320, 320),
+                        0.72,
+                        0.3,
+                        12,
+                        backend_id,
+                        target_id,
                     )
             except Exception:
                 self._cv2_yunet = None
@@ -849,10 +919,18 @@ class FaceParsingEngine:
         """Run BiSeNet MIT parser on a single face crop ``(1, 3, ch, cw)`` -> ``(1, 1, ch, cw)``."""
         _, _, ch, cw = crop_1chw.shape
         if self._parser_override is not None:
-            out = self._parser_override(crop_1chw.to(device=self.device, dtype=torch.float32))
+            amp_ctx = (
+                torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+                if self.device.type == "cuda"
+                else contextlib.nullcontext()
+            )
+            with torch.no_grad(), amp_ctx:
+                out = self._parser_override(crop_1chw.to(device=self.device, dtype=torch.float32))
             if isinstance(out, (tuple, list)):
                 out = out[0]
-            out = out.to(device=crop_1chw.device, dtype=torch.float32)
+            out = torch.nan_to_num(
+                out.to(device=crop_1chw.device, dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0
+            )
             if out.ndim == 3:
                 out = out.unsqueeze(1)
             if out.shape[1] > 1:
@@ -861,7 +939,12 @@ class FaceParsingEngine:
                 face_prob = probs[:, 1 : min(14, out.shape[1])].sum(dim=1, keepdim=True)
             else:
                 face_prob = torch.sigmoid(out) if (out.min() < 0.0 or out.max() > 1.0) else out
-            return F.interpolate(face_prob, size=(ch, cw), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+            return torch.nan_to_num(
+                F.interpolate(face_prob, size=(ch, cw), mode="bilinear", align_corners=False),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ).clamp(0.0, 1.0)
 
         if self._bisenet_onnx is not None:
             raw = _run_onnx_spatial_model(self._bisenet_onnx, crop_1chw, input_hw=(512, 512))
@@ -1268,6 +1351,23 @@ class SmartCinema3DEngine:
         )
         self.gate = TemporalGeometricGate(subsample=self.subsample)
         self.auto_color = auto_color or StabilizedConcertAutoColor()
+        self.runtime_fallback_reasons: list[str] = []
+
+    def _record_submodule_fallback(self, label: str, exc: Exception, engine_obj: Any | None = None) -> None:
+        tb = traceback.format_exc()
+        msg = f"{label}: {type(exc).__name__}: {exc}\n{tb}".strip()
+        if engine_obj is not None:
+            engine_obj.available = False
+            engine_obj.fallback_reason = msg
+        self.runtime_fallback_reasons.append(msg)
+        logger.warning("[ADR-09-3D FALLBACK] %s fallo en tiempo de ejecucion; degradando a Nivel 1 Analitico: %s", label, exc)
+        print(
+            f"[ADR-09-3D FALLBACK] {label} fallo en ejecucion; degradando a Nivel 1 Analitico: {type(exc).__name__}: {exc}\n{tb}",
+            flush=True,
+        )
+        if torch.cuda.is_available():
+            with contextlib.suppress(Exception):
+                torch.cuda.empty_cache()
 
     @property
     def available(self) -> bool:
@@ -1290,9 +1390,9 @@ class SmartCinema3DEngine:
 
     @property
     def fallback_reasons(self) -> list[str]:
-        reasons: list[str] = []
+        reasons: list[str] = list(self.runtime_fallback_reasons)
         for eng in (self.depth_engine, self.matte_engine, self.face_engine):
-            if not eng.available and eng.fallback_reason:
+            if not eng.available and eng.fallback_reason and eng.fallback_reason not in reasons:
                 reasons.append(eng.fallback_reason)
         return reasons
 
@@ -1319,19 +1419,48 @@ class SmartCinema3DEngine:
                 fallback_reasons=self.fallback_reasons,
             )
 
-        depth_lr = self.depth_engine.infer_depth(x) if self.depth_engine.available else None
-        matte_lr = self.matte_engine.infer_matte(x) if self.matte_engine.available else None
-        depth_hr, subject_hr = self.gate.fuse_and_upsample(
-            x, depth_lr=depth_lr, matte_lr=matte_lr
-        )
-        face_hr = self.face_engine.infer_face_mask(x) if self.face_engine.available else None
+        depth_lr: torch.Tensor | None = None
+        if self.depth_engine.available:
+            try:
+                depth_lr = self.depth_engine.infer_depth(x)
+            except Exception as exc:
+                self._record_submodule_fallback("Video-Depth-Anything-Small", exc, self.depth_engine)
+                depth_lr = None
 
+        matte_lr: torch.Tensor | None = None
+        if self.matte_engine.available:
+            try:
+                matte_lr = self.matte_engine.infer_matte(x)
+            except Exception as exc:
+                self._record_submodule_fallback("BiRefNet_lite-matting", exc, self.matte_engine)
+                matte_lr = None
+
+        depth_hr: torch.Tensor | None = None
+        subject_hr: torch.Tensor | None = None
+        if depth_lr is not None or matte_lr is not None:
+            try:
+                depth_hr, subject_hr = self.gate.fuse_and_upsample(
+                    x, depth_lr=depth_lr, matte_lr=matte_lr
+                )
+            except Exception as exc:
+                self._record_submodule_fallback("TemporalGeometricGate", exc)
+                depth_hr, subject_hr = None, None
+
+        face_hr: torch.Tensor | None = None
+        if self.face_engine.available:
+            try:
+                face_hr = self.face_engine.infer_face_mask(x)
+            except Exception as exc:
+                self._record_submodule_fallback("FaceParsingEngine", exc, self.face_engine)
+                face_hr = None
+
+        neural_active = any(m is not None for m in (depth_hr, subject_hr, face_hr))
         return Scene3DMaps(
             depth_hr=depth_hr,
             subject_matte_hr=subject_hr,
             face_mask_hr=face_hr,
-            depth_backend=self.depth_backend,
-            neural_3d_active=True,
+            depth_backend=self.depth_backend if neural_active else "analytic_v1",
+            neural_3d_active=neural_active,
             fallback_reasons=self.fallback_reasons,
         )
 

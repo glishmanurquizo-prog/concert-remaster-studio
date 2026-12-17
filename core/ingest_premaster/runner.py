@@ -36,6 +36,7 @@ from core.ingest_premaster.cadence_probe import (
     probe_cadence,
     write_premaster_plan_json,
 )
+from core.process_utils import hidden_subprocess_kwargs
 
 PremasterCodec = Literal["x264_10bit", "ffv1_10bit"]
 PREMASTER_VPY_PATH = Path(__file__).resolve().parent / "premaster.vpy"
@@ -237,7 +238,7 @@ def _kill_process_tree(proc: subprocess.Popen[Any] | None) -> None:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                capture_output=True, timeout=5, check=False,
+                capture_output=True, timeout=5, check=False, **hidden_subprocess_kwargs(),
             )
     if proc.poll() is None:
         with contextlib.suppress(ProcessLookupError):
@@ -257,7 +258,14 @@ def verify_premaster(
     if ffprobe_exec is None:
         def _run_probe(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s, check=False
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+                **hidden_subprocess_kwargs(),
             )
             return proc.returncode, proc.stdout, proc.stderr
 
@@ -390,11 +398,19 @@ def _run_premaster_pipe(
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, _on_signal)
         with tempfile.TemporaryFile() as vs_log, tempfile.TemporaryFile() as ff_log, contextlib.ExitStack() as stack:
-            vspipe = subprocess.Popen(vspipe_cmd, stdout=subprocess.PIPE, stderr=vs_log)
+            vspipe = subprocess.Popen(
+                vspipe_cmd, stdout=subprocess.PIPE, stderr=vs_log, **hidden_subprocess_kwargs()
+            )
             assert vspipe.stdout is not None
             stack.callback(_kill_process_tree, vspipe)
             try:
-                ffmpeg = subprocess.Popen(ffmpeg_cmd, stdin=vspipe.stdout, stdout=subprocess.DEVNULL, stderr=ff_log)
+                ffmpeg = subprocess.Popen(
+                    ffmpeg_cmd,
+                    stdin=vspipe.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=ff_log,
+                    **hidden_subprocess_kwargs(),
+                )
                 stack.callback(_kill_process_tree, ffmpeg)
             finally:
                 vspipe.stdout.close()

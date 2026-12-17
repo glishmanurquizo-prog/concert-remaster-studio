@@ -23,9 +23,30 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
+_provider_secrets: tuple[str, ...] = ()
+
+
+def register_provider_secrets(credentials: dict[str, str]) -> None:
+    """Cover opaque bearer values even if a library logs them without a field name."""
+    global _provider_secrets
+    _provider_secrets = tuple(sorted({
+        value for k in (
+            "CEREBRIUM_API_KEY", "CEREBRIUM_SERVICE_ACCOUNT_TOKEN", "DAYTONA_API_KEY",
+            "DEEPGRAM_API_KEY", "LIGHTNING_API_KEY", "LIGHTNING_USER_ID",
+            "UPCLOUD_S3_ACCESS_KEY_ID", "UPCLOUD_S3_SECRET_ACCESS_KEY",
+            "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
+        )
+        for value in (credentials.get(k), os.getenv(k)) if value
+    }, key=len, reverse=True))
+
+
 _SECRET_PATTERN = re.compile(
-    r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_)[A-Za-z0-9._\-]{4,}"
-    r"|(?i:token|secret|password|api_key|secret_access_key|access_key_id)\s*[=:]\s*[^\s,;\"']+"
+    r"(?:ak-|as-|hf_|rpa_|ya29\.|nb-|nebius_|r2_|lit_sa_|dtn_|csk_|csa_|csat_|cst_)[A-Za-z0-9._\-]{4,}"
+    r"|(?i:bearer|token)\s+\S+"
+    r"|(?i:daytona_api_key|deepgram_api_key|cerebrium_service_account_token|cerebrium_api_key|token(?:_id|_secret)?|secret|password|api_key|secret_access_key|access_key_id|lightning_user_id|x-amz-(?:signature|credential|security-token))"
+    r"""["']?\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s,;&"']+)"""
 )
 
 
@@ -33,6 +54,8 @@ def redact_secrets(text: str) -> str:
     """Redact Modal, HuggingFace, RunPod, and Google OAuth tokens from logs/telemetry."""
     if not text:
         return text
+    for value in _provider_secrets:
+        text = text.replace(value, "[REDACTED]")
     return _SECRET_PATTERN.sub("[REDACTED]", text)
 
 
@@ -47,6 +70,14 @@ def redact_modal_cli_output(text: str, extra_env: dict[str, str] | None = None) 
             "NEBIUS_API_KEY",
             "R2_ACCESS_KEY_ID",
             "R2_SECRET_ACCESS_KEY",
+            "LIGHTNING_USER_ID",
+            "LIGHTNING_API_KEY",
+            "UPCLOUD_S3_ACCESS_KEY_ID",
+            "UPCLOUD_S3_SECRET_ACCESS_KEY",
+            "CEREBRIUM_API_KEY",
+            "CEREBRIUM_SERVICE_ACCOUNT_TOKEN",
+            "DAYTONA_API_KEY",
+            "DEEPGRAM_API_KEY",
         )
     }
     for secret in sorted(filter(None, credentials), key=len, reverse=True):
@@ -103,6 +134,7 @@ def _default_cmd_runner(
         timeout=timeout_s,
         check=False,
         env=env,
+        **hidden_subprocess_kwargs(),
     )
     return completed.returncode, completed.stdout, completed.stderr
 
@@ -386,6 +418,7 @@ def universal_kill_switch(
     stop_app_cb: Callable[[str], None] | None = None,
     secondary_stop_cbs: Sequence[tuple[str, Callable[[], None]]] = (),
     cmd_runner: CmdRunner | None = None,
+    providers: Sequence[Any] = (),
     nebius_backend: Any | None = None,
     nebius_project_id: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -418,6 +451,34 @@ def universal_kill_switch(
         cmd_timeout_s=cmd_timeout_s,
     )
     modal_report = executor.execute(active_call_ids=active_call_ids)
+    if providers:
+        from .provider_router import ShutdownError
+        from .provider_router import universal_kill_switch as shutdown_workers
+
+        try:
+            workers = shutdown_workers(providers, max_poll_attempts, poll_interval_s)
+        except ShutdownError as exc:
+            workers = exc.report
+        for key, ids in workers.remaining.items():
+            detail = workers.termination_errors.get(key) or (
+                "No se pudo verificar el apagado" if ids is None else f"Instancias o ejecuciones activas: {len(ids)}"
+            )
+            modal_report.stages.append(StageResult(
+                stage=len(modal_report.stages)+1, name=key,
+                status="ok" if ids == [] and key not in workers.termination_errors else "error",
+                detail=detail,
+            ))
+        modal_report.verified_zero = modal_report.verified_zero and workers.verified_zero
+        if not workers.verified_zero:
+            modal_report.telemetry_message = "Apagado sin verificar. " + " ".join(
+                f"{s.name}: {s.detail}" for s in modal_report.stages if s.status == "error"
+            )
+        modal_report.elapsed_s = round(time.monotonic() - t0, 3)
+        if modal_report.verified_zero:
+            modal_report.telemetry_message = (
+                f"Apagado verificado en {modal_report.elapsed_s:.2f}s. "
+                f"Modal y {', '.join(workers.remaining)} sin instancias activas."
+            )
     if nebius_backend is None:
         return modal_report
 
@@ -453,7 +514,7 @@ def universal_kill_switch(
         )
     stages.append(
         StageResult(
-            stage=5,
+            stage=len(stages) + 1,
             name="nebius_strict_delete",
             status=neb_status,
             detail=neb_detail,
@@ -471,6 +532,8 @@ def universal_kill_switch(
         f"nebius_live_instances={nebius_report.nebius_live_instances}; revisar consolas Cloud."
     )
 
+    if providers and not modal_report.verified_zero:
+        telemetry += " " + modal_report.telemetry_message
     return KillSwitchReport(
         verified_zero=combined_zero,
         live_containers=modal_report.live_containers,

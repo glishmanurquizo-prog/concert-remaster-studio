@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+
+from core.process_utils import hidden_subprocess_kwargs
 
 if TYPE_CHECKING:
     import torch
@@ -54,14 +56,17 @@ CANVAS_2_0X_HW: tuple[int, int] = (960, 1440)
 TILE_2_0X_HW: tuple[int, int] = (512, 752)
 TILE_2_0X_OVERLAP_HW: tuple[int, int] = (64, 64)
 
-# Real camera cut & complexity thresholds (calibrated on concert footage)
+# Real camera cut & complexity thresholds (calibrated on live concert DVD footage)
 DEFAULT_CUT_MAD_THRESHOLD: float = 0.08
 DEFAULT_CUT_HIST_THRESHOLD: float = 0.35
-DEFAULT_DARK_LUMA_CUTOFF: float = 0.15
-DEFAULT_DARK_SMOKE_FRACTION: float = 0.55
-DEFAULT_HF_HIGH_THRESHOLD: float = 0.042
-DEFAULT_HF_LOW_THRESHOLD: float = 0.022
-DEFAULT_FACE_AREA_CLOSEUP: float = 0.028
+DEFAULT_DARK_LUMA_CUTOFF: float = 0.18
+DEFAULT_DARK_SMOKE_FRACTION: float = 0.45
+DEFAULT_HF_HIGH_THRESHOLD: float = 0.068
+DEFAULT_HF_LOW_THRESHOLD: float = 0.036
+DEFAULT_FACE_AREA_CLOSEUP: float = 0.040
+DEFAULT_MOTION_FAST_THRESHOLD: float = 0.032
+DEFAULT_CHUNK_PROMOTE_2_5X_FRACTION: float = 0.35
+DEFAULT_CHUNK_FACE_MIN_FRAMES: int = 12
 
 DEFAULT_YUNET_ONNX_CANDIDATES: tuple[Path, ...] = (
     Path("/cache/models/qa/face_detection_yunet_2023mar.onnx"),
@@ -75,6 +80,66 @@ def normalize_vsr_routing_mode(raw: str | None) -> VsrRoutingMode:
     if cleaned in VALID_VSR_ROUTING_MODES:
         return cleaned  # type: ignore[return-value]
     return DEFAULT_VSR_ROUTING_MODE
+
+
+def resolve_vsr_target_resolution(
+    src_width: int | None,
+    src_height: int | None,
+) -> tuple[int, int]:
+    """Resolve VSR mastering target ``(target_w, target_h)`` from source resolution.
+
+    - Standard SD NTSC DVD (``720x480`` or ``<= 720x480`` / unspecified): exact ``(1800, 1200)``
+      (identical to ``canary_129f`` -> 2.5x canvas ``1800x1200`` / tiles ``640x960``, and
+      2.0x adaptive canvas ``1440x960`` / tiles ``512x752`` -> masked upscale to ``1800x1200``).
+    - SD PAL (``<= 720x576``, height > 480): ``round_to_16(src * 2.5)`` with floor ``(1800, 1200)``.
+    - Already high-res target (``w >= 1440`` and ``h >= 960``): preserved as-is.
+    - Mid-res sources (between SD and 1440w): scaled ``2.5x`` rounded to mod-16.
+    """
+    sw = int(src_width or 0)
+    sh = int(src_height or 0)
+    if sw <= 0 or sh <= 0:
+        return (CANVAS_2_5X_HW[1], CANVAS_2_5X_HW[0])  # (1800, 1200)
+    if sw <= 720 and sh <= 480:
+        return (CANVAS_2_5X_HW[1], CANVAS_2_5X_HW[0])  # (1800, 1200)
+    if sw <= 720 and sh <= 576:
+        tw = max(CANVAS_2_5X_HW[1], int(round((sw * 2.5) / 16.0)) * 16)
+        th = max(CANVAS_2_5X_HW[0], int(round((sh * 2.5) / 16.0)) * 16)
+        return (tw, th)
+    if sw >= 1440 and sh >= 960:
+        return (sw, sh)
+    tw = max(CANVAS_2_5X_HW[1], int(round((sw * 2.5) / 16.0)) * 16)
+    th = max(CANVAS_2_5X_HW[0], int(round((sh * 2.5) / 16.0)) * 16)
+    return (tw, th)
+
+
+def enforce_vsr_target_resolution(
+    target_w: int,
+    target_h: int,
+    *,
+    src_w: int | None = None,
+    src_h: int | None = None,
+    scale_tier: ScaleTier | None = None,
+) -> tuple[int, int]:
+    """Defensive VSR resolution guard: never let SD inputs (<= 720x576) decode at SD target."""
+    tw, th = int(target_w or 0), int(target_h or 0)
+    sw, sh = int(src_w or 0), int(src_h or 0)
+    is_sd_source = (sw > 0 and sh > 0 and sw <= 720 and sh <= 576) or (
+        sw == 0 and tw > 0 and th > 0 and tw <= 720 and th <= 576
+    )
+    if is_sd_source and (tw < 1440 or th < 960):
+        tw, th = resolve_vsr_target_resolution(sw or tw, sh or th)
+    if is_sd_source:
+        if tw < 1440:
+            raise ValueError(
+                f"Guarda VSR SD violada: target_w={tw} < 1440 para origen SD ({sw}x{sh})."
+            )
+        if scale_tier is not None:
+            geom = resolve_work_geometry_for_scale(scale_tier, output_h=th, output_w=tw)
+            if int(geom["work_w"]) < 1280:
+                raise ValueError(
+                    f"Guarda VSR SD violada: work_w={geom['work_w']} < 1280 para origen SD ({sw}x{sh})."
+                )
+    return (tw, th)
 
 
 def resolve_work_geometry_for_scale(
@@ -131,6 +196,7 @@ class ShotRoutingDecision:
     face_area_ratio: float
     has_closeup_face: bool
     reason: str
+    motion_energy: float = 0.0
 
     @property
     def frame_count(self) -> int:
@@ -145,6 +211,7 @@ class ShotRoutingDecision:
             "scale_tier": self.scale_tier,
             "dark_smoke_fraction": round(self.dark_smoke_fraction, 4),
             "hf_energy": round(self.hf_energy, 5),
+            "motion_energy": round(self.motion_energy, 5),
             "face_area_ratio": round(self.face_area_ratio, 4),
             "has_closeup_face": self.has_closeup_face,
             "reason": self.reason,
@@ -288,19 +355,20 @@ def _detect_face_ratio_deterministic(frame_rgb_u8: np.ndarray) -> float:
     y_val = (0.299 * r + 0.587 * g + 0.114 * b)
     cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
     cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
-    # Standard YCbCr skin-tone cluster with warm luminance and non-saturated red spotlight guard
+    # Standard YCbCr skin-tone cluster with warm luminance and concert amber/red spotlight guard
     skin_mask = (
-        (y_val > 45.0)
+        (y_val > 55.0)
         & (y_val < 235.0)
         & (cb >= 77.0)
         & (cb <= 127.0)
         & (cr >= 133.0)
-        & (cr <= 173.0)
+        & (cr <= 168.0)
         & (r > g)
         & (r > b)
+        & ((r - b) < 125.0)
     )
     skin_frac = float(skin_mask.mean())
-    if skin_frac < 0.025:
+    if skin_frac < 0.055:
         return 0.0
     # Require internal facial feature structure (edges/eyes/nose) so flat warm wall isn't a face
     roi_luma = y_val * (1.0 / 255.0)
@@ -340,6 +408,12 @@ def analyze_proxy_frames(
         mad_threshold=cut_mad_threshold,
         hist_threshold=cut_hist_threshold,
     )
+    luma_all = _rgb_to_luma_f32(frames_rgb_u8)
+    inter_frame_mad = (
+        np.abs(luma_all[1:] - luma_all[:-1]).mean(axis=(1, 2))
+        if total_frames > 1
+        else np.zeros((0,), dtype=np.float32)
+    )
     boundaries = [0, *cuts, total_frames]
     shots: list[ShotRoutingDecision] = []
     face_backend = "deterministic_fallback"
@@ -360,7 +434,7 @@ def analyze_proxy_frames(
 
         for f_idx in sample_indices:
             frame = frames_rgb_u8[int(f_idx)]
-            luma = _rgb_to_luma_f32(frame)
+            luma = luma_all[int(f_idx)]
             dark_vals.append(float((luma < DEFAULT_DARK_LUMA_CUTOFF).mean()))
             hf_vals.append(_compute_hf_energy(luma))
 
@@ -371,71 +445,180 @@ def analyze_proxy_frames(
             else:
                 face_vals.append(_detect_face_ratio_deterministic(frame))
 
-        dark_frac = float(np.mean(dark_vals))
-        hf_energy = float(np.mean(hf_vals))
-        face_ratio = float(np.max(face_vals)) if face_vals else 0.0
-        has_face = face_ratio >= DEFAULT_FACE_AREA_CLOSEUP
-
-        if mode == "fixed_2_5x":
-            tier: ScaleTier = "2.5x"
-            reason = "modo_fijo_2_5x"
-        elif mode == "fixed_2_0x":
-            tier = "2.0x"
-            reason = "modo_fijo_2_0x"
-        else:
-            if has_face:
-                tier = "2.5x"
-                reason = "primer_plano_rostro"
-            elif dark_frac >= DEFAULT_DARK_SMOKE_FRACTION and hf_energy < DEFAULT_HF_HIGH_THRESHOLD:
-                tier = "2.0x"
-                reason = "humo_oscuro_denso"
-            elif hf_energy < DEFAULT_HF_LOW_THRESHOLD:
-                tier = "2.0x"
-                reason = "plano_abierto_baja_textura"
-            elif hf_energy >= DEFAULT_HF_HIGH_THRESHOLD:
-                tier = "2.5x"
-                reason = "alta_textura_detalle"
-            elif dark_frac >= 0.45:
-                tier = "2.0x"
-                reason = "contraluz_humo"
-            else:
-                tier = "2.5x"
-                reason = "detalle_estandar_2_5x"
-
+        motion_vals = (
+            [float(x) for x in inter_frame_mad[s_start : s_end - 1]]
+            if shot_len > 1
+            else []
+        )
         shots.append(
-            ShotRoutingDecision(
+            _classify_shot_metrics(
                 shot_index=shot_idx,
                 start_frame=s_start,
                 end_frame=s_end,
-                scale_tier=tier,
-                dark_smoke_fraction=dark_frac,
-                hf_energy=hf_energy,
-                face_area_ratio=face_ratio,
-                has_closeup_face=has_face,
-                reason=reason,
+                mode=mode,
+                dark_vals=dark_vals,
+                hf_vals=hf_vals,
+                face_vals=face_vals,
+                motion_vals=motion_vals,
             )
         )
 
-    # Adjacent chunks spanning the same shot must use the same scale. A mixed
-    # chunk promotes its entire group to 2.5x until an exact cut at a boundary.
+    return _finalize_routing_plan(
+        mode=mode,
+        total_frames=total_frames,
+        cuts=cuts,
+        shots=shots,
+        chunk_useful_ranges=chunk_useful_ranges,
+        face_backend=face_backend,
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def _compute_luma_hist32(luma_2d: np.ndarray) -> np.ndarray:
+    """Compute normalized 32-bin float32 luma histogram for a single 2D frame."""
+    bins = np.clip((luma_2d * 31.999).astype(np.int32), 0, 31)
+    hist = np.bincount(bins.ravel(), minlength=32).astype(np.float32)
+    hist /= max(1.0, float(hist.sum()))
+    return hist
+
+
+def _classify_shot_metrics(
+    *,
+    shot_index: int,
+    start_frame: int,
+    end_frame: int,
+    mode: VsrRoutingMode,
+    dark_vals: list[float],
+    hf_vals: list[float],
+    face_vals: list[float],
+    motion_vals: list[float] | None = None,
+) -> ShotRoutingDecision:
+    dark_frac = float(np.mean(dark_vals)) if dark_vals else 0.0
+    hf_energy = float(np.mean(hf_vals)) if hf_vals else 0.0
+    motion_energy = float(np.mean(motion_vals)) if motion_vals else 0.0
+    face_ratio = float(np.max(face_vals)) if face_vals else 0.0
+    has_face = face_ratio >= DEFAULT_FACE_AREA_CLOSEUP
+
+    if mode == "fixed_2_5x":
+        tier: ScaleTier = "2.5x"
+        reason = "modo_fijo_2_5x"
+    elif mode == "fixed_2_0x":
+        tier = "2.0x"
+        reason = "modo_fijo_2_0x"
+    else:
+        if has_face:
+            tier = "2.5x"
+            reason = "primer_plano_rostro"
+        elif motion_energy >= DEFAULT_MOTION_FAST_THRESHOLD:
+            tier = "2.0x"
+            reason = "movimiento_rapido_2_0x"
+        elif dark_frac >= DEFAULT_DARK_SMOKE_FRACTION and hf_energy < DEFAULT_HF_HIGH_THRESHOLD:
+            tier = "2.0x"
+            reason = "humo_oscuro_denso"
+        elif hf_energy >= DEFAULT_HF_HIGH_THRESHOLD:
+            tier = "2.5x"
+            reason = "alta_textura_detalle"
+        elif dark_frac >= 0.35 or hf_energy < DEFAULT_HF_LOW_THRESHOLD:
+            tier = "2.0x"
+            reason = "plano_general_o_contraluz"
+        else:
+            tier = "2.0x"
+            reason = "plano_general_estandar_2_0x"
+
+    return ShotRoutingDecision(
+        shot_index=shot_index,
+        start_frame=start_frame,
+        end_frame=end_frame,
+        scale_tier=tier,
+        dark_smoke_fraction=dark_frac,
+        hf_energy=hf_energy,
+        face_area_ratio=face_ratio,
+        has_closeup_face=has_face,
+        reason=reason,
+        motion_energy=motion_energy,
+    )
+
+
+def _finalize_routing_plan(
+    *,
+    mode: VsrRoutingMode,
+    total_frames: int,
+    cuts: list[int],
+    shots: list[ShotRoutingDecision],
+    chunk_useful_ranges: Sequence[tuple[int, int, int]] | None,
+    face_backend: str,
+    elapsed_s: float,
+) -> VideoRoutingPlan:
+    # Classify each Stage 1 chunk from its overlapping shots:
+    # - Always promote to 2.5x if the chunk contains a close-up face (>=12f) or >=35% high-detail 2.5x shots.
+    # - Route wide/dark/fast concert chunks to 2.0x (512x752 tiles -> ~91s VAEDecode vs ~153s).
+    # - Avoid transitive contagion across fixed 600f boundaries while preserving single-shot continuity
+    #   when an unbroken shot spans an entire chunk into an adjacent 2.5x chunk.
     per_chunk_scale: dict[int, ScaleTier] = {}
     frames_2x = sum(shot.frame_count for shot in shots if shot.scale_tier == "2.0x")
     if chunk_useful_ranges:
-        groups: list[list[tuple[int, int, int]]] = []
+        sorted_chunks = sorted(chunk_useful_ranges, key=lambda item: item[1])
         shot_cuts = set(cuts)
-        for chunk in sorted(chunk_useful_ranges, key=lambda item: item[1]):
-            if not groups or chunk[1] in shot_cuts:
-                groups.append([])
-            groups[-1].append(chunk)
+        chunk_tiers: list[ScaleTier] = []
+        chunk_has_internal_cut: list[bool] = []
+
+        for _seg_idx, u_start, u_end in sorted_chunks:
+            chunk_len = max(1, int(u_end) - int(u_start))
+            has_internal = any(u_start < c < u_end for c in shot_cuts)
+            chunk_has_internal_cut.append(has_internal)
+            if mode == "fixed_2_5x":
+                chunk_tiers.append("2.5x")
+                continue
+            if mode == "fixed_2_0x":
+                chunk_tiers.append("2.0x")
+                continue
+
+            overlapping = [s for s in shots if s.end_frame > u_start and s.start_frame < u_end]
+            if not overlapping:
+                chunk_tiers.append("2.5x")
+                continue
+
+            face_frames = 0
+            frames_25x = 0
+            for shot in overlapping:
+                ov = max(0, min(shot.end_frame, u_end) - max(shot.start_frame, u_start))
+                if shot.has_closeup_face:
+                    face_frames += ov
+                if shot.scale_tier == "2.5x":
+                    frames_25x += ov
+
+            min_face_frames = min(
+                DEFAULT_CHUNK_FACE_MIN_FRAMES,
+                max(1, int(round(chunk_len * 0.15))),
+            )
+            if face_frames >= min_face_frames or (
+                frames_25x / float(chunk_len)
+            ) >= DEFAULT_CHUNK_PROMOTE_2_5X_FRACTION:
+                chunk_tiers.append("2.5x")
+            else:
+                chunk_tiers.append("2.0x")
+
+        # Local continuity guard: if an entire chunk lies within ONE unbroken shot (no internal cuts)
+        # that continues directly across a non-cut boundary into a 2.5x neighbor, match its neighbor.
+        if mode == "adaptive_2x_2_5x" and len(sorted_chunks) > 1:
+            base_tiers = list(chunk_tiers)
+            for i, (_seg_idx, u_start, _u_end) in enumerate(sorted_chunks):
+                if base_tiers[i] != "2.0x" or chunk_has_internal_cut[i]:
+                    continue
+                if (
+                    i + 1 < len(sorted_chunks)
+                    and sorted_chunks[i + 1][1] not in shot_cuts
+                    and base_tiers[i + 1] == "2.5x"
+                ):
+                    chunk_tiers[i] = "2.5x"
+                elif i > 0 and u_start not in shot_cuts and base_tiers[i - 1] == "2.5x":
+                    chunk_tiers[i] = "2.5x"
+
         frames_2x = 0
-        for group in groups:
-            start, end = group[0][1], group[-1][2]
-            overlapping = [shot for shot in shots if shot.end_frame > start and shot.start_frame < end]
-            tier = "2.0x" if overlapping and all(shot.scale_tier == "2.0x" for shot in overlapping) else "2.5x"
-            for seg_idx, u_start, u_end in group:
-                per_chunk_scale[int(seg_idx)] = tier
-                if tier == "2.0x":
-                    frames_2x += u_end - u_start
+        for (seg_idx, u_start, u_end), tier in zip(sorted_chunks, chunk_tiers, strict=True):
+            per_chunk_scale[int(seg_idx)] = tier
+            if tier == "2.0x":
+                frames_2x += max(0, int(u_end) - int(u_start))
 
     ratio_2x = frames_2x / float(max(1, total_frames))
     ratio_25x = 1.0 - ratio_2x
@@ -452,20 +635,138 @@ def analyze_proxy_frames(
         ratio_2_5x=ratio_25x,
         estimated_vae_pixel_saving_pct=pixel_saving_pct,
         face_detector_backend=face_backend,
+        elapsed_s=elapsed_s,
+    )
+
+
+def analyze_proxy_stream(
+    frames_iter: Iterable[np.ndarray],
+    *,
+    routing_mode: VsrRoutingMode = "adaptive_2x_2_5x",
+    chunk_useful_ranges: Sequence[tuple[int, int, int]] | None = None,
+    yunet_onnx_path: Path | None = None,
+    cut_mad_threshold: float = DEFAULT_CUT_MAD_THRESHOLD,
+    cut_hist_threshold: float = DEFAULT_CUT_HIST_THRESHOLD,
+    sample_stride: int = 10,
+    max_samples_per_shot: int = 6,
+) -> VideoRoutingPlan:
+    """Stream-classify ``320x240`` proxy frames in strict ``O(1)`` RAM (current + previous frame only).
+
+    Never accumulates full video frames in Python lists or NumPy arrays. Only the current frame's
+    luma/histogram and previous frame's luma/histogram are retained across iterations, plus at most
+    ``max_samples_per_shot`` scalar metrics per active shot.
+    """
+    t0 = time.monotonic()
+    mode = normalize_vsr_routing_mode(routing_mode)
+    stride = max(1, int(sample_stride))
+    max_samples = max(1, int(max_samples_per_shot))
+
+    cuts: list[int] = []
+    shots: list[ShotRoutingDecision] = []
+    face_backend = "deterministic_fallback"
+
+    prev_luma: np.ndarray | None = None
+    prev_hist: np.ndarray | None = None
+    shot_start = 0
+    shot_dark: list[float] = []
+    shot_hf: list[float] = []
+    shot_face: list[float] = []
+    shot_motion: list[float] = []
+    total_frames = 0
+
+    def _sample_frame_metrics(frame_rgb_u8: np.ndarray, luma_2d: np.ndarray) -> None:
+        nonlocal face_backend
+        shot_dark.append(float((luma_2d < DEFAULT_DARK_LUMA_CUTOFF).mean()))
+        shot_hf.append(_compute_hf_energy(luma_2d))
+        yunet_res = _detect_face_ratio_yunet(frame_rgb_u8, yunet_onnx_path=yunet_onnx_path)
+        if yunet_res is not None:
+            ratio, face_backend = yunet_res
+            shot_face.append(ratio)
+        else:
+            shot_face.append(_detect_face_ratio_deterministic(frame_rgb_u8))
+
+    for idx, frame in enumerate(frames_iter):
+        if frame.ndim != 3 or frame.shape[-1] != 3:
+            raise ValueError(f"Expected (H, W, 3) proxy frame, got {frame.shape}.")
+        total_frames = idx + 1
+        luma = _rgb_to_luma_f32(frame)
+        hist = _compute_luma_hist32(luma)
+
+        is_cut = False
+        mad_val: float | None = None
+        if idx > 0 and prev_luma is not None and prev_hist is not None:
+            mad_val = float(np.abs(luma - prev_luma).mean())
+            hist_l1 = 0.5 * float(np.abs(hist - prev_hist).sum())
+            if mad_val >= cut_mad_threshold or hist_l1 >= cut_hist_threshold:
+                is_cut = True
+
+        if is_cut:
+            shots.append(
+                _classify_shot_metrics(
+                    shot_index=len(shots),
+                    start_frame=shot_start,
+                    end_frame=idx,
+                    mode=mode,
+                    dark_vals=shot_dark,
+                    hf_vals=shot_hf,
+                    face_vals=shot_face,
+                    motion_vals=shot_motion,
+                )
+            )
+            cuts.append(idx)
+            shot_start = idx
+            shot_dark = []
+            shot_hf = []
+            shot_face = []
+            shot_motion = []
+        elif mad_val is not None and len(shot_motion) < max_samples * 4:
+            shot_motion.append(mad_val)
+
+        offset_in_shot = idx - shot_start
+        if len(shot_dark) < max_samples and (offset_in_shot == 0 or offset_in_shot % stride == 0):
+            _sample_frame_metrics(frame, luma)
+
+        # Retain strictly O(1) state: only the previous frame's luma & histogram
+        prev_luma = luma
+        prev_hist = hist
+
+    if total_frames <= 0:
+        raise ValueError("Proxy frames must be non-empty.")
+
+    shots.append(
+        _classify_shot_metrics(
+            shot_index=len(shots),
+            start_frame=shot_start,
+            end_frame=total_frames,
+            mode=mode,
+            dark_vals=shot_dark,
+            hf_vals=shot_hf,
+            face_vals=shot_face,
+            motion_vals=shot_motion,
+        )
+    )
+
+    return _finalize_routing_plan(
+        mode=mode,
+        total_frames=total_frames,
+        cuts=cuts,
+        shots=shots,
+        chunk_useful_ranges=chunk_useful_ranges,
+        face_backend=face_backend,
         elapsed_s=time.monotonic() - t0,
     )
 
 
-def decode_proxy_rgb24(
+def iter_proxy_rgb24_frames(
     video_path: Path,
     *,
     width: int = PROXY_WIDTH,
     height: int = PROXY_HEIGHT,
     start_sec: float = 0.0,
     max_frames: int | None = None,
-) -> np.ndarray:
-    """Decode an ultrafast ``320x240`` RGB24 proxy via FFmpeg (never uses ``cv2.VideoCapture``)."""
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+) -> Iterator[np.ndarray]:
+    """Yield ``320x240`` RGB24 proxy frames one at a time via streaming FFmpeg pipe (O(1) RAM)."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "2"]
     if start_sec > 0.0:
         cmd.extend(["-ss", f"{start_sec:.6f}"])
     cmd.extend(["-i", str(video_path)])
@@ -482,18 +783,65 @@ def decode_proxy_rgb24(
             "pipe:1",
         ]
     )
-    proc = subprocess.run(cmd, capture_output=True, check=False)
-    if proc.returncode != 0:
+    frame_bytes = int(width) * int(height) * 3
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=frame_bytes,
+        **hidden_subprocess_kwargs(),
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    yielded = 0
+    buf = bytearray(frame_bytes)
+    view = memoryview(buf)
+    try:
+        while True:
+            filled = 0
+            while filled < frame_bytes:
+                chunk = proc.stdout.read(frame_bytes - filled)
+                if not chunk:
+                    break
+                n = len(chunk)
+                view[filled : filled + n] = chunk
+                filled += n
+            if filled < frame_bytes:
+                break
+            yielded += 1
+            yield np.frombuffer(buf, dtype=np.uint8).reshape(int(height), int(width), 3).copy()
+    finally:
+        proc.stdout.close()
+        stderr_data = proc.stderr.read()
+        proc.stderr.close()
+        returncode = proc.wait()
+    if returncode != 0:
         raise RuntimeError(
             f"FFmpeg proxy decode failed for {video_path}: "
-            f"{proc.stderr.decode(errors='replace').strip()}"
+            f"{stderr_data.decode(errors='replace').strip()}"
         )
-    frame_bytes = int(width) * int(height) * 3
-    n_frames = len(proc.stdout) // frame_bytes
-    if n_frames <= 0:
+    if yielded <= 0:
         raise RuntimeError(f"FFmpeg proxy decode returned 0 frames for {video_path}")
-    raw = proc.stdout[: n_frames * frame_bytes]
-    return np.frombuffer(raw, dtype=np.uint8).reshape(n_frames, int(height), int(width), 3).copy()
+
+
+def decode_proxy_rgb24(
+    video_path: Path,
+    *,
+    width: int = PROXY_WIDTH,
+    height: int = PROXY_HEIGHT,
+    start_sec: float = 0.0,
+    max_frames: int | None = None,
+) -> np.ndarray:
+    """Decode a small ``320x240`` RGB24 proxy clip into a single array (prefer ``iter_proxy_rgb24_frames``)."""
+    frames = list(
+        iter_proxy_rgb24_frames(
+            video_path,
+            width=width,
+            height=height,
+            start_sec=start_sec,
+            max_frames=max_frames,
+        )
+    )
+    return np.stack(frames, axis=0)
 
 
 def classify_video_routing(
@@ -505,7 +853,7 @@ def classify_video_routing(
     max_frames: int | None = None,
     yunet_onnx_path: Path | None = None,
 ) -> VideoRoutingPlan:
-    """Run full Stage 1 proxy decode + shot-boundary adaptive complexity classification."""
+    """Run full Stage 1 streaming proxy decode + shot-boundary adaptive complexity classification (O(1) RAM)."""
     mode = normalize_vsr_routing_mode(routing_mode)
     if mode == "fixed_2_5x" and chunk_useful_ranges is not None:
         total = max((u_end for _, _, u_end in chunk_useful_ranges), default=max_frames or 1)
@@ -534,15 +882,14 @@ def classify_video_routing(
             elapsed_s=0.0,
         )
 
-    proxy = decode_proxy_rgb24(
-        video_path,
-        width=PROXY_WIDTH,
-        height=PROXY_HEIGHT,
-        start_sec=start_sec,
-        max_frames=max_frames,
-    )
-    return analyze_proxy_frames(
-        proxy,
+    return analyze_proxy_stream(
+        iter_proxy_rgb24_frames(
+            video_path,
+            width=PROXY_WIDTH,
+            height=PROXY_HEIGHT,
+            start_sec=start_sec,
+            max_frames=max_frames,
+        ),
         routing_mode=mode,
         chunk_useful_ranges=chunk_useful_ranges,
         yunet_onnx_path=yunet_onnx_path,

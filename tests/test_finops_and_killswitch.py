@@ -9,8 +9,10 @@ import pytest
 from core.vsr_cloud.budget_guard import (
     BudgetExceededError,
     BudgetPolicy,
+    IntelligenceLevelPolicy,
     SongEstimateInput,
     TemporalPolicy,
+    VsrRoutingPolicy,
     enforce_budget_guard,
     estimate_batch_cost,
     evaluate_budget_guard,
@@ -216,15 +218,15 @@ def test_kill_switch_reports_failure_and_redacts_secrets() -> None:
 def test_full_song_16_segments_bills_cumulative_gpu_time_and_eta_uses_parallelism() -> None:
     est = estimate_batch_cost([SongEstimateInput(song_id="s", duration_s=317.0)])
     assert est.total_segments == 16
-    assert est.estimated_usd >= 1.40
+    assert est.estimated_usd >= 3.40
     assert est.estimated_usd != pytest.approx(0.2427, abs=0.05)
     assert est.max_parallel_gpus == 9
-    seg = 95.0
+    seg = 270.5
     assert est.gpu_seconds_billable == pytest.approx(16 * seg)
-    assert est.eta_wall_s == pytest.approx(2 * seg)  # ceil(16/9) waves
+    # ceil(16/9) = 2 waves + 38s container boot
+    assert est.eta_wall_s == pytest.approx(2 * seg + 38.0)
 
-
-def test_batch_shares_wave_capacity_without_changing_usd() -> None:
+def test_batch_shares_wave_capacity_without_changing_stage2_compute_usd() -> None:
     songs = [
         SongEstimateInput(song_id="ntsc", duration_s=160.16, total_frames=4800),
         SongEstimateInput(song_id="ivtc", duration_s=50.05, total_frames=1200, temporal_policy=TemporalPolicy.IVTC_23976),
@@ -234,8 +236,137 @@ def test_batch_shares_wave_capacity_without_changing_usd() -> None:
     serial = estimate_batch_cost(songs, rate_card=rate_card.model_copy(update={"max_parallel_gpus": 1}))
 
     assert parallel.total_segments == 10
-    assert parallel.gpu_seconds_billable == serial.gpu_seconds_billable == 950
-    assert parallel.stage2_gpu_usd == serial.stage2_gpu_usd == pytest.approx(950 * rate_card.gpu_rate("RTX-PRO-6000"))
-    assert parallel.estimated_usd == serial.estimated_usd
-    assert parallel.eta_wall_s == 190
-    assert serial.eta_wall_s == 950
+    assert parallel.gpu_seconds_billable == serial.gpu_seconds_billable == pytest.approx(10 * 270.5)
+    assert parallel.stage2_gpu_usd == serial.stage2_gpu_usd == pytest.approx(
+        10 * 270.5 * rate_card.gpu_rate("RTX-PRO-6000")
+    )
+    assert parallel.eta_wall_s == pytest.approx(2 * 270.5 + 38.0)
+    assert serial.eta_wall_s == pytest.approx(10 * 270.5 + 38.0)
+
+
+def test_blackwell_finops_calibration_canary_and_5m_song_modes() -> None:
+    """Validate calibrated RTX PRO 6000 costs: canary ~$0.11-$0.14 and 5m song ~$3.40-$5.80."""
+    rc = load_rate_card(try_live_modal=False)
+    worker_rate = rc.worker_usd_per_sec()
+
+    # 1. Calibrated 129f Canary matches real measured Blackwell telemetry (~$0.1375 in Nivel 3 Ultra eager 2.5x)
+    c_ultra_comp, c_boot = rc.compute_canary_129f_gpu_sec(
+        routing_multiplier=1.0,
+        vae_accel_mode="eager",
+        vae_decoder_backend="compiled_graph",
+        intelligence_level="span_ultra",
+    )
+    assert c_ultra_comp == pytest.approx(96.30, abs=0.05)
+    canary_ultra_usd = (c_ultra_comp + c_boot) * worker_rate
+    assert 0.130 <= canary_ultra_usd <= 0.145
+
+    c_l1_comp, _ = rc.compute_canary_129f_gpu_sec(
+        routing_multiplier=1.0,
+        vae_accel_mode="eager",
+        vae_decoder_backend="compiled_graph",
+        intelligence_level="analytic_v1",
+    )
+    canary_l1_usd = (c_l1_comp + c_boot) * worker_rate
+    assert 0.110 <= canary_l1_usd <= 0.130
+    assert canary_l1_usd < canary_ultra_usd
+
+    c_trt_comp, _ = rc.compute_canary_129f_gpu_sec(
+        routing_multiplier=1.0,
+        vae_accel_mode="compiled_graph",
+        vae_decoder_backend="tensorrt_fp16",
+        intelligence_level="span_ultra",
+    )
+    canary_trt_usd = (c_trt_comp + c_boot) * worker_rate
+    assert 0.110 <= canary_trt_usd <= 0.135
+    assert canary_trt_usd < canary_ultra_usd
+
+    # 2. Calibrated 5-minute song (300s @ 29.97p = 15 segments): ~$3.40-$5.80 across modes
+    est_trt_l1 = estimate_batch_cost(
+        [
+            SongEstimateInput(
+                song_id="s5m",
+                duration_s=300.0,
+                vsr_routing_mode=VsrRoutingPolicy.FIXED_2_5X,
+                intelligence_level=IntelligenceLevelPolicy.ANALYTIC_V1,
+                vae_accel_mode="compiled_graph",
+                vae_decoder_backend="tensorrt_fp16",
+            )
+        ],
+        rate_card=rc,
+    )
+    est_adapt_l1 = estimate_batch_cost(
+        [
+            SongEstimateInput(
+                song_id="s5m",
+                duration_s=300.0,
+                vsr_routing_mode=VsrRoutingPolicy.ADAPTIVE_2X_2_5X,
+                intelligence_level=IntelligenceLevelPolicy.ANALYTIC_V1,
+                vae_accel_mode="eager",
+            )
+        ],
+        rate_card=rc,
+    )
+    est_eager_l1 = estimate_batch_cost(
+        [
+            SongEstimateInput(
+                song_id="s5m",
+                duration_s=300.0,
+                vsr_routing_mode=VsrRoutingPolicy.FIXED_2_5X,
+                intelligence_level=IntelligenceLevelPolicy.ANALYTIC_V1,
+                vae_accel_mode="eager",
+            )
+        ],
+        rate_card=rc,
+    )
+    est_eager_l2 = estimate_batch_cost(
+        [
+            SongEstimateInput(
+                song_id="s5m",
+                duration_s=300.0,
+                vsr_routing_mode=VsrRoutingPolicy.FIXED_2_5X,
+                intelligence_level=IntelligenceLevelPolicy.NEURAL_3D_V2,
+                vae_accel_mode="eager",
+            )
+        ],
+        rate_card=rc,
+    )
+    est_eager_l3 = estimate_batch_cost(
+        [
+            SongEstimateInput(
+                song_id="s5m",
+                duration_s=300.0,
+                vsr_routing_mode=VsrRoutingPolicy.FIXED_2_5X,
+                intelligence_level=IntelligenceLevelPolicy.SPAN_ULTRA,
+                vae_accel_mode="eager",
+            )
+        ],
+        rate_card=rc,
+    )
+
+    for est in (est_trt_l1, est_adapt_l1, est_eager_l1, est_eager_l2, est_eager_l3):
+        assert 3.40 <= est.estimated_usd <= 5.80, f"Fuera de rango 5m: {est.estimated_usd}"
+
+    assert est_trt_l1.estimated_usd < est_eager_l1.estimated_usd
+    assert est_adapt_l1.estimated_usd < est_eager_l1.estimated_usd
+    assert est_eager_l1.estimated_usd < est_eager_l2.estimated_usd < est_eager_l3.estimated_usd
+
+
+def test_multi_song_batch_amortizes_boot_overhead_discount() -> None:
+    """Batching 2+ songs together amortizes cold-start boot and costs strictly less than separate runs."""
+    s1 = SongEstimateInput(song_id="track_01", duration_s=300.0)
+    s2 = SongEstimateInput(song_id="track_02", duration_s=300.0)
+    s3 = SongEstimateInput(song_id="track_03", duration_s=300.0)
+
+    est_single = estimate_batch_cost([s1])
+    est_pair = estimate_batch_cost([s1, s2])
+    est_triple = estimate_batch_cost([s1, s2, s3])
+
+    assert est_single.boot_amortization_savings_usd == 0.0
+    assert est_pair.boot_amortization_savings_usd > 0.30
+    assert est_pair.estimated_usd < (est_single.estimated_usd * 2.0)
+    assert est_pair.estimated_usd == pytest.approx(
+        est_single.estimated_usd * 2.0 - est_pair.boot_amortization_savings_usd,
+        abs=1e-4,
+    )
+    assert est_triple.boot_amortization_savings_usd > est_pair.boot_amortization_savings_usd
+    assert est_triple.estimated_usd < (est_single.estimated_usd * 3.0)

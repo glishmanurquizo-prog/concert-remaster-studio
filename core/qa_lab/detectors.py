@@ -19,6 +19,8 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from core.process_utils import hidden_subprocess_kwargs
+
 QAStatus = Literal["PASS", "WARN", "FAIL"]
 
 
@@ -33,6 +35,8 @@ class SeamAlert(BaseModel):
     z_score: float
     status: QAStatus
     message: str
+    source_delta_luma: float | None = None
+    source_delta_chroma: float | None = None
 
 
 class SeamAuditReport(BaseModel):
@@ -55,6 +59,7 @@ class VisualAlert(BaseModel):
     status: QAStatus
     metric_value: float
     message: str
+    source_mean_luma: float | None = None
 
 
 class VisualMetricsReport(BaseModel):
@@ -131,7 +136,9 @@ def _decode_rgb24_frames_by_indices(
                 "pipe:1",
             ]
         )
-        proc = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=30, check=False, **hidden_subprocess_kwargs()
+        )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"FFmpeg decode failed for {video_path}: {proc.stderr.decode(errors='replace').strip()}"
@@ -172,7 +179,9 @@ def _decode_rgb24_frames_by_indices(
             "rgb24",
             "pipe:1",
         ]
-        proc = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=20, check=False, **hidden_subprocess_kwargs()
+        )
         if proc.returncode == 0 and len(proc.stdout) >= frame_bytes:
             results[idx] = (
                 np.frombuffer(proc.stdout[:frame_bytes], dtype=np.uint8)
@@ -180,6 +189,78 @@ def _decode_rgb24_frames_by_indices(
                 .copy()
             )
     return results
+
+
+def _probe_video_fps_safe(video_path: Path) -> Fraction:
+    """Probe rational FPS via ffprobe with safe 29.97p fallback."""
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=r_frame_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        **hidden_subprocess_kwargs(),
+    )
+    raw = (proc.stdout or "").strip().splitlines()
+    if proc.returncode == 0 and raw:
+        try:
+            frac = Fraction(raw[0].strip())
+            if frac > 0:
+                return frac
+        except (ValueError, ZeroDivisionError):
+            pass
+    return Fraction(30000, 1001)
+
+
+def _decode_rgb24_frame_at_timestamp(
+    video_path: Path,
+    timestamp_sec: float,
+    *,
+    scale_w: int,
+    scale_h: int,
+) -> np.ndarray | None:
+    """Decode a single RGB24 frame at ``timestamp_sec`` from ``video_path`` via FFmpeg."""
+    frame_bytes = scale_w * scale_h * 3
+    ts = max(0.0, float(timestamp_sec))
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *(["-ss", f"{ts:.6f}"] if ts > 0.0 else []),
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        f"scale={scale_w}:{scale_h}:flags=bicubic,format=rgb24",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, timeout=20, check=False, **hidden_subprocess_kwargs()
+    )
+    if proc.returncode == 0 and len(proc.stdout) >= frame_bytes:
+        return (
+            np.frombuffer(proc.stdout[:frame_bytes], dtype=np.uint8)
+            .reshape(scale_h, scale_w, 3)
+            .copy()
+        )
+    return None
 
 
 def compute_checkerboard_hpr_db(luma_2d: np.ndarray) -> float:
@@ -263,6 +344,7 @@ class SeamAuditor:
         chroma_fail: float = 0.08,
         z_warn: float = 2.5,
         z_fail: float = 4.0,
+        source_cut_ratio: float = 0.65,
     ) -> None:
         self.luma_warn = luma_warn
         self.luma_fail = luma_fail
@@ -270,6 +352,7 @@ class SeamAuditor:
         self.chroma_fail = chroma_fail
         self.z_warn = z_warn
         self.z_fail = z_fail
+        self.source_cut_ratio = source_cut_ratio
 
     def audit(
         self,
@@ -282,6 +365,8 @@ class SeamAuditor:
         window_radius: int = 4,
         analysis_width: int = 360,
         analysis_height: int = 240,
+        premaster_path: Path | None = None,
+        canary_start_sec: float = 0.0,
     ) -> SeamAuditReport:
         """Inspect luma and chroma continuity across every segment boundary."""
         effective_seg = (
@@ -305,6 +390,9 @@ class SeamAuditor:
             )
 
         fps_f = float(fps) if float(fps) > 0 else 29.97
+        src_path = Path(premaster_path) if premaster_path is not None else None
+        has_premaster = src_path is not None and src_path.is_file()
+        src_fps: Fraction | None = None
         alerts: list[SeamAlert] = []
         max_dl = 0.0
         max_dc = 0.0
@@ -378,6 +466,64 @@ class SeamAuditor:
                     f"(dL={delta_luma:.4f}, dC={delta_chroma:.4f})."
                 )
 
+            src_dl: float | None = None
+            src_dc: float | None = None
+            if st in ("FAIL", "WARN") and has_premaster and src_path is not None:
+                if src_fps is None:
+                    src_fps = _probe_video_fps_safe(src_path)
+                boundary_ts = max(0.0, float(canary_start_sec) + (b / fps_f))
+                src_b = max(1, int(round(boundary_ts * float(src_fps))))
+                src_indices = list(range(max(0, src_b - 2), src_b + 3))
+                try:
+                    src_frames = _decode_rgb24_frames_by_indices(
+                        src_path,
+                        src_indices,
+                        fps=src_fps,
+                        scale_w=analysis_width,
+                        scale_h=analysis_height,
+                    )
+                except Exception:
+                    src_frames = {}
+                if src_frames:
+                    src_means: dict[int, tuple[float, float, float]] = {}
+                    for s_idx, s_arr in src_frames.items():
+                        sy, scb, scr = _rgb_to_ycbcr_bt709(s_arr)
+                        src_means[s_idx] = (float(sy.mean()), float(scb.mean()), float(scr.mean()))
+                    cand_dl: list[float] = []
+                    cand_dc: list[float] = []
+                    for k in (src_b - 1, src_b, src_b + 1):
+                        if (k - 1) in src_means and k in src_means:
+                            cand_dl.append(abs(src_means[k][0] - src_means[k - 1][0]))
+                            cand_dc.append(
+                                math.hypot(
+                                    src_means[k][1] - src_means[k - 1][1],
+                                    src_means[k][2] - src_means[k - 1][2],
+                                )
+                            )
+                    if cand_dl:
+                        src_dl = max(cand_dl)
+                        src_dc = max(cand_dc)
+                        luma_cut_in_src = (
+                            delta_luma >= self.luma_warn
+                            and src_dl >= self.source_cut_ratio * delta_luma
+                        )
+                        chroma_cut_in_src = (
+                            delta_luma < self.luma_warn
+                            and delta_chroma >= self.chroma_warn
+                            and src_dc >= self.source_cut_ratio * delta_chroma
+                        )
+                        if luma_cut_in_src or chroma_cut_in_src:
+                            st = "PASS"
+                            msg = (
+                                f"Costura {b - 1}|{b}: corte/flash presente en origen "
+                                f"(dL={delta_luma:.4f}, dL_src={src_dl:.4f}, "
+                                f"dC={delta_chroma:.4f}, Z={z_score:.2f})."
+                            )
+                        else:
+                            msg = (
+                                f"{msg[:-1]} (Premaster dL_src={src_dl:.4f}, dC_src={src_dc:.4f})."
+                            )
+
             alerts.append(
                 SeamAlert(
                     frame=b,
@@ -388,6 +534,8 @@ class SeamAuditor:
                     z_score=round(float(z_score), 3),
                     status=st,
                     message=msg,
+                    source_delta_luma=round(src_dl, 5) if src_dl is not None else None,
+                    source_delta_chroma=round(src_dc, 5) if src_dc is not None else None,
                 )
             )
 
@@ -427,6 +575,8 @@ class VisualMetrics:
         sample_count: int = 6,
         analysis_width: int = 640,
         analysis_height: int = 426,
+        premaster_path: Path | None = None,
+        canary_start_sec: float = 0.0,
     ) -> VisualMetricsReport:
         """Run fast-gate visual sampling on the sealed master video."""
         if total_frames <= 0:
@@ -487,6 +637,9 @@ class VisualMetrics:
         fft_entries: list[dict[str, float | int]] = []
         black_frames = 0
 
+        src_path = Path(premaster_path) if premaster_path is not None else None
+        has_premaster = src_path is not None and src_path.is_file()
+
         for idx in sample_indices:
             arr = frames.get(idx)
             if arr is None:
@@ -500,20 +653,65 @@ class VisualMetrics:
             black_p05s.append(p05_y)
 
             if mean_y < self.min_mean_luma or std_y < self.min_std_luma:
-                black_frames += 1
-                alerts.append(
-                    VisualAlert(
-                        frame=idx,
-                        timestamp_sec=round(idx / fps_f, 3),
-                        category="black_frame",
-                        status="FAIL",
-                        metric_value=round(mean_y, 5),
-                        message=(
-                            f"Posible cuadro negro o plano en frame {idx} "
-                            f"(mean={mean_y:.4f}, std={std_y:.4f})."
-                        ),
+                src_mean_y: float | None = None
+                legitimate_blackout = False
+                if has_premaster and src_path is not None:
+                    src_ts = max(0.0, float(canary_start_sec) + (idx / fps_f))
+                    src_arr = _decode_rgb24_frame_at_timestamp(
+                        src_path,
+                        src_ts,
+                        scale_w=analysis_width,
+                        scale_h=analysis_height,
                     )
-                )
+                    if src_arr is not None:
+                        y_src, _, _ = _rgb_to_ycbcr_bt709(src_arr)
+                        src_mean_y = float(y_src.mean())
+                        src_std_y = float(y_src.std())
+                        dark_ref_thresh = max(self.min_mean_luma * 2.5, 0.025)
+                        flat_ref_thresh = max(self.min_std_luma * 2.5, 0.012)
+                        legitimate_blackout = (
+                            mean_y < self.min_mean_luma and src_mean_y < dark_ref_thresh
+                        ) or (
+                            std_y < self.min_std_luma
+                            and (src_std_y < flat_ref_thresh or src_mean_y < dark_ref_thresh)
+                        )
+
+                if legitimate_blackout and src_mean_y is not None:
+                    alerts.append(
+                        VisualAlert(
+                            frame=idx,
+                            timestamp_sec=round(idx / fps_f, 3),
+                            category="black_frame",
+                            status="PASS",
+                            metric_value=round(mean_y, 5),
+                            source_mean_luma=round(src_mean_y, 5),
+                            message=(
+                                f"Apagon legitimo de concierto en frame {idx} "
+                                f"(Master mean={mean_y:.4f}, Premaster mean={src_mean_y:.4f})."
+                            ),
+                        )
+                    )
+                else:
+                    black_frames += 1
+                    src_note = (
+                        f"; Premaster mean={src_mean_y:.4f}"
+                        if src_mean_y is not None
+                        else ""
+                    )
+                    alerts.append(
+                        VisualAlert(
+                            frame=idx,
+                            timestamp_sec=round(idx / fps_f, 3),
+                            category="black_frame",
+                            status="FAIL",
+                            metric_value=round(mean_y, 5),
+                            source_mean_luma=round(src_mean_y, 5) if src_mean_y is not None else None,
+                            message=(
+                                f"Posible cuadro negro o plano en frame {idx} "
+                                f"(mean={mean_y:.4f}, std={std_y:.4f}{src_note})."
+                            ),
+                        )
+                    )
 
             hpr_db = compute_checkerboard_hpr_db(y)
             fft_entries.append({"frame": idx, "hpr_nyq_diag_db": hpr_db})

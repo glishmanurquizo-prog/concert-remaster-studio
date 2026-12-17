@@ -18,7 +18,9 @@ Covers:
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -684,3 +686,196 @@ def test_archival_rife_stream_uses_right_overlap_without_emitting_it(monkeypatch
     assert torch.equal(result[::2], source[:-1])
     torch.testing.assert_close(result[-1], (source[-2] + source[-1]) / 2)
     assert trace.vfi_manifest is not None and trace.vfi_manifest.source_frames == len(source) - 1
+
+
+def test_rife_trt_dedicated_cuda_stream_atomic_mega_cache_and_fp16_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RIFE TRT must use a dedicated non-default CUDA stream, save atomically under .mega_cache, and fallback cleanly."""
+    from types import SimpleNamespace
+
+    from core.color_and_vfi.vfi_rife import (
+        IFNetV425,
+        _RifeTrtPlanRunner,
+        build_rife_trt_fp16_plan,
+        resolve_rife_trt_cache_dir,
+    )
+
+    recorded_streams: list[int] = []
+    sync_calls: list[int] = []
+
+    class _FakeCudaStream:
+        def __init__(self, device: Any = None, handle: int = 0xCAFEBABE) -> None:
+            self.device = device
+            self.cuda_stream = handle
+
+        def wait_stream(self, _other: Any) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            sync_calls.append(self.cuda_stream)
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self._shape = (2, 6, 64, 64)
+
+        def set_input_shape(self, _name: str, shape: tuple[int, ...]) -> bool:
+            self._shape = shape
+            return True
+
+        def get_tensor_shape(self, _name: str) -> tuple[int, ...]:
+            return (self._shape[0], 3, self._shape[2], self._shape[3])
+
+        def set_tensor_address(self, _name: str, _ptr: int) -> None:
+            return None
+
+        def execute_async_v3(self, stream_handle: int) -> bool:
+            recorded_streams.append(int(stream_handle))
+            return True
+
+    class _FakeEngine:
+        def create_execution_context(self) -> _FakeContext:
+            return _FakeContext()
+
+        def get_tensor_dtype(self, _name: str) -> str:
+            return "HALF"
+
+    class _FakeProfile:
+        def set_shape(self, *_args: Any) -> None:
+            return None
+
+    class _FakeConfig:
+        def add_optimization_profile(self, _p: Any) -> None:
+            return None
+
+    class _FakeBuilder:
+        def __init__(self, _logger: Any) -> None:
+            return None
+
+        def create_network(self, _flags: int) -> object:
+            return object()
+
+        def create_builder_config(self) -> _FakeConfig:
+            return _FakeConfig()
+
+        def create_optimization_profile(self) -> _FakeProfile:
+            return _FakeProfile()
+
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> bytes:
+            return b"FAKE_RIFE_TRT_PLAN_BYTES_10_15_1_29"
+
+    class _FakeParser:
+        def __init__(self, _net: Any, _logger: Any) -> None:
+            return None
+
+        def parse(self, _onnx_bytes: bytes) -> bool:
+            return True
+
+    fake_trt = SimpleNamespace(
+        __version__="10.15.1.29",
+        Logger=SimpleNamespace(WARNING=1, __call__=lambda _lvl: object()),
+        DataType=SimpleNamespace(HALF="HALF"),
+        NetworkDefinitionCreationFlag=SimpleNamespace(STRONGLY_TYPED=1),
+        Builder=_FakeBuilder,
+        OnnxParser=_FakeParser,
+        Runtime=lambda _logger: SimpleNamespace(deserialize_cuda_engine=lambda _b: _FakeEngine()),
+    )
+    fake_trt.Logger = type("_FakeLogger", (), {"WARNING": 1, "__init__": lambda self, _lvl: None})
+
+    replace_calls: list[tuple[str, str]] = []
+    orig_replace = os.replace
+
+    def _spy_replace(src: Any, dst: Any) -> None:
+        replace_calls.append((str(src), str(dst)))
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(vfi_rife_mod.os, "replace", _spy_replace)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **kw: _FakeCudaStream(*a, **kw))
+
+    def _fake_onnx_export(_mod: Any, _args: Any, out_path: str, **_kw: Any) -> None:
+        Path(out_path).write_bytes(b"FAKE_ONNX")
+
+    model = IFNetV425(channels=(16, 16, 16, 16, 16), num_res=1).eval()
+    plan_path = build_rife_trt_fp16_plan(
+        model,
+        work_mount=tmp_path,
+        gpu_sku="RTX-PRO-6000",
+        height=64,
+        width=64,
+        scale=1.0,
+        weights_digest="abc123",
+        trt_module=fake_trt,
+        onnx_export_fn=_fake_onnx_export,
+    )
+
+    # 1. Stored under /work/.mega_cache/... with PID/UUID atomic temp promotion
+    expected_dir = resolve_rife_trt_cache_dir(work_mount=tmp_path, gpu_sku="RTX-PRO-6000")
+    assert ".mega_cache" in plan_path.parts
+    assert plan_path.parent == expected_dir
+    assert plan_path.is_file() and plan_path.read_bytes() == b"FAKE_RIFE_TRT_PLAN_BYTES_10_15_1_29"
+    assert len(replace_calls) == 1
+    assert f".pid{os.getpid()}." in replace_calls[0][0]
+    assert not list(plan_path.parent.glob("*.tmp"))
+
+    # 2. Dedicated non-default CUDA stream passed to execute_async_v3 + synchronize()
+    runner = _RifeTrtPlanRunner(plan_path, fake_trt)
+    f0 = torch.zeros((2, 3, 64, 64), dtype=torch.float16)
+    f1 = torch.ones((2, 3, 64, 64), dtype=torch.float16)
+    out = runner.infer(f0, f1)
+    assert out.shape == (2, 3, 64, 64)
+    assert recorded_streams == [0xCAFEBABE]
+    assert sync_calls == [0xCAFEBABE]
+
+    # Reject default stream handle 0 explicitly
+    runner._stream = _FakeCudaStream(handle=0)
+    with pytest.raises(RuntimeError, match="no-default"):
+        runner.infer(f0, f1)
+
+    # 3. Clean fallback to PyTorch IFNet when TRT builder fails
+    class _FailingTrtBuilder(_FakeBuilder):
+        def build_serialized_network(self, _net: Any, _cfg: Any) -> None:
+            return None
+
+    failing_trt = SimpleNamespace(
+        __version__="10.15.1.29",
+        Logger=fake_trt.Logger,
+        DataType=fake_trt.DataType,
+        NetworkDefinitionCreationFlag=fake_trt.NetworkDefinitionCreationFlag,
+        Builder=_FailingTrtBuilder,
+        OnnxParser=_FakeParser,
+        Runtime=fake_trt.Runtime,
+    )
+    engine = PracticalRifeV425Engine(
+        device="cpu",
+        model_override=model,
+        enable_trt=True,
+        work_mount=tmp_path,
+        trt_module=failing_trt,
+    )
+    # Simulate CUDA device check path triggering TRT build failure -> PyTorch fallback
+    engine._weights_digest = "digest_fail"
+    monkeypatch.setattr(vfi_rife_mod, "build_rife_trt_fp16_plan", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("TRT build failed")))
+    # Directly verify fallback on CPU-hosted IFNet (also verify backend & fallback_reason when forced through TRT branch)
+    engine.device = SimpleNamespace(type="cuda")  # type: ignore[assignment]
+    # Because CPU tensors cannot move to real CUDA without GPU, mock .to() on input pair for pure unit verification
+    orig_tensor_to = torch.Tensor.to
+
+    def _cpu_safe_to(self_t: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if "device" in kwargs and getattr(kwargs["device"], "type", None) == "cuda":
+            kwargs = {**kwargs, "device": torch.device("cpu")}
+        return orig_tensor_to(self_t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _cpu_safe_to)
+    monkeypatch.setattr(torch.amp, "autocast", lambda **_kw: contextlib.nullcontext())
+
+    mid = engine._infer_midpoints_batch(
+        torch.rand((2, 3, 64, 64), dtype=torch.float32),
+        torch.rand((2, 3, 64, 64), dtype=torch.float32),
+        scale=1.0,
+    )
+    assert mid.shape == (2, 3, 64, 64)
+    assert torch.isfinite(mid).all()
+    assert engine.backend == "rife_v4.25_pytorch_fp16"
+    assert "TRT build failed" in engine.fallback_reason
+
